@@ -1,0 +1,164 @@
+---
+title: Emulators and debugging
+description: Run your kernel in QEMU, read what the CPU was doing when it crashed, and step through your code with GDB.
+type: tutorial
+difficulty: beginner
+category: development-environment
+order: 4
+estimatedTime: 16
+architecture: x86-64
+prerequisites:
+  - linkers-and-linker-scripts
+related:
+  - booting-with-limine
+  - interrupts-and-exceptions
+sources:
+  - title: QEMU documentation – Invocation
+    url: https://www.qemu.org/docs/master/system/invocation.html
+  - title: QEMU documentation – GDB usage
+    url: https://www.qemu.org/docs/master/system/gdb.html
+  - title: OSDev Wiki – QEMU
+    url: https://wiki.osdev.org/QEMU
+  - title: OSDev Wiki – Kernel Debugging
+    url: https://wiki.osdev.org/Kernel_Debugging
+---
+
+<LearningObjectives>
+- Start your kernel in QEMU with the flags that make debugging easier.
+- Read QEMU's interrupt log to find out why the machine reset.
+- Attach GDB to a running kernel and step through it.
+- Use a reliable routine for tracking down kernel bugs.
+</LearningObjectives>
+
+## What is an emulator?
+
+An emulator is a program that pretends to be a whole computer: CPU, memory, disks and devices. <Term id="qemu">QEMU</Term> is the standard choice for OS development. It is free, emulates x86-64, ARM64 and RISC-V, and, crucially, it can tell you what the virtual CPU was doing at every step. Real hardware just freezes or reboots.
+
+## Running your kernel
+
+A typical command for a kernel on a bootable ISO image:
+
+```bash
+qemu-system-x86_64 \
+    -M q35 -m 256M \
+    -cdrom myos.iso \
+    -serial stdio \
+    -no-reboot -no-shutdown
+```
+
+| Flag | Why |
+| --- | --- |
+| `-M q35` | Emulate a modern PC chipset (PCI Express, AHCI) instead of the 1990s default |
+| `-m 256M` | Amount of RAM |
+| `-serial stdio` | Send COM1 output to your terminal: your most useful log |
+| `-no-reboot` | Stop instead of rebooting on a triple fault, so you can see the state |
+| `-no-shutdown` | Keep the window open after a shutdown |
+| `-d int,cpu_reset -D qemu.log` | Log every interrupt and CPU reset to a file |
+| `-s -S` | Open a GDB server on port 1234 and pause before the first instruction |
+
+To boot with UEFI instead of BIOS, give QEMU UEFI firmware, usually OVMF from the EDK II project, for example with `-drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd`.
+
+<Callout type="warning" title="Turn off KVM while debugging">
+`-enable-kvm` (or `-accel kvm`) runs your code on the real CPU, which is much faster, but the `-d int` log and some debugging features only work with QEMU's own emulator. Leave acceleration off while chasing a crash.
+</Callout>
+
+## Reading a crash
+
+When something goes badly wrong, the CPU raises an exception. If your kernel cannot handle it (because you have no handlers yet, or the handler itself faults), the CPU raises a **double fault**. If that fails too, it gives up and resets: a <Term id="triple-fault">triple fault</Term>. In QEMU this looks like the machine rebooting endlessly.
+
+With `-d int -no-reboot`, the log shows the last exceptions before the reset:
+
+```text
+check_exception old: 0xffffffff new 0xe
+     0: v=0e e=0002 i=0 cpl=0 IP=0008:ffffffff80001a3c pc=ffffffff80001a3c SP=0000:ffff80000ff9ff60 CR2=0000000000000000
+check_exception old: 0xe new 0xd
+     1: v=08 e=0000 i=0 cpl=0 IP=0008:ffffffff80001a3c ...
+check_exception old: 0x8 new 0xd
+Triple fault
+```
+
+How to read the first line:
+
+- `v=0e` is the vector: exception 14, a page fault.
+- `e=0002` is the error code: bit 1 set, so it was a write to a page that is not present.
+- `IP=...a3c` is the instruction that faulted. Feed it to `addr2line`.
+- `CR2=0` is the address it tried to touch: a null pointer.
+
+Then the CPU tried to run the page fault handler and got a general protection fault (`0xd`) because no interrupt table is loaded. A fault while starting a fault handler becomes a double fault (`v=08`), and when that fails too, the machine resets. The [interrupts lesson](/learn/interrupts-and-exceptions) fixes exactly that.
+
+## Debugging with GDB
+
+GDB can pause your kernel, show registers and memory, and step one line or one instruction at a time.
+
+<Steps>
+**Start QEMU paused** with `-s -S` added to your usual command.
+
+**Start GDB** with your kernel file, so it knows the symbols: `gdb kernel`.
+
+**Connect** with `target remote :1234`.
+
+**Set a breakpoint and run**: `break kmain`, then `continue`.
+</Steps>
+
+Commands you will use most:
+
+| Command | Does |
+| --- | --- |
+| `break func` / `hbreak func` | Stop at a function (`hbreak` uses a hardware breakpoint, useful before paging is set up) |
+| `continue`, `next`, `step` | Run, step over a line, step into a line |
+| `stepi`, `x/10i $pc` | Step one instruction; show the next 10 instructions |
+| `info registers` | All general registers |
+| `p/x $cr3` | Print a control register in hex |
+| `x/8gx 0xffffffff80100000` | Show 8 64-bit words of memory at an address |
+| `bt` | Backtrace: how you got here |
+
+### The QEMU monitor
+
+Press `Ctrl+Alt+2` in the QEMU window (or use `-monitor stdio` instead of `-serial stdio`) for QEMU's own console. `info registers` shows the full CPU state, `info mem` and `info tlb` show your page mappings, and `x /8gx 0x1000` reads memory. It is invaluable for paging bugs.
+
+## A debugging routine that works
+
+<Steps>
+**Get output first.** A working serial `kprintf` is worth more than any tool. Print before and after anything suspicious.
+
+**Make crashes loud.** Install exception handlers early so a bug prints the vector, error code, `RIP` and `CR2` instead of rebooting.
+
+**Find the instruction.** Turn the faulting address into a line with `addr2line`, or stop there in GDB.
+
+**Halve the problem.** Comment out half of what changed since it last worked, and repeat.
+
+**Commit often.** `git bisect` finds the commit that broke something for you.
+</Steps>
+
+<PracticalExample title="A kernel panic function">
+Give every "this should never happen" a clear message and a full stop:
+
+```c
+#include <stdnoreturn.h>
+
+noreturn void panic(const char *message) {
+    __asm__ volatile ("cli");               /* no more interrupts */
+    kprintf("\nKERNEL PANIC: %s\n", message);
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+```
+
+`kprintf` is the formatted printer you build in the [basic output lesson](/learn/basic-output). Until then, `serial_puts` works.
+</PracticalExample>
+
+<Callout type="remember">
+Debug in QEMU with `-serial stdio -no-reboot -d int`, and keep GDB ready. Every crash leaves an exception number, an error code and an address: read them.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- QEMU emulates a whole PC and can log every interrupt and reset.
+- `-no-reboot -d int` turns an endless reboot into a readable trail of exceptions.
+- GDB attaches with `-s -S` and `target remote :1234`; the QEMU monitor shows page tables and registers.
+- Serial output, loud exception handlers and halving the problem find most bugs.
+
+**Milestone:** build a freestanding kernel and step through `kmain` in GDB. **Next stage:** [Booting with Limine](/learn/booting-with-limine).
+</Summary>

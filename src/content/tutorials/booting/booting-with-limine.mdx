@@ -1,0 +1,196 @@
+---
+title: Booting with Limine
+description: Build a 64-bit kernel that the Limine bootloader can load, ask it for a framebuffer and a memory map, and run it in QEMU.
+type: tutorial
+difficulty: intermediate
+category: boot-process
+order: 2
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - boot-process
+  - emulators-and-debugging
+related:
+  - basic-output
+  - physical-memory-manager
+sources:
+  - title: Limine boot protocol specification
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+  - title: Limine C template (official example kernel)
+    url: https://github.com/limine-bootloader/limine-c-template
+  - title: OSDev Wiki – Limine Bare Bones
+    url: https://wiki.osdev.org/Limine_Bare_Bones
+---
+
+<LearningObjectives>
+- Explain how a Limine kernel asks the bootloader for information.
+- Describe the machine state your kernel starts in.
+- Put together the files of a bootable image and run it in QEMU.
+</LearningObjectives>
+
+## Why Limine?
+
+The [boot process lesson](/learn/boot-process) showed that some bootloader has to load your kernel. This path uses **Limine** for its practical examples because it does a lot of tedious work for you, and does it the same way on BIOS and UEFI:
+
+- It starts your kernel directly in **64-bit mode**, with paging on and a stack ready. With Multiboot2 you would have to write 32-bit start-up code that switches into 64-bit mode yourself.
+- It loads your kernel at a **higher-half** address, `0xffffffff80000000` or above.
+- It supports x86-64, ARM64, RISC-V and LoongArch, so the same ideas carry over.
+
+## How does the kernel talk to the bootloader?
+
+A Limine kernel contains **requests**: small structures, each starting with a unique ID number, placed in a dedicated section of the kernel file. Before starting your kernel, Limine scans for these IDs, does what each request asks, and writes a pointer to its **response** back into the structure.
+
+<Diagram
+  caption="Requests are built into the kernel file; Limine fills in the responses before jumping to kmain."
+  chart={`sequenceDiagram
+  participant L as Limine
+  participant K as Kernel file in memory
+  L->>K: load the ELF at its link address
+  L->>K: scan .limine_requests for request IDs
+  K-->>L: framebuffer request, memory map request, HHDM request
+  L->>K: write response pointers into each request
+  L->>K: jump to the entry point (kmain)
+  Note over K: response is NULL if a request could not be met`}
+/>
+
+### The requests in C
+
+You need Limine's `limine.h` header, from the `limine-protocol` repository. Then:
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+#include <limine.h>
+
+/* Which revision of the protocol this kernel was written against. */
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 0,
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0,
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Markers around the requests, so Limine knows where to look. */
+__attribute__((used, section(".limine_requests_start")))
+static volatile uint64_t requests_start[] = LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile uint64_t requests_end[] = LIMINE_REQUESTS_END_MARKER;
+```
+
+`used` stops the compiler from deleting structures nothing seems to read, and `volatile` stops it from assuming the responses are still `NULL`, since the bootloader writes them behind the compiler's back. The linker script keeps these sections with `KEEP(...)`.
+
+### The entry point
+
+```c
+static void halt(void) {
+    for (;;) __asm__ volatile ("hlt");
+}
+
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) halt();
+    if (framebuffer_request.response == NULL
+        || framebuffer_request.response->framebuffer_count < 1) halt();
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+
+    /* Draw a white diagonal line to prove we are alive. */
+    volatile uint32_t *pixels = fb->address;
+    for (size_t i = 0; i < 100; i++) {
+        pixels[i * (fb->pitch / 4) + i] = 0xffffff;
+    }
+    halt();
+}
+```
+
+Always check that a response exists before using it. If the bootloader could not satisfy a request, the response pointer stays `NULL`.
+
+## What state does your kernel start in?
+
+The Limine specification defines it exactly. On x86-64:
+
+| Thing | State at `kmain` |
+| --- | --- |
+| CPU mode | 64-bit long mode, paging on (4-level unless you ask for 5-level) |
+| Your kernel | Loaded at its linked address, at or above `0xffffffff80000000` |
+| All physical memory | Also mapped at a fixed offset: the higher-half direct map (HHDM), given by the HHDM response |
+| Stack | `rsp` points at a stack of at least 64 KiB, in bootloader-reclaimable memory |
+| Interrupts | Disabled (`IF` clear); the IDT is not set up. You must load your own |
+| GDT | A temporary one from Limine. Load your own before relying on it |
+| Legacy PIC | All IRQs masked |
+
+<Callout type="note" title="The higher-half direct map">
+Your kernel often needs to read or write a *physical* address, for example a page table. Limine maps all of physical memory starting at a virtual address it reports in the HHDM response. To reach physical address `p`, use virtual address `p + hhdm_offset`. The memory management stage relies on this.
+</Callout>
+
+## Building a bootable image
+
+A Limine boot image is a small file tree packed into an ISO (or a disk image):
+
+```text
+iso_root/
+├── boot/
+│   ├── kernel                    your ELF kernel
+│   └── limine/
+│       ├── limine.conf           boot menu configuration
+│       ├── limine-bios.sys       BIOS stage
+│       ├── limine-bios-cd.bin    BIOS CD boot
+│       └── limine-uefi-cd.bin    UEFI CD boot
+└── EFI/BOOT/
+    └── BOOTX64.EFI               UEFI loader
+```
+
+The configuration file names your kernel:
+
+```text
+timeout: 3
+
+/My OS
+    protocol: limine
+    path: boot():/boot/kernel
+```
+
+The `limine-*` files come from a Limine binary release. `xorriso` packs the tree into an ISO, and `limine bios-install` makes it bootable on BIOS machines too. The exact commands change between Limine releases, so copy them from the official C template linked below, which builds, packs and runs everything with `make run`.
+
+<PracticalExample title="Your first run">
+1. Clone the Limine C template and run `make run` (or `make run-uefi`). You should see a coloured gradient: the template's `kmain`.
+2. Replace its `kmain` with the code above. Run again: a white diagonal line.
+3. Add the serial port code from the [kernels lesson](/learn/kernel-introduction) and run with `-serial stdio`. Print `Hello from my kernel!` to your terminal.
+
+You now have a 64-bit kernel that boots on BIOS and UEFI, and a way to see what it is doing.
+</PracticalExample>
+
+<Callout type="warning" title="Common problems">
+- **Nothing happens and QEMU sits at the Limine menu**: check `path:` in `limine.conf` matches where you copied the kernel.
+- **"Kernel too old" or a revision error**: your `LIMINE_BASE_REVISION` is newer than the Limine binary you used. Update Limine.
+- **Responses are NULL**: the request sections were discarded. Check the linker script uses `KEEP` and the requests are marked `used`.
+</Callout>
+
+<Callout type="remember">
+A Limine kernel declares requests in its own file; the bootloader fills in the responses and starts the kernel in 64-bit mode, in the higher half, with a stack.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Limine requests are ID-tagged structures in a special section; responses come back as pointers.
+- Always check `LIMINE_BASE_REVISION_SUPPORTED` and that each response is not `NULL`.
+- The kernel starts in 64-bit mode with paging, a 64 KiB stack and interrupts off; it must load its own GDT and IDT.
+- All physical memory is reachable through the HHDM offset.
+
+**Milestone:** boot your own kernel and print a message. **Next stage:** [Basic output](/learn/basic-output).
+</Summary>

@@ -1,0 +1,173 @@
+---
+title: Linkers and linker scripts
+description: How object files become one kernel image, what sections and symbols are, and how a linker script decides where everything lives in memory.
+type: tutorial
+difficulty: beginner
+category: development-environment
+order: 3
+estimatedTime: 15
+architecture: generic
+prerequisites:
+  - cross-compiler
+related:
+  - booting-with-limine
+  - emulators-and-debugging
+sources:
+  - title: GNU ld manual – Scripts
+    url: https://sourceware.org/binutils/docs/ld/Scripts.html
+  - title: OSDev Wiki – Linker Scripts
+    url: https://wiki.osdev.org/Linker_Scripts
+  - title: OSDev Wiki – ELF
+    url: https://wiki.osdev.org/ELF
+---
+
+<LearningObjectives>
+- Describe what a compiler produces and what a linker does with it.
+- Name the standard sections and what goes in each.
+- Read and write a kernel linker script.
+- Inspect a kernel with `readelf`, `objdump` and `nm`.
+</LearningObjectives>
+
+## What is a linker?
+
+The compiler turns each `.c` file into an <Term id="object-file">object file</Term> (`.o`) on its own. An object file is almost machine code, but with holes: when `main.c` calls a function in `serial.c`, the compiler does not know where that function will end up, so it leaves a note saying "fill in the address of `serial_puts` here".
+
+The <Term id="linker">linker</Term> takes all the object files, places them in memory one after another, works out every address, and fills in all the holes. The result is one executable file: your kernel.
+
+<Diagram
+  caption="Compiling turns each source file into an object file; linking combines them, guided by the linker script."
+  chart={`flowchart LR
+  A["main.c"] -- compile --> A2["main.o"]
+  B["serial.c"] -- compile --> B2["serial.o"]
+  C["entry.asm"] -- assemble --> C2["entry.o"]
+  A2 --> L{{"linker"}}
+  B2 --> L
+  C2 --> L
+  S["linker.ld"] -. rules .-> L
+  L --> K["kernel (ELF)"]`}
+/>
+
+## Sections and symbols
+
+Inside an object file, code and data are grouped into <Term id="section">sections</Term> by kind:
+
+| Section | Holds | Permissions it needs |
+| --- | --- | --- |
+| `.text` | Machine code | Read and execute |
+| `.rodata` | Constants and string literals | Read only |
+| `.data` | Global variables with a starting value | Read and write |
+| `.bss` | Global variables that start at zero | Read and write; takes no space in the file |
+
+A **symbol** is a name with an address: every function and global variable is one. `nm kernel` lists them. When something crashes at address `0xffffffff80001234`, symbols are how you find out which function that is.
+
+### Why .bss takes no space
+
+Thousands of zero bytes would be a waste to store in the file, so `.bss` only records its size. Whoever loads the program must fill that memory with zeros. Limine and GRUB do this for you when they load an ELF kernel; if you ever write your own loader, you must do it yourself.
+
+## What does a linker script do?
+
+For a normal program, the operating system decides where it lives, and the linker uses a built-in default script. A kernel has nobody to decide for it, so you write a <Term id="linker-script">linker script</Term> that says:
+
+- **Where the kernel sits in memory**: its starting address.
+- **Which section goes where**, and in what order.
+- **What the entry point is**: the first instruction to run.
+- **Alignment**: sections on page boundaries so they can get different permissions.
+
+Here is a typical script for a higher-half x86-64 kernel, simplified from the official Limine template:
+
+```ld
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(kmain)
+
+PHDRS {
+    text   PT_LOAD FLAGS(5);   /* read + execute */
+    rodata PT_LOAD FLAGS(4);   /* read */
+    data   PT_LOAD FLAGS(6);   /* read + write */
+}
+
+SECTIONS {
+    . = 0xffffffff80000000;            /* start of the top 2 GiB */
+    kernel_start = .;
+
+    .text : { *(.text .text.*) } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .rodata : { *(.rodata .rodata.*) } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    .data : { *(.data .data.*) } :data
+    .bss  : { *(.bss .bss.*) *(COMMON) } :data
+
+    kernel_end = .;
+
+    /DISCARD/ : { *(.eh_frame*) *(.note .note.*) }
+}
+```
+
+Reading it line by line:
+
+<Steps>
+**`ENTRY(kmain)`** records `kmain` as the entry point in the ELF header, which the bootloader jumps to.
+
+**`. = 0xffffffff80000000;`** sets the **location counter**, the address where the next thing goes. Here, the kernel starts at the bottom of the top 2 GiB of virtual memory.
+
+**`.text : { *(.text .text.*) }`** gathers the `.text` sections from every object file (`*`) into one output `.text` section.
+
+**`ALIGN(CONSTANT(MAXPAGESIZE))`** moves to the next page boundary, so each group can be mapped with its own permissions.
+
+**`PHDRS` and `:text`** create ELF **program headers**, the "load this range with these permissions" instructions a loader actually follows.
+
+**`kernel_start = .;`** defines a symbol your C code can use to find the kernel's own bounds, for example to avoid handing that memory out.
+</Steps>
+
+Using a symbol from the linker script in C:
+
+```c
+extern char kernel_start[], kernel_end[];   /* addresses only; there is no data here */
+
+size_t kernel_size(void) {
+    return (size_t)(kernel_end - kernel_start);
+}
+```
+
+<Callout type="note" title="Sections and segments">
+ELF has two views of the same file. **Sections** (`.text`, `.data`) are for the linker and debugger. **Segments**, described by program headers, are for loaders: "copy these bytes to this address, readable and executable". Bootloaders only look at segments.
+</Callout>
+
+## Looking inside your kernel
+
+| Command | Shows |
+| --- | --- |
+| `readelf -h kernel` | The ELF header, including the entry point |
+| `readelf -l kernel` | Program headers: what gets loaded where, with which permissions |
+| `readelf -S kernel` | All sections, their addresses and sizes |
+| `nm -n kernel` | Symbols sorted by address |
+| `objdump -d kernel` | Disassembly of the code |
+| `addr2line -e kernel 0xffffffff80001234` | Which source line an address belongs to (needs `-g`) |
+
+<PracticalExample title="Finding which function crashed">
+Your kernel prints `page fault at rip=0xffffffff80002a17`. To find out where that is:
+
+```bash
+addr2line -f -e kernel 0xffffffff80002a17
+# vmm_map_page
+# src/vmm.c:88
+```
+
+Build with `-g` so the kernel carries debug information. The bootloader ignores it, so it costs nothing at run time.
+</PracticalExample>
+
+<Callout type="remember">
+The compiler makes object files with holes; the linker places everything and fills the holes. For a kernel, your linker script decides every address.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Object files contain sections (`.text`, `.rodata`, `.data`, `.bss`) and symbols, with unresolved references.
+- The linker places sections and resolves every address into one ELF file.
+- A kernel linker script sets the load address, the entry point, section order, alignment and permissions.
+- `readelf`, `nm`, `objdump` and `addr2line` let you see inside the result.
+
+**Next:** [Emulators and debugging](/learn/emulators-and-debugging).
+</Summary>

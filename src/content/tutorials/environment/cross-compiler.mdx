@@ -1,0 +1,146 @@
+---
+title: Building a cross-compiler
+description: Why your system compiler is the wrong tool for a kernel, and how to get a compiler that targets a bare machine.
+type: tutorial
+difficulty: beginner
+category: development-environment
+order: 2
+estimatedTime: 15
+architecture: generic
+prerequisites:
+  - c-and-assembly-for-kernels
+related:
+  - linkers-and-linker-scripts
+  - emulators-and-debugging
+sources:
+  - title: OSDev Wiki – GCC Cross-Compiler
+    url: https://wiki.osdev.org/GCC_Cross-Compiler
+  - title: OSDev Wiki – Why do I need a Cross Compiler?
+    url: https://wiki.osdev.org/Why_do_I_need_a_Cross_Compiler%3F
+  - title: OSDev Wiki – Libgcc without red zone
+    url: https://wiki.osdev.org/Libgcc_without_red_zone
+  - title: Clang – Cross-compilation using Clang
+    url: https://clang.llvm.org/docs/CrossCompilation.html
+---
+
+<LearningObjectives>
+- Explain why the compiler that came with your system is a poor fit for a kernel.
+- Read a target triplet such as `x86_64-elf`.
+- Get a working cross-compiler, either by building GCC or by using Clang.
+</LearningObjectives>
+
+## What is a cross-compiler?
+
+A <Term id="cross-compiler">cross-compiler</Term> runs on one system but produces code for another. Phone apps are built this way: the compiler runs on a laptop, the code runs on a phone.
+
+Your kernel is the same situation. The compiler runs on Linux, macOS or Windows, but the code runs on a bare machine with no operating system at all.
+
+## Why not use the compiler you already have?
+
+The `gcc` or `clang` that came with your system is configured for your system. It quietly assumes things that are false inside a kernel:
+
+- It links in the system's C library and start-up files.
+- It may target your host's object format: Mach-O on macOS, PE on Windows, instead of the ELF your bootloader expects.
+- It may enable features your kernel is not ready for, such as stack protection that calls into a library, or position-independent code.
+
+It often seems to work at first, then breaks in confusing ways much later. A cross-compiler that targets "no operating system" removes the whole category of problems.
+
+## Target triplets
+
+A compiler's target is named by a **triplet**: architecture, vendor (often left out) and operating system or format.
+
+| Triplet | Means |
+| --- | --- |
+| `x86_64-elf` | 64-bit x86, no OS, ELF output: for a 64-bit kernel |
+| `i686-elf` | 32-bit x86, no OS, ELF output: for a 32-bit kernel |
+| `aarch64-elf` | 64-bit ARM, no OS |
+| `riscv64-elf` | 64-bit RISC-V, no OS |
+| `x86_64-linux-gnu` | 64-bit x86 Linux: your desktop compiler, **not** what you want |
+
+## How do you get one?
+
+### Option 1: Clang
+
+Clang is a cross-compiler out of the box: one binary can target every architecture LLVM supports. You choose the target with a flag:
+
+```bash
+clang --target=x86_64-unknown-none-elf -ffreestanding -c kernel.c -o kernel.o
+ld.lld -T linker.ld -o kernel kernel.o
+```
+
+This is the quickest way to start, and it is what many modern templates (including Limine's) support.
+
+### Option 2: build GCC yourself
+
+The traditional route is to build **Binutils** (assembler and linker) and **GCC** from source for your target. It takes 15 to 60 minutes of build time.
+
+<Steps>
+**Install the build dependencies**: a host compiler, Make, Bison, Flex, GMP, MPFR, MPC and Texinfo, from your package manager.
+
+**Choose where to install**, and put it on your `PATH`.
+
+**Build Binutils** for the target.
+
+**Build GCC** for the target. You only need the compiler and **libgcc**, a small support library GCC relies on (for example for 64-bit division on 32-bit targets).
+</Steps>
+
+```bash
+export PREFIX="$HOME/opt/cross"
+export TARGET=x86_64-elf
+export PATH="$PREFIX/bin:$PATH"
+
+# Binutils: assembler, linker, objdump, readelf...
+mkdir build-binutils && cd build-binutils
+../binutils-x.y.z/configure --target=$TARGET --prefix="$PREFIX" \
+    --with-sysroot --disable-nls --disable-werror
+make -j"$(nproc)" && make install
+cd ..
+
+# GCC: just the C compiler and libgcc, with no C library headers
+mkdir build-gcc && cd build-gcc
+../gcc-x.y.z/configure --target=$TARGET --prefix="$PREFIX" \
+    --disable-nls --enable-languages=c,c++ --without-headers
+make -j"$(nproc)" all-gcc all-target-libgcc
+make install-gcc install-target-libgcc
+```
+
+Replace `x.y.z` with the versions you downloaded. Building in a separate directory, not inside the source tree, avoids hard-to-diagnose failures.
+
+<Callout type="warning" title="x86-64: libgcc and the red zone">
+x86-64 kernels are compiled with `-mno-red-zone` (see the [kernels lesson](/learn/kernel-introduction)). The default `libgcc` for `x86_64-elf` is built *with* the red zone, which can corrupt the stack if an interrupt arrives inside a libgcc function. The OSDev Wiki's "Libgcc without red zone" page shows the small configuration change that builds a red-zone-free libgcc.
+</Callout>
+
+### Check that it works
+
+```bash
+x86_64-elf-gcc --version
+x86_64-elf-gcc -dumpmachine   # prints: x86_64-elf
+```
+
+## The flags you will use
+
+| Flag | Why |
+| --- | --- |
+| `-ffreestanding` | No standard library; `main` is not special |
+| `-nostdlib` (when linking) | Do not link the C library or start-up files |
+| `-fno-stack-protector` | Stack protection calls library functions you do not have |
+| `-fno-pic` / `-fno-pie` | Do not generate position-independent code (unless your design needs it) |
+| `-mno-red-zone` | x86-64: interrupts would overwrite the red zone |
+| `-mno-sse -mno-mmx -mno-80387` | x86-64: keep floating-point and SIMD registers out of the kernel until you save and restore them |
+| `-mcmodel=kernel` | x86-64: code linked in the top 2 GiB of the address space |
+| `-lgcc` (when linking) | Link libgcc for helper routines |
+
+<Callout type="remember">
+Build your kernel with a compiler that targets a bare machine: a GCC cross-compiler such as `x86_64-elf-gcc`, or Clang with `--target`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Your system compiler assumes your operating system; a kernel needs a compiler that assumes none.
+- Target triplets like `x86_64-elf` name the architecture and the lack of an OS.
+- Clang can target bare metal with a flag; GCC must be built as a cross-compiler with Binutils.
+- Kernel flags turn off the library, stack protection, the red zone and floating point.
+
+**Next:** [Linkers and linker scripts](/learn/linkers-and-linker-scripts).
+</Summary>

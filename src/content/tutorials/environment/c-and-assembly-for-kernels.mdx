@@ -1,0 +1,220 @@
+---
+title: C and assembly for kernel work
+description: The parts of C that change when there is no operating system underneath you, and just enough assembly to read and write kernel code.
+type: tutorial
+difficulty: beginner
+category: development-environment
+order: 1
+estimatedTime: 18
+architecture: x86-64
+prerequisites:
+  - kernel-introduction
+related:
+  - cross-compiler
+  - linkers-and-linker-scripts
+sources:
+  - title: GCC manual – Extended Asm
+    url: https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html
+  - title: GCC manual – C Dialect Options (-ffreestanding)
+    url: https://gcc.gnu.org/onlinedocs/gcc/C-Dialect-Options.html
+  - title: System V AMD64 ABI
+    url: https://gitlab.com/x86-psABIs/x86-64-ABI
+  - title: OSDev Wiki – Inline Assembly
+    url: https://wiki.osdev.org/Inline_Assembly
+---
+
+<LearningObjectives>
+- List what you lose, and what you keep, when writing freestanding C.
+- Write the four memory functions every kernel must provide.
+- Use `volatile`, fixed-width types and packed structs correctly for hardware.
+- Read GCC inline assembly and the x86-64 calling convention.
+</LearningObjectives>
+
+## What changes when you write C for a kernel?
+
+Most of C stays the same: variables, functions, pointers, structs and control flow all work exactly as before. What disappears is everything that normally comes from the operating system and its C library. In a <Term id="freestanding">freestanding</Term> program there is no `printf`, no `malloc`, no files and no `main` called for you.
+
+The C standard promises that a few headers still work in freestanding code, because they only define types and macros. These are the ones you will use every day:
+
+| Header | Gives you |
+| --- | --- |
+| `stdint.h` | Exact-size integers: `uint8_t`, `uint32_t`, `uint64_t`, `uintptr_t` |
+| `stddef.h` | `size_t`, `NULL`, `offsetof` |
+| `stdbool.h` | `bool`, `true`, `false` |
+| `stdarg.h` | `va_list`, for writing your own `printf` |
+| `stdnoreturn.h` | `noreturn`, for functions such as a halt loop |
+
+## The four functions you must write
+
+Even with `-ffreestanding`, GCC and Clang may turn a struct copy or a zeroing loop into a call to `memcpy` or `memset`. They expect you to provide `memcpy`, `memmove`, `memset` and `memcmp`. Write them first, in their own file:
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+
+void *memcpy(void *dest, const void *src, size_t n) {
+    uint8_t *d = dest;
+    const uint8_t *s = src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dest;
+}
+
+void *memset(void *s, int c, size_t n) {
+    uint8_t *p = s;
+    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)c;
+    return s;
+}
+
+/* Like memcpy, but safe when the two areas overlap. */
+void *memmove(void *dest, const void *src, size_t n) {
+    uint8_t *d = dest;
+    const uint8_t *s = src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+    return dest;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *x = a, *y = b;
+    for (size_t i = 0; i < n; i++) {
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    }
+    return 0;
+}
+```
+
+They are slow but correct. You can speed them up much later; correctness is what matters now.
+
+## C features that matter more in a kernel
+
+### Fixed-width types
+
+Hardware structures have exact sizes. A page table entry is 64 bits, a port number is 16 bits. Always use `uint64_t`, `uint16_t` and friends for anything the hardware reads, never `int` or `long`, whose sizes vary.
+
+### volatile
+
+The compiler assumes memory only changes when your code changes it, and removes reads and writes it thinks are pointless. That is wrong for device registers and anything an interrupt handler changes. `volatile` tells the compiler that every access matters:
+
+```c
+/* A device register at a fixed address. Without volatile, the
+   compiler could read it once and loop forever on a stale value. */
+volatile uint32_t *status = (volatile uint32_t *)0xFEE00300;
+while (*status & (1u << 12)) {
+    /* wait for the device */
+}
+```
+
+### Packed structs and bit fields
+
+Compilers add padding between struct fields for speed. Hardware formats have no padding, so mark those structs as packed and check their size at compile time:
+
+```c
+struct __attribute__((packed)) idt_pointer {
+    uint16_t limit;
+    uint64_t base;
+};
+_Static_assert(sizeof(struct idt_pointer) == 10, "IDT pointer must be 10 bytes");
+```
+
+Prefer shifts and masks (`value & (1ull << 63)`) over C bit-fields for hardware: the order of bit-fields in memory is up to the compiler.
+
+## Just enough assembly
+
+Some things C cannot express: loading special registers, enabling interrupts, the very first instruction after the bootloader. For those you use <Term id="assembly">assembly</Term>, either in separate `.S` or `.asm` files, or inline inside C.
+
+### Two spellings of x86 assembly
+
+| | AT&T syntax (GNU as, GCC inline asm) | Intel syntax (NASM, manuals) |
+| --- | --- | --- |
+| Operand order | source, destination | destination, source |
+| Registers | `%rax` | `rax` |
+| Immediates | `$5` | `5` |
+| Example | `movq $5, %rax` | `mov rax, 5` |
+
+Both produce the same machine code. Intel's manuals use Intel syntax; GCC's inline assembly uses AT&T by default.
+
+### Inline assembly
+
+GCC's extended inline assembly lets you drop a few instructions into a C function and connect them to C variables:
+
+```c
+static inline uint64_t read_cr3(void) {
+    uint64_t value;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(value));
+    return value;
+}
+
+static inline void write_cr3(uint64_t value) {
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(value) : "memory");
+}
+```
+
+The parts after the instruction string are, in order:
+
+<Steps>
+**Outputs**: `"=r"(value)` means "put the result in any register, then copy it into `value`".
+
+**Inputs**: `"r"(value)` means "load `value` into any register first". Operands are numbered from 0, outputs first, so the instruction refers to them as `%0`, `%1` and so on. Registers themselves need a double `%%`.
+
+**Clobbers**: `"memory"` warns the compiler that memory may have changed, so it must not keep values cached in registers across this point.
+</Steps>
+
+`volatile` after `__asm__` stops the compiler from deleting or moving the instruction because its output looks unused.
+
+## The calling convention
+
+When C calls a function, both sides must agree where the arguments go. That agreement is the <Term id="calling-convention">calling convention</Term>. You need it whenever assembly calls C or C calls assembly. On x86-64 kernels the System V convention is used:
+
+| What | Where |
+| --- | --- |
+| Integer and pointer arguments 1 to 6 | `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` |
+| More arguments | On the stack |
+| Return value | `rax` |
+| Must be preserved by the called function | `rbx`, `rbp`, `r12` to `r15`, and `rsp` |
+| May be overwritten by the called function | `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11` |
+| Stack alignment | `rsp` must be a multiple of 16 just before a `call` |
+
+<Callout type="warning" title="Interrupt handlers break these rules">
+An interrupt can arrive between any two instructions, so an interrupt handler must save every register it touches, including the ones a normal function may overwrite. That is why handlers start in assembly. The [interrupts lesson](/learn/interrupts-and-exceptions) shows how.
+</Callout>
+
+<PracticalExample title="Calling a C function from assembly">
+Here a NASM routine passes two arguments to a C function `log_value(const char *name, uint64_t value)`:
+
+```nasm
+extern log_value
+section .rodata
+name: db "cr0", 0
+
+section .text
+global show_cr0
+show_cr0:
+    sub rsp, 8          ; re-align the stack to 16 bytes (the call pushed 8)
+    lea rdi, [rel name] ; argument 1: pointer to the string
+    mov rsi, cr0        ; argument 2: the value of CR0
+    call log_value
+    add rsp, 8
+    ret
+```
+
+The first argument goes in `rdi`, the second in `rsi`, exactly as the table says, and the stack is kept 16-byte aligned for the call.
+</PracticalExample>
+
+<Callout type="remember">
+Freestanding C is ordinary C without a library. Provide the four memory functions, use exact-size types and `volatile` for hardware, and drop into assembly only where C cannot reach.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Only type-and-macro headers like `stdint.h` and `stddef.h` exist in freestanding C.
+- Compilers may call `memcpy`, `memmove`, `memset` and `memcmp`, so you must write them.
+- `volatile`, fixed-width integers and packed structs keep the compiler from breaking hardware access.
+- Inline assembly connects instructions to C variables through outputs, inputs and clobbers.
+- The System V calling convention passes the first six arguments in `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`.
+
+**Next:** [Building a cross-compiler](/learn/cross-compiler).
+</Summary>
