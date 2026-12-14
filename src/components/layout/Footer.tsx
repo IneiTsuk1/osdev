@@ -18,6 +18,7 @@ export function Footer() {
           <Link to="/learn" className="hover:text-fg">Learn</Link>
           <Link to="/reference" className="hover:text-fg">Reference</Link>
           <Link to="/glossary" className="hover:text-fg">Glossary</Link>
+          <Link to="/resources" className="hover:text-fg">Resources</Link>
           <Link to="/about" className="hover:text-fg">About</Link>
           <a href={site.repository} className="hover:text-fg">GitHub</a>
         </nav>

@@ -10,6 +10,7 @@ import type { Section } from '@/types/content'
 import { ArticleHeader } from './ArticleHeader'
 import { ArticleNavigation } from './ArticleNavigation'
 import { CompleteToggle } from './CompleteToggle'
+import { FurtherReading } from './FurtherReading'
 import { RelatedArticles } from './RelatedArticles'
 import { SourceReferences } from './SourceReferences'
 import { TableOfContents } from './TableOfContents'
@@ -72,6 +73,7 @@ export function DocumentPage({ section }: { section: Section }) {
         )}
         {section !== 'reference' && <CompleteToggle slug={entry.slug} label={section === 'build' ? 'step' : 'lesson'} />}
         <RelatedArticles entry={entry} />
+        <FurtherReading slug={entry.slug} />
         <SourceReferences entry={entry} />
         <ArticleNavigation entry={entry} />
       </article>

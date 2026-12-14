@@ -1,6 +1,7 @@
 import { readContent } from '../../plugins/content-index'
 import { describe, expect, it } from 'vitest'
 import { stages } from '@/config/curriculum'
+import { books, furtherReading } from '@/config/resources'
 import { getTerm } from '@/features/glossary/glossaryData'
 import { glossary } from '@/features/glossary/glossaryData'
 import { allEntries, buildSteps, getEntry, learningPath, neighbours } from '@/lib/content'
@@ -17,6 +18,14 @@ describe('real content', () => {
     expect(buildSteps.every((e, i) => e.title.startsWith(`Step ${i + 1}:`))).toBe(true)
     expect(neighbours(buildSteps[0]).next?.slug).toBe(buildSteps[1].slug)
     expect(neighbours(buildSteps[0]).prev).toBeUndefined()
+  })
+
+  it('further reading points at real pages and known books', () => {
+    const ids = books.map((b) => b.id)
+    for (const [slug, readings] of Object.entries(furtherReading)) {
+      expect(getEntry(slug), slug).toBeDefined()
+      for (const r of readings) expect(ids, `${slug}: ${r.book}`).toContain(r.book)
+    }
   })
 
   it('links each lesson to the next', () => {

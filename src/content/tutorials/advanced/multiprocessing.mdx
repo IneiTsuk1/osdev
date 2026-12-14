@@ -20,6 +20,8 @@ sources:
     url: https://wiki.osdev.org/Spinlock
   - title: Limine boot protocol (MP feature)
     url: https://codeberg.org/Limine/limine-protocol
+  - title: "Arpaci-Dusseau – Operating Systems: Three Easy Pieces (Common Concurrency Problems)"
+    url: https://ostep.org
 ---
 
 <LearningObjectives>
@@ -143,7 +145,7 @@ static inline void spin_unlock_irqrestore(struct spinlock *l, uint64_t flags) {
 Interrupts stay off while the lock is held: if an interrupt handler on the same core tried to take the same lock, it would spin forever waiting for code that cannot run.
 
 <Callout type="danger" title="Deadlock">
-If core A holds lock 1 and wants lock 2, while core B holds lock 2 and wants lock 1, both spin forever. Pick a fixed order for your locks and always take them in that order.
+If core A holds lock 1 and wants lock 2, while core B holds lock 2 and wants lock 1, both spin forever. A deadlock needs four things at once: a lock can be held by only one core (**mutual exclusion**), a core **holds one lock while waiting** for another, locks cannot be taken away (**no preemption**), and there is a **cycle** of cores each waiting for the next. Break any one and deadlock is impossible. The usual choice is to break the cycle: pick a fixed order for your locks and always take them in that order.
 </Callout>
 
 ### Inter-processor interrupts and TLB shootdowns

@@ -74,3 +74,12 @@ test('build guide lists the steps and explains each code block', async ({ page }
   await page.goto('/build')
   await expect(page.getByText('1 of 6 steps completed')).toBeVisible()
 })
+
+test('resources page lists the books and lessons link to chapters', async ({ page }) => {
+  await page.goto('/resources')
+  await expect(page.getByRole('heading', { name: 'Operating Systems: Three Easy Pieces' })).toBeVisible()
+  await page.goto('/learn/scheduling')
+  await expect(page.getByRole('heading', { name: 'Further reading in books' })).toBeVisible()
+  await page.getByRole('link', { name: 'Operating Systems: Three Easy Pieces' }).click()
+  await expect(page).toHaveURL(/\/resources#ostep/)
+})

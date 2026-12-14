@@ -8,6 +8,7 @@ A learning and reference platform for operating system development, from first p
 
 - **Learning path** in eight stages, from foundations to advanced systems, with a milestone per stage
 - **Build your own OS**: a hands-on, step-by-step guide to writing a small x86-64 kernel, with an explanation under every code block and links back to the lessons; finished code for each step is in `examples/build-your-own-os`
+- **Resources**: recommended textbooks with chapter-level "further reading" on every lesson
 - **Technical reference** organised by topic and marked by architecture (x86, x86-64, ARM64, RISC-V)
 - **MDX content**: lessons are Markdown files with embedded interactive components
 - Interactive diagrams (fetch-decode-execute CPU model, computing stack, memory hierarchy, x86-64 address splitter) and Mermaid diagrams

@@ -128,13 +128,23 @@ void wake_all(struct wait_queue *q) {
 
 The keyboard handler from the [keyboard lesson](/learn/keyboard) can now call `wake_all(&keyboard_waiters)` after buffering a character, and a shell blocked in `read` wakes up instantly instead of polling.
 
+## How do you judge a scheduler?
+
+"Good" depends on what you measure. Two numbers matter most:
+
+- **Turnaround time**: how long from the moment a job arrives until it finishes. Batch work, like compiling a big program, cares about this.
+- **Response time**: how long from the moment a job arrives until it first gets to run. Interactive programs, like a shell or an editor, care about this.
+
+The two pull in opposite directions. Suppose three jobs arrive together, each needing 30 ms of CPU. Running them one after another finishes them at 30, 60 and 90 ms: the average turnaround is 60 ms, but the last job waits 60 ms before it even starts. Round robin with a 10 ms slice starts all three within 20 ms, so response time is excellent, but now all three finish near the end, at 70, 80 and 90 ms, so the average turnaround grows to 80 ms. Every policy below is a different trade between these two numbers.
+
 ## Other policies
 
 | Policy | Idea | Trade-off |
 | --- | --- | --- |
 | Round robin | Equal slices in turn | Simple and fair, but ignores priority |
+| Shortest job first | Run the job that needs the least CPU time next; with preemption, switch whenever a shorter job arrives | Gives the best average turnaround, but the kernel rarely knows how long a job will run, and long jobs can starve |
 | Priority levels | Always run the highest-priority ready thread | Low priorities can starve; add aging |
-| Multilevel feedback queue | Threads that use their whole slice drop in priority; threads that block early stay high | Favours interactive programs; used in many classic Unix systems |
+| Multilevel feedback queue | Threads that use their whole slice drop in priority; threads that block early stay high. Every so often, all threads are moved back to the top | Guesses which jobs are short or interactive by watching them, without being told. The periodic boost stops long jobs starving. Used in many classic Unix systems |
 | Fair-share / virtual runtime | Run the thread that has had the least CPU time, weighted by priority | Linux's CFS and EEVDF schedulers work this way |
 
 <PracticalExample title="Seeing preemption work">

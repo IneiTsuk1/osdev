@@ -19,6 +19,8 @@ sources:
     url: https://wiki.osdev.org/Setting_Up_Paging
   - title: Intel SDM Volume 3A – Chapter 4, Paging
     url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: "Arpaci-Dusseau – Operating Systems: Three Easy Pieces (Beyond Physical Memory chapters)"
+    url: https://ostep.org
 ---
 
 <LearningObjectives>
@@ -142,6 +144,18 @@ For copying entries 256 to 511 to keep working, every kernel PML4 entry must exi
 4. Map the HHDM: every usable, reclaimable, kernel and framebuffer range from the memory map at physical + `hhdm_offset`.
 5. Load your PML4 into `CR3`. If you missed anything that is in use, the very next instruction or stack access will page fault, and your exception handler will tell you which address.
 </PracticalExample>
+
+## Going further: when RAM runs out
+
+Everything above maps memory as soon as it is needed. Bigger kernels use page faults on purpose, to do less work and to use more memory than the machine has:
+
+- **Demand paging.** When a program is loaded, map nothing. The first touch of each page causes a page fault; the handler sees the address is valid, allocates a frame, fills it (from the file, or with zeros) and maps it. Pages a program never touches never cost a frame.
+- **Copy-on-write.** When a process is copied, both copies share the same frames, mapped read-only. Only when one of them writes to a page does the fault handler give it a private copy.
+- **Swapping.** When free frames run out, the kernel picks a page that is in use, writes it to disk, and marks its entry not present. If the page is touched again, the fault handler reads it back.
+
+Choosing *which* page to evict is the **page replacement** problem. The ideal is the page that will not be needed for the longest time, which cannot be known in advance. Real kernels approximate "least recently used" cheaply with the **clock algorithm**: the CPU sets the accessed bit in a page table entry whenever the page is used, and the kernel sweeps round the frames, clearing accessed bits and evicting the first page whose bit is already clear. If programs need more pages than fit in RAM at once, the system spends its time swapping instead of working. This is called **thrashing**.
+
+None of this is needed for a first kernel, but it explains why the page fault handler becomes one of the most important functions in a mature one.
 
 <Callout type="remember">
 The VMM's core is `map_page(virt, phys, flags)`: walk four levels, creating tables as needed, write the final entry, flush the TLB. The kernel lives in the upper half of every address space.

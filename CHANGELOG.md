@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+Resources and further reading.
+
+- New `/resources` page: the three textbooks (OSTEP, Silberschatz's Operating System Concepts 8th edition, Stallings's Internals and Design Principles 7th edition) with citations, our own descriptions, edition notes and links to the official book pages, plus free online references
+- Lessons and build steps show a "Further reading in books" box with the matching chapters (data in `src/config/resources.ts`)
+- Lessons extended with theory checked against the books: scheduler metrics and shortest-job-first (Scheduling), demand paging, copy-on-write, swapping and page replacement (Virtual memory manager), fork, exec and wait (Processes and threads), and the four conditions for deadlock (Multiprocessing)
+
 ## 0.3.0
 
 Build your own OS.

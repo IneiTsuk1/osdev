@@ -10,6 +10,7 @@ const links = [
   { to: '/build', label: 'Build your OS' },
   { to: '/reference', label: 'Reference' },
   { to: '/glossary', label: 'Glossary' },
+  { to: '/resources', label: 'Resources' },
 ]
 
 export function Logo() {

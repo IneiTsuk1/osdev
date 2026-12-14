@@ -44,6 +44,7 @@ tests/unit, tests/e2e
 | `/build/:slug` | Build step |
 | `/reference` | Reference library |
 | `/reference/:slug` | Reference page |
+| `/resources` | Books and online references (`src/config/resources.ts`) |
 | `/glossary` | Glossary (`/glossary#id` jumps to a term) |
 | `/search?q=` | Search results |
 | `/about` | About |

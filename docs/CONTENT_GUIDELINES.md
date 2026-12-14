@@ -67,6 +67,10 @@ No imports needed.
 
 Fenced code blocks are highlighted automatically; always give a language (`c`, `nasm`, `asm`, `bash`, `makefile`, `text`). Add `title="src/main.c"` after the language to show a file name instead of the language.
 
+## Further reading from books
+
+`src/config/resources.ts` maps page slugs to book chapters, and each page shows them in a "Further reading in books" box. When you add a lesson, add its chapters there (a unit test checks the slugs). Cite chapters by number and title for fixed editions, and by title only for OSTEP, whose online version renumbers chapters. Use the books to check facts and as pointers for readers; never copy their text or figures.
+
 ## Build guide steps
 
 Steps live in `src/content/build/` with `type: guide`, a `category` from `buildParts` in `src/config/curriculum.ts`, and `order` equal to the step number. Titles start with "Step N:". Each step:

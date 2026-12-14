@@ -8,6 +8,7 @@ import GlossaryPage from '@/features/glossary/GlossaryPage'
 import HomePage from '@/features/home/HomePage'
 import LearnPage from '@/features/learning/pages/LearnPage'
 import ReferencePage from '@/features/reference/pages/ReferencePage'
+import ResourcesPage from '@/features/resources/ResourcesPage'
 import SearchPage from '@/features/search/SearchPage'
 import NotFound from './NotFound'
 
@@ -28,6 +29,7 @@ export const routes: RouteObject[] = [
         ],
       },
       { path: 'glossary', Component: GlossaryPage },
+      { path: 'resources', Component: ResourcesPage },
       { path: 'search', Component: SearchPage },
       { path: 'about', Component: AboutPage },
       { path: '*', Component: NotFound },

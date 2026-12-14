@@ -20,6 +20,8 @@ sources:
     url: https://wiki.osdev.org/Context_Switching
   - title: OSDev Wiki – Kernel Multitasking
     url: https://wiki.osdev.org/Kernel_Multitasking
+  - title: "Arpaci-Dusseau – Operating Systems: Three Easy Pieces (Interlude: Process API)"
+    url: https://ostep.org
 ---
 
 <LearningObjectives>
@@ -154,6 +156,20 @@ yield();   /* hand the CPU to the scheduler */
 <Callout type="warning" title="Interrupts during a switch">
 If a timer interrupt arrives halfway through `schedule_to`, the scheduler can be entered again while its data is inconsistent. On a single core, disable interrupts (`cli`) around scheduler code and restore them after. Multi-core kernels need locks as well; see the [multiprocessing lesson](/learn/multiprocessing).
 </Callout>
+
+## How do programs create processes?
+
+On Unix-like systems, a new process is made in two steps, and seeing why helps when you design your own system calls:
+
+<Steps>
+**`fork()`** makes a copy of the calling process: the same memory, the same open files, the same position in the code. Both copies return from `fork`, the parent with the child's process ID and the child with 0, which is how each knows which one it is.
+
+**`exec(path)`** replaces the calling process's program with a new one, loaded from a file. Open files are kept, which is how a shell sets up redirection between `fork` and `exec`.
+
+**`wait()`** lets the parent sleep until a child exits and collect its exit status. Until the parent does, the finished child's record is kept as a **zombie**, so the status is not lost.
+</Steps>
+
+Copying a whole address space just to replace it is wasteful, which is why `fork` is usually built with copy-on-write (see the [virtual memory manager](/learn/virtual-memory-manager)). Many hobby kernels skip `fork` and provide a single `spawn(path)` call instead, which creates a process and loads a program in one step. Both designs are valid.
 
 <Callout type="remember">
 A process owns resources; a thread runs code. A context switch pushes the callee-saved registers, swaps stack pointers and returns into the other thread. A new thread gets a hand-built stack that looks like it was switched out.
