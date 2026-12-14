@@ -49,3 +49,14 @@ test('marking a lesson complete updates progress', async ({ page }) => {
   await page.goto('/learn')
   await expect(page.getByText(/^1 of \d+ lessons completed$/)).toBeVisible()
 })
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`Mermaid diagrams render in the ${theme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: theme })
+    await page.addInitScript((t) => localStorage.setItem('osdev:theme', t), theme)
+    await page.goto('/learn/computer-architecture')
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    await expect(page.locator('figure svg').first()).toBeVisible()
+    await expect(page.getByText(/Diagram error/)).toHaveCount(0)
+  })
+}

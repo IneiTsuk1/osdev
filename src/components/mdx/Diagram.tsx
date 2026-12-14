@@ -6,6 +6,30 @@ import { useTheme } from '@/app/providers/ThemeProvider'
  *   <Diagram caption="..." chart={`flowchart LR; A-->B`} />
  * Mermaid is large, so it is only downloaded on pages that use a diagram.
  */
+/**
+ * Mermaid's colour parser only understands hex, rgb() and hsl(), but our theme
+ * uses modern CSS such as color-mix(). Paint each colour onto a 1-pixel canvas
+ * over the page background and read back a solid rgb() value.
+ */
+function solidColourReader(): (name: string) => string {
+  const css = getComputedStyle(document.documentElement)
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 1
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  const background = css.getPropertyValue('--bg').trim() || '#ffffff'
+  return (name) => {
+    const value = css.getPropertyValue(name).trim()
+    if (!ctx || !value) return value
+    ctx.clearRect(0, 0, 1, 1)
+    ctx.fillStyle = background
+    ctx.fillRect(0, 0, 1, 1)
+    ctx.fillStyle = value
+    ctx.fillRect(0, 0, 1, 1)
+    const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data
+    return `rgb(${r}, ${g}, ${b})`
+  }
+}
+
 export function Diagram({ chart, caption }: { chart: string; caption?: string }) {
   const { resolved } = useTheme()
   const id = 'mmd-' + useId().replace(/[^a-zA-Z0-9]/g, '')
@@ -16,8 +40,7 @@ export function Diagram({ chart, caption }: { chart: string; caption?: string })
     let cancelled = false
     import('mermaid')
       .then(async ({ default: mermaid }) => {
-        const css = getComputedStyle(document.documentElement)
-        const v = (n: string) => css.getPropertyValue(n).trim()
+        const v = solidColourReader()
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',
