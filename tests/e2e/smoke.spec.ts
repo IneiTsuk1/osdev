@@ -72,7 +72,7 @@ test('build guide lists the steps and explains each code block', async ({ page }
   await expect(page.getByRole('link', { name: /Booting with Limine/ }).first()).toBeVisible()
   await page.getByRole('button', { name: /Mark step as complete/ }).click()
   await page.goto('/build')
-  await expect(page.getByText('1 of 6 steps completed')).toBeVisible()
+  await expect(page.getByText(/^1 of \d+ steps completed$/)).toBeVisible()
 })
 
 test('resources page lists the books and lessons link to chapters', async ({ page }) => {

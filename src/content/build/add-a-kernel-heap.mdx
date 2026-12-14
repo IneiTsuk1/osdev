@@ -1,0 +1,306 @@
+---
+title: "Step 10: Add a kernel heap"
+description: Write kmalloc and kfree, so the kernel can ask for any number of bytes instead of whole 4 KiB frames.
+type: guide
+difficulty: intermediate
+category: memory
+order: 10
+estimatedTime: 35
+architecture: x86-64
+prerequisites:
+  - build-your-page-tables
+  - kernel-heap
+related:
+  - kernel-heap
+  - virtual-memory-manager
+  - physical-memory-manager
+sources:
+  - title: OSDev Wiki – Memory Allocation
+    url: https://wiki.osdev.org/Memory_Allocation
+  - title: OSDev Wiki – Heap
+    url: https://wiki.osdev.org/Heap
+---
+
+<LearningObjectives title="In this step you will">
+- Understand why a kernel needs a heap on top of the frame allocator.
+- Write a simple first-fit allocator with a header in front of every block.
+- Grow the heap by mapping new pages with the code from steps 8 and 9.
+- Merge freed blocks so memory can be used again.
+</LearningObjectives>
+
+## Why another allocator?
+
+The PMM only hands out whole 4 KiB frames. Most things a kernel creates are much smaller: a 64-byte process record, a 20-character string, a list node. Giving each one its own frame would waste nearly all of it.
+
+A **heap** sits on top. It takes pages from the PMM, maps them at its own virtual address with `vmm_map`, and cuts them into pieces of whatever size is asked for. In C programs this is `malloc` and `free`; in the kernel we call them `kmalloc` and `kfree`.
+
+Our heap keeps a **header** at the start of every block, saying how big the block is, whether it is free, and where the next block is. The blocks form a list that covers the whole heap:
+
+<Diagram
+  caption="The heap is a chain of blocks. Each has a header; kmalloc returns the address just after it."
+  chart={`flowchart LR
+  H1["header<br/>64 bytes, used"] --> D1["data"]
+  D1 --> H2["header<br/>128 bytes, free"]
+  H2 --> D2["(empty)"]
+  D2 --> H3["header<br/>3840 bytes, used"]
+  H3 --> D3["data"]`}
+/>
+
+<LearnMore slugs={['kernel-heap', 'virtual-memory-manager']} />
+
+## The heap: src/heap.h and src/heap.c
+
+```c title="src/heap.h"
+#pragma once
+#include <stddef.h>
+
+void heap_init(void);
+
+/* Allocate `size` bytes. Returns NULL if memory runs out. */
+void *kmalloc(size_t size);
+
+/* Give back memory from kmalloc. kfree(NULL) does nothing. */
+void kfree(void *pointer);
+```
+
+```c title="src/heap.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include "heap.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "print.h"
+
+/* The heap lives at its own virtual address, far from everything else,
+   and grows upwards one page at a time. */
+#define HEAP_START 0xffffc00000000000ull
+#define HEAP_MAX   (64ull * 1024 * 1024)     /* stop at 64 MiB */
+
+/* Every block, used or free, starts with this header. */
+struct block {
+    size_t size;            /* bytes available after the header */
+    bool free;
+    struct block *next;     /* the block that follows in memory  */
+};
+
+#define HEADER_SIZE ((sizeof(struct block) + 15) & ~(size_t)15)  /* 32 bytes */
+#define MIN_SPLIT   (HEADER_SIZE + 16)   /* don't make free blocks smaller than this */
+
+static struct block *first;      /* the lowest block */
+static uint64_t heap_end;        /* end of the mapped heap area */
+
+/* Map one more page at the end of the heap. Returns false if out of memory. */
+static bool grow_one_page(void) {
+    if (heap_end + PAGE_SIZE > HEAP_START + HEAP_MAX) return false;
+    uint64_t frame = pmm_alloc();
+    if (frame == 0) return false;
+    vmm_map(heap_end, frame, PTE_WRITABLE | PTE_NO_EXECUTE);
+    heap_end += PAGE_SIZE;
+    return true;
+}
+
+void heap_init(void) {
+    heap_end = HEAP_START;
+    grow_one_page();
+    first = (struct block *)HEAP_START;
+    first->size = PAGE_SIZE - HEADER_SIZE;
+    first->free = true;
+    first->next = NULL;
+    kprintf("Heap: starts at %p\n", (void *)HEAP_START);
+}
+
+/* If a free block is much bigger than needed, cut the rest off as a new free block. */
+static void split(struct block *b, size_t size) {
+    if (b->size >= size + MIN_SPLIT) {
+        struct block *rest = (struct block *)((uint8_t *)b + HEADER_SIZE + size);
+        rest->size = b->size - size - HEADER_SIZE;
+        rest->free = true;
+        rest->next = b->next;
+        b->size = size;
+        b->next = rest;
+    }
+}
+
+void *kmalloc(size_t size) {
+    if (size == 0) return NULL;
+    size = (size + 15) & ~(size_t)15;          /* keep every block 16-byte aligned */
+
+    for (;;) {
+        /* First fit: walk the blocks and take the first free one that is big enough. */
+        struct block *last = NULL;
+        for (struct block *b = first; b != NULL; b = b->next) {
+            if (b->free && b->size >= size) {
+                split(b, size);
+                b->free = false;
+                return (uint8_t *)b + HEADER_SIZE;
+            }
+            last = b;
+        }
+
+        /* Nothing fits: map another page and add it to the last block, or
+           start a new block if the last one is in use. */
+        uint64_t old_end = heap_end;
+        if (!grow_one_page()) return NULL;
+        if (last->free) {
+            last->size += PAGE_SIZE;
+        } else {
+            struct block *b = (struct block *)old_end;
+            b->size = PAGE_SIZE - HEADER_SIZE;
+            b->free = true;
+            b->next = NULL;
+            last->next = b;
+        }
+    }
+}
+
+void kfree(void *pointer) {
+    if (pointer == NULL) return;
+    struct block *b = (struct block *)((uint8_t *)pointer - HEADER_SIZE);
+    b->free = true;
+
+    /* Merge neighbouring free blocks so the heap does not break into crumbs. */
+    for (struct block *x = first; x != NULL; x = x->next) {
+        while (x->free && x->next != NULL && x->next->free) {
+            x->size += HEADER_SIZE + x->next->size;
+            x->next = x->next->next;
+        }
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- `heap_init` maps the first page at `HEAP_START` and turns it into one big free block.
+- `kmalloc` rounds the size up to a multiple of 16, then walks the list and takes the **first** free block big enough (that is what "first fit" means). If the block is much bigger than needed, `split` cuts off the rest as a new free block. If no block fits, the heap grows by one page and tries again.
+- `kfree` finds the header just before the pointer, marks the block free, and merges free blocks that sit next to each other.
+</What>
+<Why>
+- **A separate address.** `0xffffc00000000000` is far from the HHDM (`0xffff8…`) and the kernel (`0xffffffff8…`), so the heap can grow without bumping into anything. The `HEAP_MAX` limit stops a runaway loop from eating all RAM.
+- **16-byte alignment.** Some CPU instructions require 16-byte aligned data, and C's `malloc` gives the same promise. The header is padded to 32 bytes so the data after it stays aligned too.
+- **Growing.** Because the new page is mapped right after the old end, the heap stays one unbroken range of virtual addresses, even though the frames behind it can be anywhere in physical RAM. That is paging doing its job.
+- **Merging.** Without it, freeing many small blocks would leave lots of small holes that can't hold a big request. This is called **fragmentation**.
+- **Kept simple on purpose.** Walking the whole list on every call is slow when there are thousands of blocks. Real kernels use size classes or slab allocators; the [kernel heap lesson](/learn/kernel-heap) explains them.
+</Why>
+</CodeInfo>
+
+## Use it: src/main.c
+
+Add `#include "heap.h"` and `#include "string.h"`, then replace the test mapping at the end of `kmain` with a heap test:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    /* Try it: allocate, free, and allocate again. */
+    char *greeting = kmalloc(32);
+    memcpy(greeting, "Hello from the heap!", 21);
+    kprintf("%s (at %p)\n", greeting, (void *)greeting);
+
+    void *small = kmalloc(100);
+    void *big = kmalloc(10000);          /* bigger than a page: the heap grows */
+    kprintf("small at %p, big at %p\n", small, big);
+    kfree(small);
+    void *again = kmalloc(64);           /* fits in the space small left behind */
+    kprintf("After kfree(small), kmalloc(64) returned %p\n", again);
+    kfree(again);
+    kfree(big);
+    kfree(greeting);
+    kprintf("Free memory: %lu KiB\n", pmm_free_frames() * 4);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+Starts the heap, copies a string into heap memory, allocates a small and a big block, frees the small one and allocates again, then frees everything.
+</What>
+<Why>
+The second request for 64 bytes should land exactly where the 100-byte block was, proving that `kfree` really gives memory back and `kmalloc` reuses it. The 10000-byte block is bigger than a page, so it forces the heap to grow.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+After the VMM line you should see:
+
+```text
+Heap: starts at 0xffffc00000000000
+Hello from the heap! (at 0xffffc00000000020)
+small at 0xffffc00000000060, big at 0xffffc000000000f0
+After kfree(small), kmalloc(64) returned 0xffffc00000000060
+Free memory: 259956 KiB
+```
+
+The first pointer is `HEAP_START + 32`: right after the first header. The reused address must match `small`.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Page fault with `CR2` near `0xffffc00000000000`**: `heap_init` was called before `vmm_init`, or `grow_one_page` did not call `vmm_map`.
+- **Crashes after a few allocations**: a header was overwritten. Check `HEADER_SIZE` is used everywhere, and that you never write past the size you asked for.
+- **`kmalloc(64)` does not reuse the freed block**: check that `kfree` steps back by `HEADER_SIZE`, not by `sizeof(struct block)`.
+</Callout>
+
+<Callout type="tip" title="Use it everywhere">
+From now on, anything the kernel needs at run time, such as buffers, lists and records for processes, comes from `kmalloc`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The PMM deals in frames; the heap cuts pages into blocks of any size.
+- Each block has a header with its size, whether it is free, and the next block.
+- First fit takes the first free block big enough, splitting off what is left.
+- The heap grows by mapping new pages after its end, and merges free neighbours to fight fragmentation.
+
+**Part 3 complete.** Your kernel tracks every frame of RAM, owns its page tables and can allocate memory of any size.
+
+**Next:** [Step 11: Handle hardware interrupts](/build/handle-hardware-interrupts).
+</Summary>

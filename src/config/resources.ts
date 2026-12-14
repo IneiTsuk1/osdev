@@ -208,6 +208,34 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'stallings', parts: ['1.4 Interrupts'] },
     { book: 'ostep', parts: ['Mechanism: Limited Direct Execution'] },
   ],
+  'read-the-memory-map': [{ book: 'osc', parts: ['8.1 Background'] }],
+  'allocate-physical-frames': [
+    { book: 'ostep', parts: ['Free-Space Management'] },
+    { book: 'osc', parts: ['8.3 Contiguous Memory Allocation'] },
+    { book: 'stallings', parts: ['7.2 Memory Partitioning'] },
+  ],
+  'build-your-page-tables': [
+    { book: 'ostep', parts: ['Paging: Introduction', 'Paging: Faster Translations (TLBs)', 'Paging: Smaller Tables'] },
+    { book: 'osc', parts: ['8.4 Paging', '8.5 Structure of the Page Table'] },
+    { book: 'stallings', parts: ['7.3 Paging', '8.1 Hardware and Control Structures'] },
+  ],
+  'add-a-kernel-heap': [
+    { book: 'ostep', parts: ['Interlude: Memory API', 'Free-Space Management'] },
+    { book: 'osc', parts: ['9.8 Allocating Kernel Memory'] },
+  ],
+  'handle-hardware-interrupts': [
+    { book: 'stallings', parts: ['1.4 Interrupts'] },
+    { book: 'osc', parts: ['13.2 I/O Hardware'] },
+    { book: 'ostep', parts: ['I/O Devices'] },
+  ],
+  'count-time-with-a-timer': [
+    { book: 'osc', parts: ['13.3.3 Clocks and Timers'] },
+    { book: 'ostep', parts: ['Mechanism: Limited Direct Execution (the timer interrupt)'] },
+  ],
+  'read-the-keyboard': [
+    { book: 'osc', parts: ['13.2 I/O Hardware', '13.4 Kernel I/O Subsystem'] },
+    { book: 'stallings', parts: ['11.4 I/O Buffering'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

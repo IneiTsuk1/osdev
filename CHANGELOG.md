@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+Build your own OS, parts 3 and 4.
+
+- Part 3, Manage memory: step 7 reads the memory map, step 8 adds a bitmap frame allocator, step 9 builds the kernel's own four-level page tables with per-section rights, step 10 adds a first-fit `kmalloc`/`kfree` heap
+- Part 4, Talk to hardware: step 11 remaps the 8259 PIC and routes IRQs through the IDT (including setting the local APIC's LINT0 to ExtINT, which Limine masks), step 12 programs the PIT for a 100 Hz tick and `timer_sleep`, step 13 adds a PS/2 keyboard driver with a ring buffer and a small command shell
+- Every step boot-tested in QEMU with BIOS and UEFI firmware; finished code in `examples/build-your-own-os/step-7` to `step-13`
+- Further reading in books for every new step
+
 ## 0.4.0
 
 Resources and further reading.

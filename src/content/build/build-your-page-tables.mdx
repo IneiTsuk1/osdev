@@ -1,0 +1,378 @@
+---
+title: "Step 9: Build your page tables"
+description: Replace Limine's page tables with your own, so the kernel decides which virtual addresses exist and what each page is allowed to do.
+type: guide
+difficulty: advanced
+category: memory
+order: 9
+estimatedTime: 45
+architecture: x86-64
+prerequisites:
+  - allocate-physical-frames
+  - virtual-memory-manager
+related:
+  - virtual-memory-manager
+  - linkers-and-linker-scripts
+  - memory-fundamentals
+sources:
+  - title: OSDev Wiki – Paging
+    url: https://wiki.osdev.org/Paging
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A, Chapter 4 (Paging)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: Limine boot protocol – Executable Address feature
+    url: https://github.com/Limine-Bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+---
+
+<LearningObjectives title="In this step you will">
+- See how a 64-bit virtual address is split into four table indexes.
+- Write `vmm_map`, which creates page tables on demand using frames from step 8.
+- Map the kernel with the right permissions for code, constants and data.
+- Load your own top-level table into `CR3`, and map a page wherever you like.
+</LearningObjectives>
+
+## How the CPU finds a page
+
+So far the kernel has been running on page tables that Limine built. They work, but you don't control them: you can't add a mapping, and you don't know what rights each page has. Every serious kernel builds its own.
+
+On x86-64 the CPU translates a **virtual address** into a **physical address** by walking four tables. Each table is one 4 KiB frame holding 512 entries of 8 bytes. Nine bits of the address choose an entry at each level, and the last 12 bits are the offset inside the 4 KiB page:
+
+<Diagram
+  caption="A 48-bit virtual address is cut into four 9-bit indexes and a 12-bit offset. CR3 holds the physical address of the top table."
+  chart={`flowchart LR
+  CR3["CR3"] --> L4["PML4<br/>bits 47-39"]
+  L4 --> L3["PDPT<br/>bits 38-30"]
+  L3 --> L2["Page directory<br/>bits 29-21"]
+  L2 --> L1["Page table<br/>bits 20-12"]
+  L1 --> P["4 KiB frame<br/>+ offset bits 11-0"]`}
+/>
+
+Each entry holds the physical address of the next table (or, at the last level, of the frame) plus **flag bits**: present, writable, user, no-execute and others. If an entry along the way is not present, the CPU raises a page fault, the exception you caught in step 6.
+
+<LearnMore slugs={['virtual-memory-manager', 'memory-fundamentals']} />
+
+## Mark the kernel's sections: linker.ld
+
+Code should be runnable but not writable. Data should be writable but not runnable. To map each part with the right rights, the kernel needs to know where each part starts and ends. The linker knows, so we ask it to define symbols at those places. Add the lines marked `+` (without the `+`) to the `SECTIONS` block of `linker.ld`:
+
+```text title="linker.ld (changes)"
+    . = 0xffffffff80000000;
++   kernel_start = .;
+
+    .limine_requests : { ... } :limine_requests
+
+    . = ALIGN(4096);
++   text_start = .;
+    .text : { ... } :text
+
+    . = ALIGN(4096);
++   text_end = .;
++   rodata_start = .;
+    .rodata : { ... } :rodata
+
+    . = ALIGN(4096);
++   rodata_end = .;
++   data_start = .;
+    .data : { ... } :data
+    .bss : { ... } :data
+
++   . = ALIGN(4096);
++   kernel_end = .;
+```
+
+<CodeInfo>
+<What>
+`name = .;` creates a symbol whose address is the linker's current position. These seven symbols mark the start and end of each part of the kernel, all on 4 KiB page boundaries.
+</What>
+<Why>
+Page rights apply to whole pages, so each part must start on its own page, which the `ALIGN(4096)` lines already ensure. The symbols go *after* the `ALIGN` so they point at the real start of each section. In C you declare them as `extern char text_start[];` and only ever use their address, never their contents.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['linkers-and-linker-scripts']} />
+
+## The page table code: src/vmm.h and src/vmm.c
+
+```c title="src/vmm.h"
+#pragma once
+#include <stdint.h>
+#include "limine.h"
+
+/* Bits in a page table entry. */
+#define PTE_PRESENT    (1ull << 0)   /* the mapping exists               */
+#define PTE_WRITABLE   (1ull << 1)   /* writes are allowed               */
+#define PTE_USER       (1ull << 2)   /* user programs may use it         */
+#define PTE_NO_CACHE   (1ull << 4)   /* for device memory                */
+#define PTE_NO_EXECUTE (1ull << 63)  /* code may not run from it         */
+
+void vmm_init(struct limine_memmap_response *memmap,
+              struct limine_executable_address_response *kernel_address);
+
+/* Map one 4 KiB page: virtual address virt -> physical address phys. */
+void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags);
+
+/* Remove the mapping for one page. */
+void vmm_unmap(uint64_t virt);
+```
+
+<CodeInfo>
+<What>
+Names for the flag bits of a page table entry, and the three functions other files may call.
+</What>
+<Why>
+Giving each bit a name means the rest of the kernel writes `PTE_WRITABLE | PTE_NO_EXECUTE` instead of `0x8000000000000002`. `PTE_NO_CACHE` is not used yet; step 11 needs it for device memory, where every read and write must reach the hardware.
+</Why>
+</CodeInfo>
+
+```c title="src/vmm.c"
+#include <stdbool.h>
+#include "vmm.h"
+#include "memory.h"
+#include "pmm.h"
+#include "string.h"
+#include "print.h"
+
+/* Bits 12-51 of an entry hold the physical address of the next table or page. */
+#define PTE_ADDRESS_MASK 0x000FFFFFFFFFF000ull
+
+/* Section boundaries, defined in linker.ld. Only their addresses matter. */
+extern char kernel_start[], text_start[], text_end[];
+extern char rodata_start[], rodata_end[], data_start[], kernel_end[];
+
+static uint64_t *pml4;          /* the top-level table, reached through the HHDM */
+static uint64_t pml4_phys;      /* its physical address, for CR3                 */
+static uint64_t nx_flag;        /* PTE_NO_EXECUTE if the CPU supports it, else 0 */
+
+static void halt_forever(void) {
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
+/* Return the table that entry `index` of `table` points to, creating it if needed. */
+static uint64_t *next_table(uint64_t *table, uint64_t index) {
+    if (!(table[index] & PTE_PRESENT)) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) {
+            kprintf("VMM: out of memory for page tables\n");
+            halt_forever();
+        }
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        /* Upper levels are permissive; the last level decides the real rights. */
+        table[index] = frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    }
+    return phys_to_virt(table[index] & PTE_ADDRESS_MASK);
+}
+
+void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t *pdpt = next_table(pml4, (virt >> 39) & 511);
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    if (!(flags & PTE_NO_EXECUTE) || nx_flag) {
+        pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | flags | PTE_PRESENT;
+    } else {
+        /* The CPU has no NX bit: setting it would be an error, so leave it out. */
+        pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | (flags & ~PTE_NO_EXECUTE) | PTE_PRESENT;
+    }
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+void vmm_unmap(uint64_t virt) {
+    uint64_t *pdpt = next_table(pml4, (virt >> 39) & 511);
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    pt[(virt >> 12) & 511] = 0;
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+/* Map the kernel's pages from `start` to `end` with the given rights. */
+static void map_kernel_range(char *start, char *end, uint64_t flags,
+                             struct limine_executable_address_response *ka) {
+    for (uint64_t virt = (uint64_t)start; virt < (uint64_t)end; virt += PAGE_SIZE) {
+        uint64_t phys = virt - ka->virtual_base + ka->physical_base;
+        vmm_map(virt, phys, flags);
+    }
+}
+
+static uint64_t read_msr(uint32_t msr) {
+    uint32_t low, high;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+void vmm_init(struct limine_memmap_response *memmap,
+              struct limine_executable_address_response *ka) {
+    /* Limine turns on the NX feature (bit 11 of the EFER register) if the CPU has it. */
+    nx_flag = (read_msr(0xC0000080) & (1 << 11)) ? PTE_NO_EXECUTE : 0;
+
+    pml4_phys = pmm_alloc();
+    pml4 = phys_to_virt(pml4_phys);
+    memset(pml4, 0, PAGE_SIZE);
+
+    /* 1. The kernel itself, each part with only the rights it needs. */
+    map_kernel_range(kernel_start, text_start, PTE_WRITABLE | PTE_NO_EXECUTE, ka); /* Limine requests */
+    map_kernel_range(text_start, text_end, 0, ka);                                 /* code: read + run */
+    map_kernel_range(rodata_start, rodata_end, PTE_NO_EXECUTE, ka);               /* constants: read  */
+    map_kernel_range(data_start, kernel_end, PTE_WRITABLE | PTE_NO_EXECUTE, ka);   /* data: read+write */
+
+    /* 2. The higher half direct map, for every region we may need to reach. */
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        if (e->type == LIMINE_MEMMAP_RESERVED || e->type == LIMINE_MEMMAP_BAD_MEMORY) {
+            continue;
+        }
+        uint64_t start = align_down(e->base);
+        uint64_t end = align_up(e->base + e->length);
+        for (uint64_t phys = start; phys < end; phys += PAGE_SIZE) {
+            vmm_map(phys + hhdm_offset, phys, PTE_WRITABLE | PTE_NO_EXECUTE);
+        }
+    }
+
+    /* 3. Switch: from the next instruction on, the CPU uses our tables. */
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(pml4_phys) : "memory");
+    kprintf("VMM: now using our own page tables (PML4 at %p)\n", (void *)pml4_phys);
+}
+```
+
+<CodeInfo>
+<What>
+- `next_table` follows one entry to the table below it. If the entry is empty, it takes a frame from the PMM, fills it with zeros and points the entry at it.
+- `vmm_map` cuts the virtual address into its four indexes (`>> 39`, `>> 30`, `>> 21`, `>> 12`, each `& 511`), walks or builds the tables, and writes the final entry.
+- `vmm_init` builds a fresh set of tables in three parts: the kernel, then the HHDM, then it loads the new PML4 into `CR3`.
+</What>
+<Why>
+- **Zeroed tables.** A fresh frame contains leftover bytes. Any random entry with bit 0 set would look like a real mapping, so every new table must be cleared.
+- **Permissive upper levels.** The CPU combines the rights of all four levels, so the upper entries allow everything and the last entry decides. That way one table can hold both kernel and (later) user pages.
+- **`invlpg`.** The CPU caches translations in the **TLB**. After changing an entry you must tell it to forget the old translation for that address, or it may keep using it.
+- **Checking for NX.** Setting bit 63 on a CPU that does not support it is itself a page fault. Limine enables the feature when it exists, so the code reads the `EFER` register (MSR `0xC0000080`, bit 11) to find out.
+- **Why map the HHDM again?** Once `CR3` changes, *only* what is in our tables exists. The stack, the framebuffer, the PMM bitmap and every table are reached through the HHDM, so it must be mapped before the switch or the very next instruction faults. Reserved and bad memory are skipped because nothing should touch them.
+- **Physical address of the kernel.** `map_kernel_range` turns each kernel virtual address into a physical one using the two bases Limine reports: `virt - virtual_base + physical_base`.
+</Why>
+</CodeInfo>
+
+<Callout type="note" title="4 KiB pages only">
+Mapping 256 MiB of HHDM one 4 KiB page at a time needs about 130 page tables. Real kernels use 2 MiB or 1 GiB **huge pages** for the direct map to save memory and TLB space. 4 KiB pages keep this step simple; huge pages are a good exercise for later.
+</Callout>
+
+## Use it: src/main.c
+
+Add `#include "vmm.h"` and a new Limine request next to the others:
+
+```c title="src/main.c (new request)"
+/* Ask where in physical memory Limine loaded the kernel. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_address_request kernel_address_request = {
+    .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
+    .revision = 0,
+};
+```
+
+<CodeInfo>
+<What>
+Asks Limine for the kernel's virtual base address and the physical address it was loaded at.
+</What>
+<Why>
+The kernel was linked to run at `0xffffffff80000000`, but Limine may load it anywhere in physical RAM. To map the kernel ourselves we need both numbers.
+</Why>
+</CodeInfo>
+
+Then replace the PMM test at the end of `kmain`:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    /* Try it: map a fresh frame at an address of our choice and use it. */
+    uint64_t frame = pmm_alloc();
+    uint64_t *page = (uint64_t *)0x400000000;   /* 16 GiB: nothing was here */
+    vmm_map((uint64_t)page, frame, PTE_WRITABLE | PTE_NO_EXECUTE);
+    page[0] = 42;
+    kprintf("Mapped %p -> frame %p, wrote and read back %lu\n",
+            (void *)page, (void *)frame, page[0]);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+After the PMM is ready, `kmain` builds and loads the new page tables, prints how many frames they used, then maps a brand new page at `0x400000000` (16 GiB) and writes to it.
+</What>
+<Why>
+The kernel only has 256 MiB of RAM, so nothing existed at 16 GiB. Being able to read and write there proves that `vmm_map` really created a mapping: you chose a virtual address and put a physical frame behind it. That is the basic tool for the heap in the next step.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+The kernel keeps running after the switch, and prints:
+
+```text
+PMM: 65133 frames free (254 MiB), bitmap is 8174 bytes
+VMM: now using our own page tables (PML4 at 0x000000000007c000)
+Page tables used 137 frames
+Mapped 0x0000000400000000 -> frame 0x0000000000166000, wrote and read back 42
+```
+
+Seeing any line after "VMM: now using our own page tables" means the switch worked, because printing uses the stack, the framebuffer and the serial code, which all live in pages you mapped.
+</Checkpoint>
+
+**Try it:** add `*(volatile char *)text_start = 0;` after `vmm_init`. The code pages are read-only now, so you get a page fault with error code `0x3` (present, write). Remove it when you are done.
+
+<Callout type="danger" title="If something goes wrong">
+- **QEMU restarts straight after "VMM:"** (or the message never appears): the new tables are missing something the CPU needs at once. Run `make debug` and look at `CR2` in the last page fault: it is the address that is not mapped. Check that the HHDM loop runs over every memory map entry and that the kernel ranges are right.
+- **"undefined symbol: text_start"**: the linker script changes are missing.
+- **Page fault with error code `0x11`** (instruction fetch): code was mapped with `PTE_NO_EXECUTE`. Check that `text_start`–`text_end` is mapped with flags `0`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The CPU turns a virtual address into a physical one by walking four tables, using 9 bits of the address per level.
+- `vmm_map` creates missing tables with frames from the PMM, writes the entry, and flushes the old translation with `invlpg`.
+- Each part of the kernel gets only the rights it needs: code is not writable, data is not executable.
+- After loading `CR3`, only what is in your tables exists, so the HHDM must be mapped too.
+
+**Next:** [Step 10: Add a kernel heap](/build/add-a-kernel-heap).
+</Summary>

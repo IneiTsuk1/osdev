@@ -1,0 +1,222 @@
+---
+title: "Step 12: Count time with a timer"
+description: Program the PIT to interrupt 100 times a second, count the ticks, and use them to measure uptime and sleep.
+type: guide
+difficulty: intermediate
+category: hardware
+order: 12
+estimatedTime: 25
+architecture: x86-64
+prerequisites:
+  - handle-hardware-interrupts
+  - timers
+related:
+  - timers
+  - scheduling
+  - interrupt-controllers
+sources:
+  - title: OSDev Wiki – Programmable Interval Timer
+    url: https://wiki.osdev.org/Programmable_Interval_Timer
+---
+
+<LearningObjectives title="In this step you will">
+- Learn how the PIT turns a fixed clock into regular interrupts.
+- Program it to fire 100 times per second on IRQ 0.
+- Count ticks, and write `timer_sleep` that waits without burning the CPU.
+</LearningObjectives>
+
+## Why a kernel needs a clock
+
+A kernel needs to know that time is passing. It uses that to wait ("try the disk again in 10 ms"), to measure ("this boot took 2 seconds"), and, most importantly, to take the CPU back from a program that has had it long enough. That last one is how a scheduler shares one CPU between many tasks.
+
+Every PC has a **PIT** (Programmable Interval Timer, the Intel 8253/8254). It has a counter that goes down by one **1,193,182** times per second. You give it a starting number, the **divisor**. Each time the counter reaches zero, the PIT raises **IRQ 0** and starts again from the divisor. So the interrupt rate is:
+
+```text
+rate = 1193182 / divisor        for 100 Hz: divisor = 1193182 / 100 = 11931
+```
+
+Each of those interrupts is called a **tick**. Counting ticks gives you time.
+
+<LearnMore slugs={['timers', 'scheduling']} />
+
+## The timer: src/timer.h and src/timer.c
+
+```c title="src/timer.h"
+#pragma once
+#include <stdint.h>
+
+/* Start the timer interrupt, `hz` times per second. */
+void timer_init(uint32_t hz);
+
+/* How many timer interrupts have happened since timer_init. */
+uint64_t timer_ticks(void);
+
+/* Wait at least `ms` milliseconds, sleeping the CPU in between ticks. */
+void timer_sleep(uint64_t ms);
+```
+
+```c title="src/timer.c"
+#include "timer.h"
+#include "io.h"
+#include "irq.h"
+
+/* The PIT (programmable interval timer) counts down from a number you choose,
+   1,193,182 times per second, and raises IRQ 0 each time it reaches zero. */
+#define PIT_FREQUENCY 1193182
+#define PIT_CHANNEL0  0x40
+#define PIT_COMMAND   0x43
+
+static volatile uint64_t ticks;
+static uint32_t ticks_per_second;
+
+static void timer_tick(void) {
+    ticks++;
+}
+
+void timer_init(uint32_t hz) {
+    ticks_per_second = hz;
+    uint32_t divisor = PIT_FREQUENCY / hz;
+
+    /* Command 0x34: channel 0, send the divisor low byte then high byte,
+       mode 2 (rate generator: fire, reload, repeat). */
+    outb(PIT_COMMAND, 0x34);
+    outb(PIT_CHANNEL0, divisor & 0xFF);
+    outb(PIT_CHANNEL0, (divisor >> 8) & 0xFF);
+
+    irq_register(0, timer_tick);   /* IRQ 0 is the PIT */
+}
+
+uint64_t timer_ticks(void) {
+    return ticks;
+}
+
+void timer_sleep(uint64_t ms) {
+    uint64_t target = ticks + (ms * ticks_per_second + 999) / 1000;
+    while (ticks < target) {
+        __asm__ volatile ("hlt");   /* sleep until the next interrupt */
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- `timer_init` works out the divisor, sends the PIT a command byte, then the divisor in two halves (low byte, high byte), and registers `timer_tick` for IRQ 0.
+- `timer_tick` runs on every interrupt and adds one to `ticks`.
+- `timer_sleep` works out which tick number it must wait for, then sleeps with `hlt` until `ticks` gets there.
+</What>
+<Why>
+- **The command byte `0x34`.** Its bits mean: channel 0 (the one wired to IRQ 0), "send low byte then high byte", and **mode 2**, the rate generator, which reloads itself and fires again forever.
+- **Why 100 Hz?** Fast enough for 10 ms precision, slow enough that the interrupts cost almost nothing. The divisor is 16 bits, so the slowest rate is about 19 Hz.
+- **`volatile`.** `ticks` changes inside an interrupt handler, behind the compiler's back. Without `volatile`, the compiler may read it once, keep it in a register, and loop in `timer_sleep` forever.
+- **`hlt` instead of an empty loop.** `hlt` stops the CPU until the next interrupt, which is at most 10 ms away. The wait is just as accurate, but the CPU (and your laptop fan) can rest.
+- **Rounding up.** `(ms * ticks_per_second + 999) / 1000` rounds up, so `timer_sleep(5)` waits a whole tick rather than not at all.
+</Why>
+</CodeInfo>
+
+## Use it: src/main.c
+
+Replace `#include "io.h"` with `#include "timer.h"`, delete `key_pressed` (step 13 brings the keyboard back properly), and change the end of `kmain`:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+
+    /* Count the seconds. "\r" goes back to the start of the line, so
+       each number is drawn over the last one. */
+    for (uint64_t seconds = 1; ; seconds++) {
+        timer_sleep(1000);
+        kprintf("\rUptime: %lu seconds (%lu ticks)", seconds, timer_ticks());
+    }
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+Starts the timer at 100 Hz, enables interrupts, then prints the uptime once a second, forever.
+</What>
+<Why>
+`\r` (carriage return) moves the cursor back to the start of the line without going down, so each new count is drawn over the old one, giving a live counter. The loop never ends, so `kmain` no longer needs `halt()`.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+After "Timer started at 100 Hz." a counter goes up once a second:
+
+```text
+Timer started at 100 Hz.
+Uptime: 10 seconds (1000 ticks)
+```
+
+Time it against a clock: after 10 real seconds it should say about 10. The tick count is always 100 times the seconds.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The counter never appears**: IRQ 0 is masked, or `sti` was not run. Check that `timer_init` calls `irq_register(0, ...)`.
+- **It counts once and stops**: the EOI is missing in `irq_dispatch`.
+- **Time runs too fast or too slow**: check the divisor is sent low byte first, and the command byte is `0x34`. In QEMU, a very busy host computer can also make ticks late.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The PIT counts down at 1,193,182 Hz and raises IRQ 0 each time it reaches zero; the divisor sets the rate.
+- A tick counter is the simplest clock: seconds = ticks / rate.
+- Variables changed by interrupt handlers must be `volatile`.
+- `hlt` lets the kernel wait for time to pass without keeping the CPU busy.
+
+**Next:** [Step 13: Read the keyboard](/build/read-the-keyboard).
+</Summary>

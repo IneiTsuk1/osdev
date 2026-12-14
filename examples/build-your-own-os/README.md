@@ -10,6 +10,13 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-4` | Step 4: Draw text on the screen |
 | `step-5` | Step 5: Load your own GDT |
 | `step-6` | Step 6: Catch CPU exceptions |
+| `step-7` | Step 7: Read the memory map |
+| `step-8` | Step 8: Allocate physical frames |
+| `step-9` | Step 9: Build your page tables |
+| `step-10` | Step 10: Add a kernel heap |
+| `step-11` | Step 11: Handle hardware interrupts (prints keyboard scancodes) |
+| `step-12` | Step 12: Count time with a timer |
+| `step-13` | Step 13: Read the keyboard (a small command shell) |
 
 Step 1 only installs tools, so it has no folder.
 
@@ -23,7 +30,7 @@ cd step-6
 curl -L https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz | tar -xz
 make -C limine-binary
 curl -L -o src/limine.h https://raw.githubusercontent.com/Limine-Bootloader/limine-protocol/trunk/include/limine.h
-curl -L -o src/font8x8_basic.h https://raw.githubusercontent.com/dhepper/font8x8/master/font8x8_basic.h   # steps 4 to 6
+curl -L -o src/font8x8_basic.h https://raw.githubusercontent.com/dhepper/font8x8/master/font8x8_basic.h   # step 4 onwards
 make run
 ```
 

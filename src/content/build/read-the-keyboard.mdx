@@ -1,0 +1,437 @@
+---
+title: "Step 13: Read the keyboard"
+description: Turn keyboard scancodes into characters, buffer them, and build a tiny command shell that ties together everything your kernel can do.
+type: guide
+difficulty: intermediate
+category: hardware
+order: 13
+estimatedTime: 40
+architecture: x86-64
+prerequisites:
+  - count-time-with-a-timer
+  - keyboard
+related:
+  - keyboard
+  - interrupt-controllers
+  - basic-output
+sources:
+  - title: OSDev Wiki – PS/2 Keyboard
+    url: https://wiki.osdev.org/PS/2_Keyboard
+  - title: OSDev Wiki – "8042" PS/2 Controller
+    url: https://wiki.osdev.org/I8042_PS/2_Controller
+---
+
+<LearningObjectives title="In this step you will">
+- Translate scancodes into characters, including Shift and Caps Lock.
+- Pass characters from the interrupt handler to the rest of the kernel through a ring buffer.
+- Read a whole line with backspace support.
+- Build a small shell with `help`, `echo`, `uptime`, `mem`, `clear` and `reboot`.
+</LearningObjectives>
+
+## From scancodes to letters
+
+In step 11 you saw that the keyboard sends numbers, not letters. Each physical key has a **scancode**: <kbd>A</kbd> is `0x1E` when pressed and `0x9E` (`0x1E + 0x80`) when released. The keyboard has no idea which letter is printed on the key, or whether Shift is held. Working that out is the kernel's job.
+
+The codes QEMU and PC keyboard controllers deliver by default are called **scan code set 1**. We turn them into characters with a lookup table: entry `0x1E` holds `'a'`. A second table holds the Shift versions (`'A'`). Shift and Caps Lock produce scancodes too, so the driver remembers whether they are active.
+
+There is one more problem. The interrupt handler receives keys, but the code that *wants* them (the shell) runs at a different moment. A **ring buffer** connects the two: the handler writes characters in at one end, the shell reads them out at the other, and both ends wrap round when they reach the end of the array.
+
+<Diagram
+  caption="The handler and the shell never wait for each other: the ring buffer holds keys until they are read."
+  chart={`flowchart LR
+  K["Key press"] -->|IRQ 1| H["keyboard_irq()<br/>scancode → char"]
+  H -->|head| B["Ring buffer<br/>128 chars"]
+  B -->|tail| G["keyboard_getchar()"]
+  G --> S["Shell"]`}
+/>
+
+<LearnMore slugs={['keyboard', 'interrupt-controllers']} />
+
+## The keyboard driver: src/keyboard.h and src/keyboard.c
+
+```c title="src/keyboard.h"
+#pragma once
+
+/* Start handling key presses from the PS/2 keyboard (IRQ 1). */
+void keyboard_init(void);
+
+/* Wait for the next typed character and return it. */
+char keyboard_getchar(void);
+```
+
+```c title="src/keyboard.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include "keyboard.h"
+#include "io.h"
+#include "irq.h"
+
+#define KEYBOARD_DATA 0x60
+
+/* Scan code set 1, as sent by the PC keyboard controller: the character for
+   each key, without and with Shift (US layout). 0 means "no character". */
+static const char normal_map[58] = {
+    0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
+    '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
+    0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+    0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
+    '*', 0,   ' ',
+};
+static const char shift_map[58] = {
+    0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
+    0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
+    '*', 0,   ' ',
+};
+
+#define LEFT_SHIFT  0x2A
+#define RIGHT_SHIFT 0x36
+#define CAPS_LOCK   0x3A
+#define RELEASED    0x80   /* bit 7 set: the key was let go */
+#define EXTENDED    0xE0   /* prefix for extra keys such as the arrows */
+
+static bool shift_held, caps_lock, extended;
+
+/* A ring buffer: the interrupt handler adds characters at `head`,
+   keyboard_getchar takes them from `tail`. */
+#define BUFFER_SIZE 128
+static char buffer[BUFFER_SIZE];
+static volatile uint32_t head, tail;
+
+static void buffer_put(char c) {
+    uint32_t next = (head + 1) % BUFFER_SIZE;
+    if (next == tail) return;          /* full: drop the key rather than overwrite */
+    buffer[head] = c;
+    head = next;
+}
+
+static void keyboard_irq(void) {
+    uint8_t code = inb(KEYBOARD_DATA);
+
+    if (code == EXTENDED) { extended = true; return; }
+    if (extended) { extended = false; return; }   /* ignore arrows etc. for now */
+
+    bool released = code & RELEASED;
+    uint8_t key = code & ~RELEASED;
+
+    if (key == LEFT_SHIFT || key == RIGHT_SHIFT) { shift_held = !released; return; }
+    if (released) return;
+    if (key == CAPS_LOCK) { caps_lock = !caps_lock; return; }
+    if (key >= sizeof(normal_map)) return;
+
+    char c = shift_held ? shift_map[key] : normal_map[key];
+    /* Caps Lock flips the case of letters only. */
+    if (caps_lock && c >= 'a' && c <= 'z') c -= 32;
+    else if (caps_lock && c >= 'A' && c <= 'Z') c += 32;
+    if (c) buffer_put(c);
+}
+
+void keyboard_init(void) {
+    while (inb(0x64) & 1) inb(KEYBOARD_DATA);   /* throw away any old bytes */
+    irq_register(1, keyboard_irq);              /* IRQ 1 is the keyboard */
+}
+
+char keyboard_getchar(void) {
+    while (head == tail) {
+        __asm__ volatile ("hlt");   /* nothing typed yet: sleep until an interrupt */
+    }
+    char c = buffer[tail];
+    tail = (tail + 1) % BUFFER_SIZE;
+    return c;
+}
+```
+
+<CodeInfo>
+<What>
+- Two tables translate scancodes `0x00` to `0x39` into characters, one without and one with Shift. `0` marks keys that are not characters, such as Ctrl.
+- `keyboard_irq` reads the scancode, keeps track of Shift and Caps Lock, ignores key releases, looks the key up and puts the character in the buffer.
+- `keyboard_init` empties any bytes left in the keyboard controller, then registers the handler for IRQ 1.
+- `keyboard_getchar` sleeps until the buffer has something, then takes one character out.
+</What>
+<Why>
+- **Release codes matter for Shift.** For most keys we only care about presses, but Shift must be tracked while it is held, so its release turns `shift_held` off again.
+- **`0xE0`.** Newer keys (arrows, right Ctrl, the keypad's Enter) send `0xE0` first and then a code that would otherwise mean something else. Skipping the byte after `0xE0` stops the arrow keys typing digits. Handling them is a good exercise.
+- **Caps Lock is not Shift.** It only changes letters: with Caps Lock on, <kbd>1</kbd> still types `1`.
+- **Why a buffer?** Interrupt handlers must be short. Printing or running commands there would block other interrupts. The handler only stores the key; the slow work happens outside.
+- **Why it is safe.** Only the handler changes `head` and only `keyboard_getchar` changes `tail`, so they never fight over the same variable. When the buffer is full, new keys are dropped rather than overwriting keys not yet read.
+- **Draining port `0x64`.** Bit 0 of the controller's status port means "a byte is waiting". A key pressed during boot could leave a byte there, and the controller would then never raise IRQ 1 again until it was read.
+</Why>
+</CodeInfo>
+
+<Callout type="note" title="US layout only">
+These tables match a US keyboard. On other layouts some symbols come out wrong (on a UK keyboard, <kbd>Shift</kbd>+<kbd>2</kbd> gives `@` instead of `"`). Supporting other layouts means swapping in other tables.
+</Callout>
+
+## Backspace on screen: src/console.c
+
+Add a case for `'\b'` to the `switch` in `console_putc`:
+
+```c title="src/console.c (console_putc)"
+    case '\r':
+        cursor_x = 0;
+        return;
+    case '\b':                       /* move back one character */
+        if (cursor_x > 0) cursor_x--;
+        return;
+```
+
+<CodeInfo>
+<What>
+`'\b'` (backspace) moves the cursor one column left without drawing anything.
+</What>
+<Why>
+To erase a character on screen, the shell prints `"\b \b"`: go back, draw a space over the old letter, and go back again so the next letter lands in its place. Serial terminals understand the same trick.
+</Why>
+</CodeInfo>
+
+## Compare strings: src/string.c
+
+The shell needs to compare what you typed with command names. Add these two functions to `string.c`, and their declarations to `string.h`:
+
+```c title="src/string.c (new functions)"
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+int strncmp(const char *a, const char *b, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (a[i] != b[i] || a[i] == '\0') return (unsigned char)a[i] - (unsigned char)b[i];
+    }
+    return 0;
+}
+```
+
+```c title="src/string.h (add)"
+int strcmp(const char *a, const char *b);
+int strncmp(const char *a, const char *b, size_t count);
+```
+
+<CodeInfo>
+<What>
+`strcmp` returns 0 when two strings are the same. `strncmp` compares only the first `count` characters.
+</What>
+<Why>
+They behave like the C library functions, so code you read elsewhere works the same. `strncmp(line, "echo ", 5)` checks whether a line *starts* with `echo `, whatever follows.
+</Why>
+</CodeInfo>
+
+## A tiny shell: src/shell.h and src/shell.c
+
+```c title="src/shell.h"
+#pragma once
+
+/* Read commands from the keyboard and run them. Never returns. */
+void shell_run(void);
+```
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+
+#define LINE_MAX 80
+
+/* Read one line, showing each key as it is typed. Backspace removes a character. */
+static void read_line(char *line) {
+    size_t length = 0;
+    for (;;) {
+        char c = keyboard_getchar();
+        if (c == '\n') {
+            kprintf("\n");
+            line[length] = '\0';
+            return;
+        }
+        if (c == '\b') {
+            if (length > 0) {
+                length--;
+                kprintf("\b \b");   /* back, overwrite with a space, back again */
+            }
+            continue;
+        }
+        if (c >= ' ' && length < LINE_MAX - 1) {
+            line[length++] = c;
+            kprintf("%c", c);
+        }
+    }
+}
+
+static void reboot(void) {
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static void run(const char *line) {
+    if (strcmp(line, "") == 0) {
+        return;
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, reboot\n");
+    } else if (strcmp(line, "clear") == 0) {
+        console_clear();
+    } else if (strncmp(line, "echo ", 5) == 0) {
+        kprintf("%s\n", line + 5);
+    } else if (strcmp(line, "uptime") == 0) {
+        uint64_t t = timer_ticks();
+        kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+    } else if (strcmp(line, "mem") == 0) {
+        kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    } else if (strcmp(line, "reboot") == 0) {
+        reboot();
+    } else {
+        kprintf("Unknown command: %s (type help)\n", line);
+    }
+}
+
+void shell_run(void) {
+    char line[LINE_MAX];
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        kprintf("> ");
+        read_line(line);
+        run(line);
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- `read_line` collects characters until Enter, echoing each one, handling backspace, and stopping at 79 characters.
+- `run` compares the line with each command and does the work: `uptime` uses the timer from step 12, `mem` uses the PMM from step 8, `clear` uses the console from step 4.
+- `reboot` asks the keyboard controller to reset the computer.
+- `shell_run` shows a `>` prompt, reads a line and runs it, forever.
+</What>
+<Why>
+- **Nothing is printed until you type.** The shell asks for characters with `keyboard_getchar`, which sleeps with `hlt`, so an idle kernel uses almost no CPU.
+- **Rebooting through the keyboard controller.** For historical reasons, the 8042 keyboard controller is wired to the CPU's reset line. Command `0xFE` pulses it. The loop first waits until bit 1 of port `0x64` is clear, meaning the controller is ready for a command.
+- **`uptime` divides by 100** because the timer runs at 100 Hz. If you change the rate in `timer_init`, change it here too.
+- **Fixed-size line.** `line` lives on the stack, so `read_line` must never write more than `LINE_MAX` characters. The `length < LINE_MAX - 1` check leaves room for the final `'\0'`.
+</Why>
+</CodeInfo>
+
+## Use it: src/main.c
+
+Add `#include "keyboard.h"` and `#include "shell.h"`, then replace the uptime loop:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
+
+    shell_run();
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+After the timer is running, `kmain` starts the keyboard driver and hands over to the shell, which never returns.
+</What>
+<Why>
+The timer starts before the keyboard because `uptime` needs it, and `sti` must run before `shell_run`, or `keyboard_getchar` would sleep forever waiting for an interrupt that can't arrive.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`, click into the QEMU window, and try some commands.
+
+<Checkpoint>
+You can type, correct mistakes with backspace, and run commands:
+
+```text
+Keyboard ready.
+
+Type help and press Enter.
+> help
+Commands: help, clear, echo TEXT, uptime, mem, reboot
+> echo Hi!
+Hi!
+> mem
+259952 KiB of RAM free
+> uptime
+Up for 7.73 seconds
+> foo
+Unknown command: foo (type help)
+```
+
+`reboot` restarts the machine. Because `make run` passes `-no-reboot` to QEMU, QEMU closes instead of restarting; that is expected.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Keys do nothing**: check `keyboard_init` is called, `sti` ran before `shell_run`, and IRQ 1 is unmasked. Step 11's `key_pressed` handler must be gone, or the two would fight over IRQ 1.
+- **Every letter appears twice**: you are adding characters on key release too. Check the `if (released) return;` line.
+- **Shifted letters stay capital**: the Shift release (`0xAA` or `0xB6`) is not clearing `shift_held`.
+- **Backspace leaves letters on screen**: `console_putc` is missing the `'\b'` case.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A keyboard sends scancodes; a lookup table plus Shift and Caps Lock state turn them into characters.
+- An interrupt handler should do as little as possible: store the key in a ring buffer and return.
+- Reading a line, editing it and matching commands is all ordinary C once the drivers exist.
+- The shell is the first piece of your kernel that uses every part together: console, PMM, timer, interrupts and keyboard.
+
+**Part 4 complete.** Your kernel boots, manages memory, keeps time and talks to you. From here, the learning path's [processes and threads](/learn/processes-and-threads) and [scheduling](/learn/scheduling) lessons explain where an OS goes next: running more than one task at once.
+</Summary>
