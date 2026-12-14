@@ -3,6 +3,7 @@ import { DocumentationLayout } from '@/components/layout/DocumentationLayout'
 import { RootLayout } from '@/components/layout/RootLayout'
 import { DocumentPage } from '@/components/documentation/DocumentPage'
 import AboutPage from '@/features/about/AboutPage'
+import BuildPage from '@/features/build/BuildPage'
 import GlossaryPage from '@/features/glossary/GlossaryPage'
 import HomePage from '@/features/home/HomePage'
 import LearnPage from '@/features/learning/pages/LearnPage'
@@ -20,6 +21,8 @@ export const routes: RouteObject[] = [
         children: [
           { path: 'learn', Component: LearnPage },
           { path: 'learn/:slug', element: <DocumentPage section="learn" /> },
+          { path: 'build', Component: BuildPage },
+          { path: 'build/:slug', element: <DocumentPage section="build" /> },
           { path: 'reference', Component: ReferencePage },
           { path: 'reference/:slug', element: <DocumentPage section="reference" /> },
         ],

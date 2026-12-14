@@ -32,6 +32,11 @@ export default defineConfig({
               themes: { light: 'github-light', dark: 'github-dark-dimmed' },
               defaultColor: false,
               addLanguageClass: true,
+              // ```c title="src/main.c"  →  <pre title="src/main.c">, shown as the file name.
+              parseMetaString: (meta: string) => {
+                const title = /title="([^"]+)"/.exec(meta)?.[1]
+                return title ? { title } : undefined
+              },
             },
           ],
         ],

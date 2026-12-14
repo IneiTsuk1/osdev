@@ -38,3 +38,19 @@
 .shiki, .shiki span { color: var(--shiki-light); }
 [data-theme='dark'] .shiki, [data-theme='dark'] .shiki span { color: var(--shiki-dark); }
 .shiki { background: transparent !important; }
+
+/* A code block followed by its info panel reads as one unit. */
+.code-frame:has(+ .code-info) {
+  margin-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.code-frame + .code-info {
+  margin-top: 0;
+  border-top: 0;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+/* No programming ligatures: beginners copy what they see, and "->" must not look like an arrow. */
+pre, code, kbd { font-variant-ligatures: none; font-feature-settings: 'liga' 0, 'calt' 0; }

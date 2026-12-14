@@ -2,15 +2,16 @@ import { CheckCircle2, ChevronRight, Circle } from 'lucide-react'
 import { useState } from 'react'
 import { NavLink, useLocation } from 'react-router'
 import { useProgress } from '@/app/providers/ProgressProvider'
-import { referenceCategories, stages } from '@/config/curriculum'
-import { hrefFor, lessonsInStage, referenceIn } from '@/lib/content'
-import { cx, difficultyLabel } from '@/lib/labels'
+import { buildParts, referenceCategories, stages } from '@/config/curriculum'
+import { hrefFor, lessonsInStage, referenceIn, stepsInPart } from '@/lib/content'
+import { cx, difficultyLabel, sectionInfo } from '@/lib/labels'
 import type { ContentEntry } from '@/types/content'
 
 interface Group {
   id: string
   title: string
   hint?: string
+  empty?: string
   items: ContentEntry[]
 }
 
@@ -35,7 +36,7 @@ function SidebarGroup({ group, onNavigate, showProgress }: { group: Group; onNav
       </button>
       {expanded && (
         <ul className="mb-2 ml-[15px] border-l border-line">
-          {group.items.length === 0 && <li className="py-1.5 pl-4 text-[13px] text-muted/80">Lessons coming soon</li>}
+          {group.items.length === 0 && <li className="py-1.5 pl-4 text-[13px] text-muted/80">{group.empty ?? 'Lessons coming soon'}</li>}
           {group.items.map((e) => {
             const done = showProgress && isComplete(e.slug)
             return (
@@ -67,36 +68,40 @@ function SidebarGroup({ group, onNavigate, showProgress }: { group: Group; onNav
   )
 }
 
-/** Left navigation. Shows the learning path or the reference library depending on the section. */
+/** Left navigation. Shows the learning path, the build guide or the reference library, depending on the section. */
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { pathname } = useLocation()
-  const section = pathname.startsWith('/reference') ? 'reference' : 'learn'
+  const section = pathname.startsWith('/reference') ? 'reference' : pathname.startsWith('/build') ? 'build' : 'learn'
 
   const groups: Group[] =
     section === 'learn'
       ? stages.map((s, i) => ({ id: s.id, title: `${i + 1}. ${s.title}`, hint: difficultyLabel[s.difficulty], items: lessonsInStage(s.id) }))
-      : referenceCategories.map((c) => ({ id: c.id, title: c.title, items: referenceIn(c.id) }))
+      : section === 'build'
+        ? buildParts.map((p, i) => ({ id: p.id, title: `Part ${i + 1}: ${p.title}`, empty: 'Steps coming soon', items: stepsInPart(p.id) }))
+        : referenceCategories.map((c) => ({ id: c.id, title: c.title, items: referenceIn(c.id) }))
+
+  const label = section === 'learn' ? 'Learning path' : section === 'build' ? 'Build your own OS' : 'Reference library'
 
   return (
-    <nav aria-label={section === 'learn' ? 'Learning path' : 'Reference library'} className="text-sm">
-      <div className="mb-4 grid grid-cols-2 gap-1 rounded-lg border border-line bg-surface p-1">
-        {(['learn', 'reference'] as const).map((s) => (
+    <nav aria-label={label} className="text-sm">
+      <div className="mb-4 grid grid-cols-3 gap-1 rounded-lg border border-line bg-surface p-1">
+        {(['learn', 'build', 'reference'] as const).map((s) => (
           <NavLink
             key={s}
-            to={`/${s}`}
+            to={sectionInfo[s].home}
             onClick={onNavigate}
             className={cx(
               'rounded-md py-1.5 text-center text-[13px] font-medium',
               section === s ? 'bg-bg text-fg shadow-sm ring-1 ring-line' : 'text-muted hover:text-fg',
             )}
           >
-            {s === 'learn' ? 'Learn' : 'Reference'}
+            {s === 'build' ? 'Build' : sectionInfo[s].name}
           </NavLink>
         ))}
       </div>
       <ul className="space-y-0.5">
         {groups.map((g) => (
-          <SidebarGroup key={g.id} group={g} onNavigate={onNavigate} showProgress={section === 'learn'} />
+          <SidebarGroup key={g.id} group={g} onNavigate={onNavigate} showProgress={section !== 'reference'} />
         ))}
       </ul>
     </nav>

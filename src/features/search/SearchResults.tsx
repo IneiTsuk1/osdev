@@ -1,7 +1,7 @@
-import { BookOpen, FileCode2, Hash, Quote } from 'lucide-react'
+import { BookOpen, FileCode2, Hammer, Hash, Quote } from 'lucide-react'
 import { Link } from 'react-router'
 import { hrefFor } from '@/lib/content'
-import { cx } from '@/lib/labels'
+import { cx, sectionInfo } from '@/lib/labels'
 import type { SearchResult } from './searchEngine'
 
 export function resultHref(r: SearchResult): string {
@@ -21,7 +21,7 @@ export function SearchResults({
   return (
     <ul role="listbox" aria-label="Search results" className="space-y-1">
       {results.map((r, i) => {
-        const Icon = r.kind === 'term' ? Quote : r.entry.section === 'learn' ? BookOpen : FileCode2
+        const Icon = r.kind === 'term' ? Quote : r.entry.section === 'learn' ? BookOpen : r.entry.section === 'build' ? Hammer : FileCode2
         return (
           <li key={r.kind === 'term' ? `t-${r.id}` : `d-${r.entry.slug}`} role="option" aria-selected={i === active}>
             <Link
@@ -47,7 +47,7 @@ export function SearchResults({
                   {r.kind === 'term' ? r.definition : r.entry.description}
                 </span>
                 <span className="mt-0.5 block text-xs text-muted/80">
-                  {r.kind === 'term' ? 'Glossary' : r.entry.section === 'learn' ? 'Lesson' : 'Reference'}
+                  {r.kind === 'term' ? 'Glossary' : sectionInfo[r.entry.section].kind}
                 </span>
               </span>
             </Link>

@@ -2,7 +2,7 @@ import { CheckCircle2, Circle } from 'lucide-react'
 import { useProgress } from '@/app/providers/ProgressProvider'
 import { cx } from '@/lib/labels'
 
-export function CompleteToggle({ slug }: { slug: string }) {
+export function CompleteToggle({ slug, label = 'lesson' }: { slug: string; label?: string }) {
   const { isComplete, setComplete } = useProgress()
   const done = isComplete(slug)
   return (
@@ -16,7 +16,7 @@ export function CompleteToggle({ slug }: { slug: string }) {
       )}
     >
       {done ? <CheckCircle2 size={18} /> : <Circle size={18} />}
-      {done ? 'Lesson completed' : 'Mark lesson as complete'}
+      {done ? `${label[0].toUpperCase()}${label.slice(1)} completed` : `Mark ${label} as complete`}
     </button>
   )
 }

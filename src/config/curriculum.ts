@@ -86,3 +86,39 @@ export const referenceCategories: ReferenceCategory[] = [
   { id: 'filesystems', title: 'File systems', summary: 'On-disk formats and the virtual file system layer.' },
   { id: 'drivers', title: 'Drivers', summary: 'Device registers, buses and protocols.' },
 ]
+
+export interface BuildPart {
+  id: string
+  title: string
+  summary: string
+  /** What the reader's OS can do at the end of the part. */
+  result: string
+}
+
+/** Parts of the "Build your own OS" guide. A build step's `category` must be one of these ids. */
+export const buildParts: BuildPart[] = [
+  {
+    id: 'first-boot',
+    title: 'Boot and say hello',
+    summary: 'Install the tools, boot a kernel of your own, and print text to the serial port and the screen.',
+    result: 'Your kernel boots in QEMU and prints messages on the screen.',
+  },
+  {
+    id: 'cpu-setup',
+    title: 'Take charge of the CPU',
+    summary: 'Replace the bootloader\'s CPU tables with your own and catch the CPU\'s errors.',
+    result: 'Your kernel owns its GDT and IDT and shows a clear panic screen instead of rebooting.',
+  },
+  {
+    id: 'memory',
+    title: 'Manage memory',
+    summary: 'Track free RAM, build page tables and add a heap so the kernel can allocate memory.',
+    result: 'Your kernel can allocate and free memory at run time.',
+  },
+  {
+    id: 'hardware',
+    title: 'Talk to hardware',
+    summary: 'Hardware interrupts, a timer and the keyboard.',
+    result: 'Your kernel reacts to key presses and keeps time.',
+  },
+]

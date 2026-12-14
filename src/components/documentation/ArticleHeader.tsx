@@ -1,21 +1,23 @@
 import { Clock, Cpu, PenLine } from 'lucide-react'
 import { Link } from 'react-router'
-import { referenceCategories, stages } from '@/config/curriculum'
+import { buildParts, referenceCategories, stages } from '@/config/curriculum'
 import { Badge, DifficultyBadge } from '@/components/ui/Badge'
 import { getEntry, hrefFor } from '@/lib/content'
-import { architectureLabel } from '@/lib/labels'
+import { architectureLabel, sectionInfo } from '@/lib/labels'
 import type { ContentEntry } from '@/types/content'
 
 export function ArticleHeader({ entry }: { entry: ContentEntry }) {
-  const isLearn = entry.section === 'learn'
-  const group = isLearn ? stages.find((s) => s.id === entry.category) : referenceCategories.find((c) => c.id === entry.category)
+  const info = sectionInfo[entry.section]
+  const groups = entry.section === 'learn' ? stages : entry.section === 'build' ? buildParts : referenceCategories
+  const group = groups.find((g) => g.id === entry.category)
+  const readLabel = entry.section === 'learn' ? 'lesson' : entry.section === 'build' ? 'step' : 'read'
   const prereqs = entry.prerequisites.map(getEntry).filter((e): e is ContentEntry => !!e)
 
   return (
     <header className="mb-10 border-b border-line pb-8">
       <nav aria-label="Breadcrumb" className="mb-4 text-sm text-muted">
         <ol className="flex flex-wrap items-center gap-1.5">
-          <li><Link to={isLearn ? '/learn' : '/reference'} className="hover:text-fg">{isLearn ? 'Learn' : 'Reference'}</Link></li>
+          <li><Link to={info.home} className="hover:text-fg">{info.name}</Link></li>
           <li aria-hidden>/</li>
           <li>{group?.title}</li>
         </ol>
@@ -24,7 +26,7 @@ export function ArticleHeader({ entry }: { entry: ContentEntry }) {
       <p className="mt-4 max-w-[62ch] text-lg leading-relaxed text-muted">{entry.description}</p>
       <div className="mt-5 flex flex-wrap gap-2">
         <DifficultyBadge level={entry.difficulty} />
-        <Badge><Clock size={12} aria-hidden />{entry.estimatedTime} min {isLearn ? 'lesson' : 'read'}</Badge>
+        <Badge><Clock size={12} aria-hidden />{entry.estimatedTime} min {readLabel}</Badge>
         <Badge><Cpu size={12} aria-hidden />{architectureLabel[entry.architecture]}</Badge>
         {entry.origin === 'adapted' && <Badge><PenLine size={12} aria-hidden />Rewritten from cited sources</Badge>}
       </div>

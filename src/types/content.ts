@@ -1,7 +1,7 @@
 /** Which half of the site a document belongs to. */
-export type Section = 'learn' | 'reference'
+export type Section = 'learn' | 'reference' | 'build'
 
-export type ContentType = 'tutorial' | 'reference'
+export type ContentType = 'tutorial' | 'reference' | 'guide'
 
 export type Difficulty = 'beginner' | 'intermediate' | 'advanced' | 'expert'
 

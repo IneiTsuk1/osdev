@@ -3,13 +3,20 @@ import { describe, expect, it } from 'vitest'
 import { stages } from '@/config/curriculum'
 import { getTerm } from '@/features/glossary/glossaryData'
 import { glossary } from '@/features/glossary/glossaryData'
-import { allEntries, getEntry, learningPath, neighbours } from '@/lib/content'
+import { allEntries, buildSteps, getEntry, learningPath, neighbours } from '@/lib/content'
 
 describe('real content', () => {
   it('has lessons in learning-path order', () => {
     const order = learningPath.map((e) => stages.findIndex((s) => s.id === e.category))
     expect(order).toEqual([...order].sort((a, b) => a - b))
     expect(learningPath[0].slug).toBe('getting-started')
+  })
+
+  it('has build steps numbered 1, 2, 3... in order, linked to each other', () => {
+    expect(buildSteps.map((e) => e.order)).toEqual(buildSteps.map((_, i) => i + 1))
+    expect(buildSteps.every((e, i) => e.title.startsWith(`Step ${i + 1}:`))).toBe(true)
+    expect(neighbours(buildSteps[0]).next?.slug).toBe(buildSteps[1].slug)
+    expect(neighbours(buildSteps[0]).prev).toBeUndefined()
   })
 
   it('links each lesson to the next', () => {

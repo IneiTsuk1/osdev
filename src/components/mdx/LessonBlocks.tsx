@@ -3,12 +3,12 @@ import { Children, type ReactNode } from 'react'
 import { getTerm } from '@/features/glossary/glossaryData'
 
 /** "By the end of this lesson you will…" list at the top of a lesson. */
-export function LearningObjectives({ children }: { children: ReactNode }) {
+export function LearningObjectives({ title, children }: { title?: string; children: ReactNode }) {
   return (
     <section className="not-article my-8 rounded-lg border border-line bg-surface p-5">
       <p className="mb-2 flex items-center gap-2 font-semibold">
         <Target size={17} className="text-accent" aria-hidden />
-        By the end of this lesson you will be able to
+        {title ?? 'By the end of this lesson you will be able to'}
       </p>
       <div className="text-[0.97rem] text-muted [&_li]:mt-1 [&_ul]:list-disc [&_ul]:pl-5">{children}</div>
     </section>

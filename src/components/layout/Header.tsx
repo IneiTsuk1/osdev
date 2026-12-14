@@ -7,6 +7,7 @@ import { cx } from '@/lib/labels'
 
 const links = [
   { to: '/learn', label: 'Learn' },
+  { to: '/build', label: 'Build your OS' },
   { to: '/reference', label: 'Reference' },
   { to: '/glossary', label: 'Glossary' },
 ]

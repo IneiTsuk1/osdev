@@ -11,7 +11,7 @@ export function RootLayout() {
   const [searchOpen, setSearchOpen] = useState(false)
   const [navOpen, setNavOpen] = useState(false)
   const { pathname } = useLocation()
-  const isDocs = pathname.startsWith('/learn') || pathname.startsWith('/reference')
+  const isDocs = pathname.startsWith('/learn') || pathname.startsWith('/reference') || pathname.startsWith('/build')
   const closeSearch = useCallback(() => setSearchOpen(false), [])
 
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { ArrowRight, BookOpen, FileCode2, Search } from 'lucide-react'
+import { ArrowRight, BookOpen, FileCode2, Hammer, Search } from 'lucide-react'
 import { Link } from 'react-router'
 import { useProgress } from '@/app/providers/ProgressProvider'
 import { DifficultyBadge } from '@/components/ui/Badge'
@@ -82,12 +82,17 @@ export default function HomePage() {
       </section>
 
       <section className="mx-auto max-w-[1240px] px-4 py-16 sm:px-6">
-        <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Two ways to learn, linked together</h2>
-        <div className="mt-8 grid gap-5 md:grid-cols-2">
+        <h2 className="text-2xl font-semibold tracking-tight sm:text-3xl">Three ways in, all linked together</h2>
+        <div className="mt-8 grid gap-5 md:grid-cols-3">
           <Link to="/learn" className="group rounded-xl border border-line p-6 hover:border-accent">
             <BookOpen className="text-accent" aria-hidden />
             <h3 className="mt-4 text-xl font-semibold group-hover:text-accent">Learning path</h3>
             <p className="mt-2 text-muted">Guided lessons that explain why things work the way they do. Every new word is defined before it is used, every idea gets a diagram or a worked example, and each stage ends with something you can build.</p>
+          </Link>
+          <Link to="/build" className="group rounded-xl border border-line p-6 hover:border-accent">
+            <Hammer className="text-accent" aria-hidden />
+            <h3 className="mt-4 text-xl font-semibold group-hover:text-accent">Build your own OS</h3>
+            <p className="mt-2 text-muted">A hands-on guide that takes you from an empty folder to a kernel that boots, prints and catches its own crashes. Every code block comes with an explanation of what it does and why, and links back to the lessons.</p>
           </Link>
           <Link to="/reference" className="group rounded-xl border border-line p-6 hover:border-accent">
             <FileCode2 className="text-accent" aria-hidden />

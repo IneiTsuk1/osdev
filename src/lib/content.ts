@@ -1,6 +1,6 @@
 import type { ComponentType } from 'react'
 import entries from 'virtual:content-index'
-import { referenceCategories, stages } from '@/config/curriculum'
+import { buildParts, referenceCategories, stages } from '@/config/curriculum'
 import type { ContentEntry, Section } from '@/types/content'
 
 export const allEntries: ContentEntry[] = entries
@@ -32,8 +32,20 @@ export function referenceIn(categoryId: string): ContentEntry[] {
     .sort((a, b) => a.order - b.order)
 }
 
+/** Build steps in order: by part, then by `order` (the step number). */
+export const buildSteps: ContentEntry[] = buildParts.flatMap((p) =>
+  entriesIn('build')
+    .filter((e) => e.category === p.id)
+    .sort((a, b) => a.order - b.order),
+)
+
+export function stepsInPart(partId: string): ContentEntry[] {
+  return buildSteps.filter((e) => e.category === partId)
+}
+
 export function neighbours(entry: ContentEntry): { prev?: ContentEntry; next?: ContentEntry } {
-  const list = entry.section === 'learn' ? learningPath : referenceCategories.flatMap((c) => referenceIn(c.id))
+  const list =
+    entry.section === 'learn' ? learningPath : entry.section === 'build' ? buildSteps : referenceCategories.flatMap((c) => referenceIn(c.id))
   const i = list.findIndex((e) => e.slug === entry.slug)
   return { prev: list[i - 1], next: list[i + 1] }
 }

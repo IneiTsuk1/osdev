@@ -2,7 +2,7 @@
 // Pure functions with relative imports only, so the Vite plugin, the
 // validate-content script and unit tests can all share them.
 import GithubSlugger from 'github-slugger'
-import { referenceCategories, stages } from '../config/curriculum.ts'
+import { buildParts, referenceCategories, stages } from '../config/curriculum.ts'
 import type {
   Architecture,
   ContentEntry,
@@ -16,7 +16,7 @@ import type {
 } from '../types/content.ts'
 
 const difficulties: Difficulty[] = ['beginner', 'intermediate', 'advanced', 'expert']
-const types: ContentType[] = ['tutorial', 'reference']
+const types: ContentType[] = ['tutorial', 'reference', 'guide']
 const architectures: Architecture[] = ['generic', 'x86', 'x86-64', 'arm64', 'riscv']
 const origins: ContentOrigin[] = ['original', 'adapted']
 
@@ -56,11 +56,21 @@ function sources(data: Raw, file: string): SourceLink[] {
   })
 }
 
-/** Section comes from the folder: content/tutorials → learn, content/reference → reference. */
+/** Section comes from the folder: tutorials → learn, reference → reference, build → build. */
 export function sectionOf(file: string): Section {
   if (file.startsWith('tutorials/')) return 'learn'
   if (file.startsWith('reference/')) return 'reference'
-  throw new ContentError(`${file}: documents must live under tutorials/ or reference/`)
+  if (file.startsWith('build/')) return 'build'
+  throw new ContentError(`${file}: documents must live under tutorials/, reference/ or build/`)
+}
+
+/** The document type each section holds. */
+const typeForSection: Record<Section, ContentType> = { learn: 'tutorial', reference: 'reference', build: 'guide' }
+
+function categoriesFor(section: Section): string[] {
+  if (section === 'learn') return stages.map((s) => s.id)
+  if (section === 'reference') return referenceCategories.map((c) => c.id)
+  return buildParts.map((p) => p.id)
 }
 
 export function slugOf(file: string): string {
@@ -71,10 +81,10 @@ export function slugOf(file: string): string {
 export function parseFrontmatter(data: Raw, file: string): ContentFrontmatter {
   const section = sectionOf(file)
   const type = oneOf(data, 'type', types, file)
-  if ((section === 'learn') !== (type === 'tutorial'))
-    throw new ContentError(`${file}: tutorials belong in tutorials/, reference documents in reference/`)
+  if (typeForSection[section] !== type)
+    throw new ContentError(`${file}: documents in this folder must have type "${typeForSection[section]}"`)
   const category = str(data, 'category', file)
-  const known = section === 'learn' ? stages.map((s) => s.id) : referenceCategories.map((c) => c.id)
+  const known = categoriesFor(section)
   if (!known.includes(category))
     throw new ContentError(`${file}: unknown category "${category}". Known: ${known.join(', ')}`)
   const estimatedTime = data.estimatedTime
@@ -129,6 +139,16 @@ export function extractText(body: string): string {
     .trim()
 }
 
+/** Document links inside a body: markdown links to /learn, /reference or /build pages, and <LearnMore slugs>. */
+export function bodyLinks(body: string): { slug: string; where: string }[] {
+  const out: { slug: string; where: string }[] = []
+  const text = withoutCode(body)
+  for (const m of text.matchAll(/\]\(\/(?:learn|reference|build)\/([a-z0-9-]+)/g)) out.push({ slug: m[1], where: 'a link' })
+  for (const m of text.matchAll(/<LearnMore[^>]*slugs=\{\[([^\]]*)\]/g))
+    for (const id of m[1].matchAll(/['"]([a-z0-9-]+)['"]/g)) out.push({ slug: id[1], where: '<LearnMore>' })
+  return out
+}
+
 export interface RawDocument {
   file: string
   data: Raw
@@ -162,6 +182,10 @@ export function buildIndex(docs: RawDocument[]): ContentEntry[] {
   for (const e of entries) {
     for (const ref of [...e.prerequisites, ...e.related])
       if (!seen.has(ref)) problems.push(`${e.file}: links to unknown document "${ref}"`)
+  }
+  for (const d of docs) {
+    for (const ref of bodyLinks(d.body))
+      if (!seen.has(ref.slug)) problems.push(`${d.file}: ${ref.where} points to unknown document "${ref.slug}"`)
   }
   if (problems.length) throw new ContentError(`Content validation failed:\n  - ${problems.join('\n  - ')}`)
   return entries.sort((a, b) => a.section.localeCompare(b.section) || a.order - b.order || a.title.localeCompare(b.title))

@@ -5,6 +5,7 @@ import { useProgress } from '@/app/providers/ProgressProvider'
 import { mdxComponents } from '@/components/mdx'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { getEntry, loadDocument } from '@/lib/content'
+import { sectionInfo } from '@/lib/labels'
 import type { Section } from '@/types/content'
 import { ArticleHeader } from './ArticleHeader'
 import { ArticleNavigation } from './ArticleNavigation'
@@ -46,8 +47,8 @@ export function DocumentPage({ section }: { section: Section }) {
     return (
       <div className="py-20">
         <h1 className="text-2xl font-semibold">Page not found</h1>
-        <p className="mt-2 text-muted">There is no {section === 'learn' ? 'lesson' : 'reference page'} called “{slug}”.</p>
-        <Link to={`/${section}`} className="mt-4 inline-block text-accent hover:underline">Back to {section === 'learn' ? 'the learning path' : 'the reference library'}</Link>
+        <p className="mt-2 text-muted">There is no {sectionInfo[section].kind.toLowerCase()} called “{slug}”.</p>
+        <Link to={sectionInfo[section].home} className="mt-4 inline-block text-accent hover:underline">Back to {sectionInfo[section].homeName}</Link>
       </div>
     )
   }
@@ -69,7 +70,7 @@ export function DocumentPage({ section }: { section: Section }) {
             {[80, 95, 70, 90].map((w) => <div key={w} className="h-4 animate-pulse rounded bg-surface-2" style={{ width: `${w}%` }} />)}
           </div>
         )}
-        {section === 'learn' && <CompleteToggle slug={entry.slug} />}
+        {section !== 'reference' && <CompleteToggle slug={entry.slug} label={section === 'build' ? 'step' : 'lesson'} />}
         <RelatedArticles entry={entry} />
         <SourceReferences entry={entry} />
         <ArticleNavigation entry={entry} />

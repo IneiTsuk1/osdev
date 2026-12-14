@@ -22,7 +22,7 @@ export function CodeBlock(props: ComponentProps<'pre'> & { title?: string }) {
   }
 
   return (
-    <div className="not-article group my-6 overflow-hidden rounded-lg border border-line bg-surface">
+    <div className="code-frame not-article group my-6 overflow-hidden rounded-lg border border-line bg-surface">
       <div className="flex items-center justify-between border-b border-line px-4 py-1.5 text-xs text-muted">
         <span className="font-mono">{title ?? lang ?? 'code'}</span>
         <button

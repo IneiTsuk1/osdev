@@ -60,3 +60,17 @@ for (const theme of ['light', 'dark'] as const) {
     await expect(page.getByText(/Diagram error/)).toHaveCount(0)
   })
 }
+
+test('build guide lists the steps and explains each code block', async ({ page }) => {
+  await page.goto('/build')
+  await expect(page.getByRole('heading', { name: 'Build your own OS', level: 1 })).toBeVisible()
+  await page.getByRole('link', { name: /Start: Step 1/ }).click()
+  await expect(page).toHaveURL(/\/build\/setup-your-tools/)
+  await page.goto('/build/boot-your-kernel')
+  await expect(page.getByText('src/main.c', { exact: true }).first()).toBeVisible()
+  await expect(page.locator('.code-info').first()).toContainText("Why it's built this way")
+  await expect(page.getByRole('link', { name: /Booting with Limine/ }).first()).toBeVisible()
+  await page.getByRole('button', { name: /Mark step as complete/ }).click()
+  await page.goto('/build')
+  await expect(page.getByText('1 of 6 steps completed')).toBeVisible()
+})

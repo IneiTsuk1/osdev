@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildIndex, extractHeadings, extractText, parseFrontmatter } from '@/lib/content-schema'
+import { bodyLinks, buildIndex, extractHeadings, extractText, parseFrontmatter } from '@/lib/content-schema'
 
 const base = {
   title: 'A lesson',
@@ -24,7 +24,7 @@ describe('parseFrontmatter', () => {
   })
 
   it('rejects a tutorial stored under reference/', () => {
-    expect(() => parseFrontmatter(base, 'reference/cpu/a.mdx')).toThrow(/tutorials belong/)
+    expect(() => parseFrontmatter(base, 'reference/cpu/a.mdx')).toThrow(/must have type "reference"/)
   })
 
   it('requires https sources', () => {
@@ -55,5 +55,25 @@ describe('buildIndex', () => {
     expect(() =>
       buildIndex([doc('tutorials/foundations/a.mdx', { related: ['missing'] }), doc('tutorials/boot-process/a.mdx', { category: 'boot-process' })]),
     ).toThrow(/already used[\s\S]*unknown document "missing"/)
+  })
+})
+
+describe('build guide documents', () => {
+  const step = { ...base, type: 'guide', category: 'first-boot' }
+
+  it('accepts a guide under build/', () => {
+    expect(parseFrontmatter(step, 'build/a.mdx').type).toBe('guide')
+  })
+
+  it('rejects a tutorial stored under build/ and a guide under tutorials/', () => {
+    expect(() => parseFrontmatter({ ...step, type: 'tutorial' }, 'build/a.mdx')).toThrow(/type "guide"/)
+    expect(() => parseFrontmatter(step, 'tutorials/a.mdx')).toThrow(/type "tutorial"/)
+  })
+
+  it('finds links in the body and reports missing targets', () => {
+    const body = "See [the GDT](/learn/gdt-and-tss) and\n<LearnMore slugs={['nowhere']} />\n```c\n[x](/learn/in-code)\n```"
+    expect(bodyLinks(body).map((l) => l.slug)).toEqual(['gdt-and-tss', 'nowhere'])
+    const doc = { file: 'build/a.mdx', data: step, body: "<LearnMore slugs={['nowhere']} />" }
+    expect(() => buildIndex([doc])).toThrow(/<LearnMore> points to unknown document "nowhere"/)
   })
 })
