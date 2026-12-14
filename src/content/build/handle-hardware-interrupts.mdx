@@ -315,6 +315,7 @@ void kmain(void) {
 
     irq_init();
     irq_register(1, key_pressed);           /* IRQ 1 is the keyboard */
+    while (inb(0x64) & 1) inb(0x60);        /* throw away keys pressed during boot */
     __asm__ volatile ("sti");               /* let interrupts in */
     kprintf("Interrupts on. Press some keys!\n");
 
@@ -324,11 +325,12 @@ void kmain(void) {
 
 <CodeInfo>
 <What>
-`irq_init` sets up the PIC, `irq_register(1, key_pressed)` switches on the keyboard line, and `sti` (set interrupt flag) lets the CPU accept hardware interrupts. Then `halt()` sleeps with `hlt` until each interrupt wakes it.
+`irq_init` sets up the PIC, `irq_register(1, key_pressed)` switches on the keyboard line, and the `while` loop empties any bytes already waiting in the keyboard controller. `sti` (set interrupt flag) lets the CPU accept hardware interrupts. Then `halt()` sleeps with `hlt` until each interrupt wakes it.
 </What>
 <Why>
 - **`sti` last.** Until now interrupts were off (Limine starts the kernel that way). Turning them on only after the IDT, the PIC and the handler are ready means no interrupt can arrive at a half-built system.
 - **Read port `0x60`.** The keyboard puts each scancode in its data port and waits. Until you read it, it will not send the next one.
+- **Empty the keyboard first.** Bit 0 of port `0x64` means "a byte is waiting in port `0x60`". If a key was pressed while the kernel booted (even the click into the QEMU window can do it), that byte is still there. Setting up the PIC forgets the interrupt it raised, and the keyboard will not raise another until the byte is read, so without this loop you may never see a single key. Reading the old bytes away makes it start fresh.
 - **`hlt` is not the end.** `hlt` sleeps until the next interrupt. After the handler returns, the loop in `halt()` sleeps again. This is why `halt()` must not run `cli` first.
 </Why>
 </CodeInfo>
@@ -352,7 +354,7 @@ The release code is the press code plus `0x80`. Step 13 turns these numbers into
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
-- **Nothing happens when you press keys**: check `sti` ran, IRQ 1 is unmasked, and LINT0 was written. With `make debug`, an interrupt shows as `v=21` (33 in hex).
+- **Nothing happens when you press keys**: check the `while (inb(0x64) & 1)` line is there, `sti` ran, IRQ 1 is unmasked, and LINT0 was written. With `make debug`, an interrupt shows as `v=21` (33 in hex).
 - **Only the first key appears**: the EOI is missing, or `key_pressed` does not read port `0x60`.
 - **"KERNEL PANIC: Double fault" as soon as `sti` runs**: the PIC was not remapped, so a timer tick landed on vector 8.
 - **Page fault in `lapic_pass_through_pic`**: `vmm_init` must run before `irq_init`, so that `vmm_map` writes into your own page tables.

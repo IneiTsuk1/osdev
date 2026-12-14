@@ -154,6 +154,7 @@ void kmain(void) {
 
     irq_init();
     irq_register(1, key_pressed);           /* IRQ 1 is the keyboard */
+    while (inb(0x64) & 1) inb(0x60);        /* throw away keys pressed during boot */
     __asm__ volatile ("sti");               /* let interrupts in */
     kprintf("Interrupts on. Press some keys!\n");
 
