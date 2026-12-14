@@ -633,5 +633,7 @@ Without the lock, millions of updates are lost; the exact number changes every r
 - The idle thread runs when nothing else can, and frees finished threads.
 - A race condition loses updates when a switch lands between a read and a write; a lock makes those steps happen one thread at a time.
 
-**Part 6 complete.** Your kernel runs many threads, shares the CPU fairly, waits without wasting time and protects its shared data. The next big step is **processes**: giving each program its own address space and running it in user mode. The [user mode and system calls](/learn/user-mode-and-system-calls) and [loading programs](/learn/loading-programs) lessons explain how.
+**Part 6 complete.** Your kernel runs many threads, shares the CPU fairly, waits without wasting time and protects its shared data.
+
+**Next:** [Step 20: Run code in user mode](/build/run-code-in-user-mode).
 </Summary>

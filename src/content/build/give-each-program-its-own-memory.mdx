@@ -1,0 +1,531 @@
+---
+title: "Step 23: Give each program its own memory"
+description: Turn programs into processes by giving each one its own address space, switching page tables on every thread switch, and freeing everything when a program ends.
+type: guide
+difficulty: advanced
+category: user-mode
+order: 23
+estimatedTime: 45
+architecture: x86-64
+prerequisites:
+  - run-programs-from-the-disk
+  - virtual-memory-manager
+related:
+  - processes-and-threads
+  - virtual-memory-manager
+  - loading-programs
+sources:
+  - title: OSDev Wiki – Paging (higher half kernels and address spaces)
+    url: https://wiki.osdev.org/Paging
+  - title: OSDev Wiki – Context Switching
+    url: https://wiki.osdev.org/Context_Switching
+---
+
+<LearningObjectives title="In this step you will">
+- Learn what an **address space** is, and how it turns a thread into a **process**.
+- Give every program its own top-level page table that shares the kernel half.
+- Load the right page tables into `CR3` on every thread switch.
+- Run two copies of a program at once, at the same addresses, without them seeing each other.
+</LearningObjectives>
+
+## Every program at 0x400000
+
+Every program you build is linked to run at `0x400000`. In step 22 that meant only one program could exist at a time: two would need the same addresses. The answer is the reason paging exists: give each program its own **address space**, its own set of page tables. Then address `0x400000` can mean one frame for one program and a different frame for another.
+
+A thread plus its own address space is what operating systems call a **process**. The kernel must be reachable from every process (system calls and interrupts run kernel code without changing page tables), so each address space has two halves:
+
+- the **lower half** (PML4 entries 0–255): private to the program
+- the **upper half** (entries 256–511): *the same tables* as the kernel's, shared by everyone
+
+<Diagram
+  caption="Two processes. Their lower halves point to different frames; their upper halves point to the same kernel tables."
+  chart={`flowchart LR
+  subgraph A["Process A: PML4"]
+    A0["0-255: own tables"]
+    A1["256-511: kernel"]
+  end
+  subgraph B["Process B: PML4"]
+    B0["0-255: own tables"]
+    B1["256-511: kernel"]
+  end
+  A0 --> FA["frames for A<br/>(0x400000 = frame X)"]
+  B0 --> FB["frames for B<br/>(0x400000 = frame Y)"]
+  A1 --> K["shared kernel PDPTs<br/>kernel, HHDM, heap"]
+  B1 --> K`}
+/>
+
+<LearnMore slugs={['processes-and-threads', 'virtual-memory-manager']} />
+
+## Address spaces: src/vmm.h and src/vmm.c
+
+An address space is named by the physical address of its PML4, the value that goes into `CR3`. Replace `vmm_clear_user_space` in `vmm.h` with these:
+
+```c title="src/vmm.h (replace vmm_clear_user_space)"
+/* ---- Address spaces ----
+   An address space is named by the physical address of its top-level
+   table, the value that goes in CR3. */
+
+/* The kernel's own address space. */
+uint64_t vmm_kernel_space(void);
+
+/* A new address space: an empty user half and the shared kernel half. 0 if out of memory. */
+uint64_t vmm_create_address_space(void);
+
+/* Free an address space and every user page in it. It must not be loaded. */
+void vmm_free_address_space(uint64_t space);
+
+/* vmm_map and vmm_translate for a user address space. */
+void vmm_map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
+uint64_t vmm_translate_user(uint64_t space, uint64_t virt);
+```
+
+Here is the whole of the new `vmm.c`:
+
+```c title="src/vmm.c"
+#include <stdbool.h>
+#include "vmm.h"
+#include "memory.h"
+#include "pmm.h"
+#include "string.h"
+#include "print.h"
+
+/* Bits 12-51 of an entry hold the physical address of the next table or page. */
+#define PTE_ADDRESS_MASK 0x000FFFFFFFFFF000ull
+
+/* Section boundaries, defined in linker.ld. Only their addresses matter. */
+extern char kernel_start[], text_start[], text_end[];
+extern char rodata_start[], rodata_end[], data_start[], kernel_end[];
+
+static uint64_t *pml4;          /* the top-level table, reached through the HHDM */
+static uint64_t pml4_phys;      /* its physical address, for CR3                 */
+static uint64_t nx_flag;        /* PTE_NO_EXECUTE if the CPU supports it, else 0 */
+
+static void halt_forever(void) {
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
+/* Return the table that entry `index` of `table` points to, creating it if needed. */
+static uint64_t *next_table(uint64_t *table, uint64_t index) {
+    if (!(table[index] & PTE_PRESENT)) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) {
+            kprintf("VMM: out of memory for page tables\n");
+            halt_forever();
+        }
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        /* Upper levels are permissive; the last level decides the real rights. */
+        table[index] = frame | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    }
+    return phys_to_virt(table[index] & PTE_ADDRESS_MASK);
+}
+
+/* Map one page in the address space whose top-level table is `top`. */
+static void map_in(uint64_t *top, uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t *pdpt = next_table(top, (virt >> 39) & 511);
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    if (!(flags & PTE_NO_EXECUTE) || nx_flag) {
+        pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | flags | PTE_PRESENT;
+    } else {
+        /* The CPU has no NX bit: setting it would be an error, so leave it out. */
+        pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | (flags & ~PTE_NO_EXECUTE) | PTE_PRESENT;
+    }
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags) {
+    map_in(pml4, virt, phys, flags);
+}
+
+void vmm_map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags) {
+    map_in(phys_to_virt(space), virt, phys, flags);
+}
+
+/* Look up `virt` in the address space whose top-level table is `top`. */
+static uint64_t translate_in(uint64_t *top, uint64_t virt) {
+    uint64_t *table = top;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT)) return 0;
+        if (shift == 12) return (entry & PTE_ADDRESS_MASK) | (virt & 0xFFF);
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return 0;
+}
+
+uint64_t vmm_translate(uint64_t virt) {
+    return translate_in(pml4, virt);
+}
+
+uint64_t vmm_translate_user(uint64_t space, uint64_t virt) {
+    return translate_in(phys_to_virt(space), virt);
+}
+
+static uint64_t read_cr3(void) {
+    uint64_t cr3;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+    return cr3 & PTE_ADDRESS_MASK;
+}
+
+bool vmm_is_user_page(uint64_t virt) {
+    /* Check the address space that is loaded now: the calling program's. */
+    uint64_t *table = phys_to_virt(read_cr3());
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT) || !(entry & PTE_USER)) return false;
+        if (shift == 12) return true;
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return false;
+}
+
+/* Free a page table and, below it, every table and page it points to.
+   `level` is 3 for a PDPT, 2 for a page directory, 1 for a page table. */
+static void free_table(uint64_t table_phys, int level) {
+    uint64_t *table = phys_to_virt(table_phys);
+    for (int i = 0; i < 512; i++) {
+        if (!(table[i] & PTE_PRESENT)) continue;
+        uint64_t next = table[i] & PTE_ADDRESS_MASK;
+        if (level > 1) free_table(next, level - 1);
+        else pmm_free(next);                        /* a user page */
+    }
+    pmm_free(table_phys);
+}
+
+uint64_t vmm_kernel_space(void) {
+    return pml4_phys;
+}
+
+uint64_t vmm_create_address_space(void) {
+    uint64_t space = pmm_alloc();
+    if (space == 0) return 0;
+    uint64_t *top = phys_to_virt(space);
+    /* Lower half (0-255): empty, for the program. Upper half (256-511):
+       the very same tables as the kernel's, so the kernel is everywhere. */
+    for (int i = 0; i < 256; i++) top[i] = 0;
+    for (int i = 256; i < 512; i++) top[i] = pml4[i];
+    return space;
+}
+
+void vmm_free_address_space(uint64_t space) {
+    uint64_t *top = phys_to_virt(space);
+    for (int i = 0; i < 256; i++) {                 /* only the lower half is the program's */
+        if (top[i] & PTE_PRESENT) free_table(top[i] & PTE_ADDRESS_MASK, 3);
+    }
+    pmm_free(space);
+}
+
+void vmm_unmap(uint64_t virt) {
+    uint64_t *pdpt = next_table(pml4, (virt >> 39) & 511);
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    pt[(virt >> 12) & 511] = 0;
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+/* Map the kernel's pages from `start` to `end` with the given rights. */
+static void map_kernel_range(char *start, char *end, uint64_t flags,
+                             struct limine_executable_address_response *ka) {
+    for (uint64_t virt = (uint64_t)start; virt < (uint64_t)end; virt += PAGE_SIZE) {
+        uint64_t phys = virt - ka->virtual_base + ka->physical_base;
+        vmm_map(virt, phys, flags);
+    }
+}
+
+static uint64_t read_msr(uint32_t msr) {
+    uint32_t low, high;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+void vmm_init(struct limine_memmap_response *memmap,
+              struct limine_executable_address_response *ka) {
+    /* Limine turns on the NX feature (bit 11 of the EFER register) if the CPU has it. */
+    nx_flag = (read_msr(0xC0000080) & (1 << 11)) ? PTE_NO_EXECUTE : 0;
+
+    pml4_phys = pmm_alloc();
+    pml4 = phys_to_virt(pml4_phys);
+    memset(pml4, 0, PAGE_SIZE);
+
+    /* 1. The kernel itself, each part with only the rights it needs. */
+    map_kernel_range(kernel_start, text_start, PTE_WRITABLE | PTE_NO_EXECUTE, ka); /* Limine requests */
+    map_kernel_range(text_start, text_end, 0, ka);                                 /* code: read + run */
+    map_kernel_range(rodata_start, rodata_end, PTE_NO_EXECUTE, ka);               /* constants: read  */
+    map_kernel_range(data_start, kernel_end, PTE_WRITABLE | PTE_NO_EXECUTE, ka);   /* data: read+write */
+
+    /* 2. The higher half direct map, for every region we may need to reach. */
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        if (e->type == LIMINE_MEMMAP_RESERVED || e->type == LIMINE_MEMMAP_BAD_MEMORY) {
+            continue;
+        }
+        uint64_t start = align_down(e->base);
+        uint64_t end = align_up(e->base + e->length);
+        for (uint64_t phys = start; phys < end; phys += PAGE_SIZE) {
+            vmm_map(phys + hhdm_offset, phys, PTE_WRITABLE | PTE_NO_EXECUTE);
+        }
+    }
+
+    /* 3. Create every upper-half PDPT now. Each process copies these 256
+       entries, so a kernel mapping added later (heap growth, a device)
+       lands in a table that every address space already shares. */
+    for (int i = 256; i < 512; i++) next_table(pml4, i);
+
+    /* 4. Switch: from the next instruction on, the CPU uses our tables. */
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(pml4_phys) : "memory");
+    kprintf("VMM: now using our own page tables (PML4 at %p)\n", (void *)pml4_phys);
+}
+```
+
+<CodeInfo>
+<What>
+- `map_in` and `translate_in` are the old `vmm_map` and `vmm_translate`, taking the top-level table as a parameter. `vmm_map`/`vmm_translate` use the kernel's; `vmm_map_user`/`vmm_translate_user` use a process's.
+- `vmm_create_address_space` allocates a PML4, leaves the lower half empty and copies the kernel's 256 upper-half entries.
+- `vmm_free_address_space` frees every table and page in the lower half (with `free_table` from step 22), then the PML4.
+- `vmm_is_user_page` now walks the address space that is loaded in `CR3`.
+- `vmm_init` creates all 256 upper-half PDPTs before switching.
+</What>
+<Why>
+- **Copying entries, not tables.** The 256 copied entries point to the *same* PDPTs as the kernel's. A mapping the kernel adds later, under one of those PDPTs, is instantly visible in every process.
+- **Why create all 256 PDPTs up front?** If the kernel later needed a *new* upper-half PML4 entry (say, when the heap grows into new space), only the kernel's PML4 would get it, and processes created earlier would not see that memory. Creating them all at the start costs 1 MiB and removes the problem for good. Every 64-bit kernel with per-process page tables does something like this.
+- **`vmm_is_user_page` reads CR3.** During a system call, the program's own address space is loaded, and that is the one whose pages it may pass to the kernel.
+- **"It must not be loaded".** Freeing the page tables the CPU is using would pull the floor out from under it. Only the idle thread frees address spaces, and it always runs with the kernel's.
+</Why>
+</CodeInfo>
+
+## Switch page tables with threads: src/thread.h and src/thread.c
+
+Each thread remembers its address space. Add a field to `struct thread`:
+
+```c title="src/thread.h (struct thread)"
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+```
+
+In `thread.c`, add `#include "vmm.h"`, load the next thread's address space in `thread_yield`, and free it when reaping:
+
+```c title="src/thread.c (thread_yield)"
+        if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
+        /* Load the next thread's address space, unless it is already loaded
+           (writing CR3 flushes the TLB, which costs time). */
+        uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
+        uint64_t loaded;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
+        if (loaded != space) __asm__ volatile ("mov %0, %%cr3" : : "r"(space) : "memory");
+        switch_context(&old->rsp, next->rsp);
+```
+
+```c title="src/thread.c (reap_dead_threads)"
+            if (last == t) last = prev;
+            if (t->address_space) vmm_free_address_space(t->address_space);
+            kfree(t->stack);
+```
+
+<CodeInfo>
+<What>
+Before switching stacks, `thread_yield` puts the next thread's PML4 into `CR3`. Kernel threads (`address_space` 0) use the kernel's. When a dead process is reaped, its whole address space is freed.
+</What>
+<Why>
+- **Switching CR3 before the stacks is safe.** The code doing the switch, its stack and both threads' kernel stacks are all in the upper half, which looks the same in every address space.
+- **Skipping needless reloads.** Writing `CR3` throws away the TLB's cached translations, so the next memory accesses are slower. Two kernel threads in a row don't need it.
+- **Nothing leaks.** Every page a process had (code, data, stack and the tables themselves) goes back to the PMM when it ends, however it ended: `exit` or a crash.
+</Why>
+</CodeInfo>
+
+## Load into a new address space: src/elf.c, src/elf.h and src/user.c
+
+The loader now fills a given address space instead of the current one. In `elf.c`, give `map_segment`, `copy_to_user` and `elf_load` a `space` parameter, and use `vmm_map_user(space, ...)` and `vmm_translate_user(space, ...)` in place of `vmm_map` and `vmm_translate`:
+
+```c title="src/elf.h (changed)"
+bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry);
+```
+
+`user.c` creates the address space, loads the program into it and hands it to the thread:
+
+```c title="src/user.c"
+#include <stdbool.h>
+#include "user.h"
+#include "elf.h"
+#include "thread.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
+
+/* In usermode.asm. */
+void enter_user_mode(uint64_t rip, uint64_t rsp);
+
+/* Map `size` bytes of fresh, zeroed memory at `virt` for user mode. */
+static bool map_user_memory(uint64_t space, uint64_t virt, uint64_t size, uint64_t flags) {
+    for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map_user(space, virt + offset, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* The new thread starts here, in the kernel, then leaves for user mode. */
+static void user_thread_entry(void *arg) {
+    uint64_t entry = (uint64_t)arg;      /* each program has its own entry point */
+    enter_user_mode(entry, USER_STACK_TOP);
+}
+
+int user_run_program(const char *name, const uint8_t *elf, size_t size) {
+    /* Every program gets an address space of its own. */
+    uint64_t space = vmm_create_address_space();
+    if (space == 0) return -1;
+
+    uint64_t entry;
+    if (!elf_load(space, elf, size, &entry) ||
+        !map_user_memory(space, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE,
+                         PTE_WRITABLE | PTE_NO_EXECUTE)) {
+        vmm_free_address_space(space);
+        return -1;
+    }
+
+    /* Interrupts off, so the new thread cannot run before it knows its
+       address space. */
+    uint64_t flags = interrupts_off();
+    struct thread *t = thread_create(name, user_thread_entry, (void *)entry);
+    if (t) t->address_space = space;
+    interrupts_restore(flags);
+    if (t == NULL) {
+        vmm_free_address_space(space);
+        return -1;
+    }
+    return t->id;
+}
+```
+
+<CodeInfo>
+<What>
+`user_run_program` creates an address space, loads the ELF file and maps the stack into it, then creates the thread and sets its `address_space`. On any failure, the half-built address space is freed. The entry point travels to the new thread as its `arg`.
+</What>
+<Why>
+- **Building without loading.** The kernel never switches to the new address space while preparing it: it maps pages with `vmm_map_user` and writes them through the HHDM. Your shell keeps running in its own address space the whole time.
+- **Interrupts off around `thread_create`.** The new thread is ready to run as soon as it is created. If the timer switched to it before `address_space` was set, it would run the program in the wrong address space.
+- **No more shared `program_entry`.** Two programs starting at once would overwrite one global; passing the entry as the thread's argument gives each its own.
+</Why>
+</CodeInfo>
+
+## Run programs in the background: src/shell.c
+
+Give `run_program` a `wait` flag, and add a `start FILE` command that does not wait:
+
+```c title="src/shell.c (run_program)"
+static void run_program(const char *path, bool wait) {
+    /* ... finding, reading and starting the program, as before ... */
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    while (thread_exists(id)) {     /* wait for it, without using the CPU */
+        thread_sleep(20);
+    }
+}
+```
+
+```c title="src/shell.c (run)"
+    } else if (strncmp(line, "run ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 4, true);
+    } else if (strncmp(line, "start ", 6) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 6, false);
+```
+
+## A program to prove it: user/twins.c
+
+Add `print_hex` to the end of `user/syscall.h`, and a new program:
+
+```c title="user/syscall.h (add)"
+static inline void print_hex(uint64_t value) {
+    char digits[18] = "0x";
+    for (int i = 0; i < 16; i++) {
+        digits[17 - i] = "0123456789abcdef"[value & 0xF];
+        value >>= 4;
+    }
+    write(digits, 18);
+}
+```
+
+```c title="user/twins.c"
+#include "syscall.h"
+
+/* A global variable: every copy of this program has it at the same address. */
+static uint64_t my_number;
+
+int main(void) {
+    my_number = getpid();
+    print("Thread ");
+    print_number(getpid());
+    print(": I put my id in my_number, at address ");
+    print_hex((uint64_t)&my_number);
+    print("\n");
+
+    sleep(5000);                    /* time for you to start another copy */
+
+    print("Thread ");
+    print_number(getpid());
+    print(": five seconds later, my_number still holds ");
+    print_number(my_number);
+    print("\n");
+    return 0;
+}
+```
+
+<CodeInfo>
+<What>
+`twins` stores its own thread id in a global variable, prints the variable's address, sleeps for five seconds, then prints what the variable holds.
+</What>
+<Why>
+Run two copies at once. Both have `my_number` at the same address, because both were linked the same way. If they shared memory, the second copy would overwrite the first's value. With separate address spaces each still finds its own id.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+The Makefile picks up `user/twins.c` by itself. Type the second `start` within five seconds of the first:
+
+<Checkpoint>
+```text
+> start bin/twins.elf
+Started TWINS.ELF as thread 2
+> Thread 2: I put my id in my_number, at address 0x0000000000402000
+start bin/twins.elf
+Started TWINS.ELF as thread 3
+> Thread 3: I put my id in my_number, at address 0x0000000000402000
+ps
+   0  running       1 ticks  main
+   1  ready       887 ticks  idle
+   2  sleeping      0 ticks  TWINS.ELF
+   3  sleeping      1 ticks  TWINS.ELF
+> Thread 2: five seconds later, my_number still holds 2
+[kernel] thread 2 exited with code 0
+Thread 3: five seconds later, my_number still holds 3
+[kernel] thread 3 exited with code 0
+```
+
+Same address, different values: two processes. Run `mem` before and after a few programs: the free memory comes back to the same number, so nothing leaks.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The kernel crashes the moment a process is switched to**: the upper half was not copied into the new PML4, so the kernel's own code vanished when `CR3` changed.
+- **Both twins print the same number**: the thread's `address_space` is not set, or `thread_yield` does not load it.
+- **Crash after the heap grows**: the upper-half PDPTs were not all created in `vmm_init`, so a new kernel mapping is missing from older processes.
+- **Free memory shrinks after every program**: `reap_dead_threads` does not call `vmm_free_address_space`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A process is a thread with its own address space: its own lower half, and the shared kernel upper half.
+- Copying the kernel's 256 upper-half PML4 entries shares the kernel; creating them all up front keeps later kernel mappings visible everywhere.
+- The scheduler loads each thread's address space into `CR3` before switching to it.
+- When a process ends, its address space and every page in it go back to the PMM.
+
+**Part 7 complete.** Your kernel loads programs from a disk and runs them as isolated processes in user mode, with system calls to ask the kernel for help. From here, a real OS adds a `fork` and `exec` style API, a file API for programs (`open`, `read`), and a faster entry with `syscall`; the [loading programs](/learn/loading-programs) and [user mode](/learn/user-mode-and-system-calls) lessons cover them.
+</Summary>

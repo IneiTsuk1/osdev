@@ -1,0 +1,649 @@
+---
+title: "Step 22: Run programs from the disk"
+description: Write user programs in C, build them as ELF files onto the disk, and teach the kernel to load and run them with a run command.
+type: guide
+difficulty: advanced
+category: user-mode
+order: 22
+estimatedTime: 50
+architecture: x86-64
+prerequisites:
+  - add-system-calls
+  - loading-programs
+related:
+  - loading-programs
+  - user-mode-and-system-calls
+  - linkers-and-linker-scripts
+sources:
+  - title: OSDev Wiki – ELF
+    url: https://wiki.osdev.org/ELF
+  - title: OSDev Wiki – ELF Tutorial
+    url: https://wiki.osdev.org/ELF_Tutorial
+  - title: System V ABI – ELF object file format (generic ABI)
+    url: https://refspecs.linuxfoundation.org/elf/gabi4+/contents.html
+---
+
+<LearningObjectives title="In this step you will">
+- Write user programs in C, with a tiny library that wraps the system calls.
+- Build each one as a separate **ELF** file and put it on the disk.
+- Write an ELF loader that maps a program's segments with the right permissions.
+- Add a `run` command that loads a program from the disk, runs it, and waits for it.
+</LearningObjectives>
+
+## Programs are files
+
+Real programs are not bytes hidden inside the kernel. They are files that you compile separately and that the kernel loads when asked. The standard file format for that on Linux and most hobby kernels is **ELF** (Executable and Linkable Format), the same format your kernel itself is in.
+
+An ELF file starts with a **header** that says what it is and where the program starts (the **entry point**). Then a table of **program headers** lists the **segments**: "put these bytes from the file at this address, this big, with these permissions". Loading a program is following those instructions.
+
+<Diagram
+  caption="An ELF executable, and what the loader does with each PT_LOAD segment."
+  chart={`flowchart LR
+  subgraph F["HELLO.ELF on the disk"]
+    H["ELF header<br/>entry = 0x400000"] --> PH["Program headers"]
+    PH --> S1["code bytes"]
+    PH --> S2["text constants"]
+  end
+  S1 -->|"map R+X at 0x400000"| M1["user page"]
+  S2 -->|"map R at 0x401000"| M2["user page"]`}
+/>
+
+<LearnMore slugs={['loading-programs', 'linkers-and-linker-scripts']} />
+
+## A tiny C library: user/syscall.h and user/start.c
+
+Make a folder called `user` next to `src`. Programs need the system calls as ordinary C functions:
+
+```c title="user/syscall.h"
+/* The system calls, wrapped as C functions for user programs.
+   Each one puts the call number in rax and the arguments in rdi and rsi,
+   runs int 0x80, and returns what the kernel left in rax. */
+#pragma once
+#include <stdint.h>
+
+#define SYS_EXIT    0
+#define SYS_WRITE   1
+#define SYS_SLEEP   2
+#define SYS_GETPID  3
+#define SYS_UPTIME  4
+
+static inline int64_t syscall2(uint64_t number, uint64_t arg1, uint64_t arg2) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2)
+                      : "memory");
+    return result;
+}
+
+static inline __attribute__((noreturn)) void exit(int code) {
+    syscall2(SYS_EXIT, code, 0);
+    for (;;) { }                    /* never reached */
+}
+
+static inline int64_t write(const char *text, uint64_t length) {
+    return syscall2(SYS_WRITE, (uint64_t)text, length);
+}
+
+static inline void sleep(uint64_t milliseconds) {
+    syscall2(SYS_SLEEP, milliseconds, 0);
+}
+
+static inline int getpid(void) {
+    return syscall2(SYS_GETPID, 0, 0);
+}
+
+static inline uint64_t uptime(void) {
+    return syscall2(SYS_UPTIME, 0, 0);
+}
+
+/* Two helpers built on write: print a string, and print a number. */
+static inline void print(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write(text, length);
+}
+
+static inline void print_number(uint64_t value) {
+    char digits[20];
+    int count = 0;
+    do {
+        digits[19 - count++] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    write(digits + 20 - count, count);
+}
+```
+
+<CodeInfo>
+<What>
+`syscall2` runs `int $0x80` with the call number in `rax` and two arguments in `rdi` and `rsi`, and returns `rax`. The other functions wrap it with friendly names. `print` and `print_number` are built on top of `write`.
+</What>
+<Why>
+- **The constraint letters.** `"a"`, `"D"` and `"S"` tell the compiler to put the values in `rax`, `rdi` and `rsi`; `"=a"` takes the result from `rax`. `"memory"` warns it that the kernel may read memory (the text you pass to `write`).
+- **`static inline` in a header.** There is no separate library to link yet; each program simply includes this file.
+- **The same numbers as the kernel.** `SYS_WRITE` must be 1 on both sides. In a bigger project, one header would be shared by kernel and programs.
+</Why>
+</CodeInfo>
+
+```c title="user/start.c"
+/* Every program starts here. The kernel jumps to _start (the ELF entry
+   point), which runs main and then ends the program with its result. */
+#include "syscall.h"
+
+int main(void);
+
+void _start(void) {
+    exit(main());
+}
+```
+
+<CodeInfo>
+<What>
+`_start` is where every program begins. It calls the program's `main`, then passes the return value to `exit`.
+</What>
+<Why>
+The kernel jumps to the ELF entry point, which is not `main`: no one has prepared arguments, and returning from it would jump to nowhere. On Linux, the C library's `crt0` plays this part.
+</Why>
+</CodeInfo>
+
+## Two programs: user/hello.c and user/crash.c
+
+```c title="user/hello.c"
+#include "syscall.h"
+
+int main(void) {
+    print("Hello from a C program in user mode!\n");
+    print("My thread id is ");
+    print_number(getpid());
+    print("\n");
+
+    for (int i = 1; i <= 3; i++) {
+        print("Counting: ");
+        print_number(i);
+        print("\n");
+        sleep(500);
+    }
+    print("The system has been up for ");
+    print_number(uptime());
+    print(" ms. Goodbye!\n");
+    return 0;
+}
+```
+
+```c title="user/crash.c"
+#include "syscall.h"
+
+int main(void) {
+    print("I am going to write to the kernel's memory...\n");
+    volatile int *kernel = (volatile int *)0xffffffff80000000;
+    *kernel = 42;                   /* the CPU stops this: a page fault */
+    print("If you can read this, the protection failed!\n");
+    return 1;
+}
+```
+
+<CodeInfo>
+<What>
+`hello` prints a greeting, its thread id, counts to three with half-second sleeps, and reports the uptime. `crash` tries to write to the kernel's memory.
+</What>
+<Why>
+`hello` exercises every system call. `crash` checks the other side: the CPU must stop a program that touches kernel pages, and the kernel must survive it.
+</Why>
+</CodeInfo>
+
+## Lay them out: user/linker.ld
+
+```text title="user/linker.ld"
+/* Lay out a user program: code at 4 MiB, each part on its own pages so
+   the kernel can give each the right permissions. */
+ENTRY(_start)
+
+PHDRS
+{
+    text   PT_LOAD FLAGS(5);    /* read + execute */
+    rodata PT_LOAD FLAGS(4);    /* read only      */
+    data   PT_LOAD FLAGS(6);    /* read + write   */
+}
+
+SECTIONS
+{
+    . = 0x400000;
+    .text : { *(.text .text.*) } :text
+
+    . = ALIGN(4096);
+    .rodata : { *(.rodata .rodata.*) } :rodata
+
+    . = ALIGN(4096);
+    .data : { *(.data .data.*) } :data
+    .bss : { *(.bss .bss.*) *(COMMON) } :data
+
+    /DISCARD/ : { *(.eh_frame*) *(.note .note.*) *(.comment) }
+}
+```
+
+<CodeInfo>
+<What>
+Every program is linked to start at `0x400000` (4 MiB). Code, read-only data and writable data each go in their own `PT_LOAD` segment on their own pages, with the flags 5 (read and execute), 4 (read) and 6 (read and write).
+</What>
+<Why>
+- **Separate pages, separate rights.** Exactly as for the kernel in step 9: code should not be writable and data should not be executable. The loader turns these flags into page table bits.
+- **`/DISCARD/`.** Debug notes and unwinding tables are not needed to run the program, so they are left out.
+</Why>
+</CodeInfo>
+
+## Build them onto the disk: Makefile
+
+Add these rules above the `disk.img` rule, and replace the `disk.img` rule:
+
+```makefile title="Makefile (changes)"
+# ---- User programs ----------------------------------------------------------
+# Each user/NAME.c becomes a separate program, user/build/NAME.elf, linked
+# with start.c. They go on the disk in /BIN as NAME.ELF.
+USER_CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -Wall -Wextra \
+               -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+               -mno-80387 -mno-mmx -mno-sse -mno-sse2
+USER_PROGRAMS := $(filter-out start,$(basename $(notdir $(wildcard user/*.c))))
+USER_ELFS := $(patsubst %,user/build/%.elf,$(USER_PROGRAMS))
+
+user/build/%.elf: user/%.c user/start.c user/syscall.h user/linker.ld
+	@mkdir -p user/build
+	$(CC) $(USER_CFLAGS) -c $< -o user/build/$*.o
+	$(CC) $(USER_CFLAGS) -c user/start.c -o user/build/start.o
+	$(LD) -nostdlib -static -T user/linker.ld user/build/start.o user/build/$*.o -o $@
+
+DISK_FILES := $(shell find disk -type f)
+
+disk.img: $(DISK_FILES) $(USER_ELFS)
+	rm -f disk.img
+	dd if=/dev/zero of=disk.img bs=1M count=64
+	mkfs.fat -F 32 -s 1 -n MYOS disk.img
+	mcopy -s -i disk.img disk/* ::/
+	mmd -i disk.img ::/BIN
+	for p in $(USER_PROGRAMS); do \
+	    mcopy -i disk.img user/build/$$p.elf ::/BIN/$$(echo $$p | tr a-z A-Z).ELF; \
+	done
+```
+
+Also add `user/build` to the `clean` rule.
+
+<CodeInfo>
+<What>
+- `USER_PROGRAMS` is every `.c` file in `user/` except `start`: here, `hello` and `crash`.
+- Each is compiled and linked with `start.c` into its own ELF file.
+- The disk image gets a `BIN` folder (`mmd` makes a directory), and each program is copied in with an upper-case 8.3 name such as `HELLO.ELF`.
+</What>
+<Why>
+- **`-mno-sse` and friends.** The same flags as the kernel: they stop the compiler using the floating-point and SSE registers. Our kernel does not save them when it switches threads, so two programs using them would corrupt each other's values.
+- **`-ffreestanding`** and no standard library: there is no `printf` or `malloc` in our user space, only the functions in `syscall.h`.
+- **Upper-case names.** Our FAT driver shows short 8.3 names, so the programs get names it can find exactly.
+- **Adding a program is one file.** Drop `user/NAME.c` in the folder and `make run` builds it and puts it on the disk.
+</Why>
+</CodeInfo>
+
+## The ELF loader: src/elf.h and src/elf.c
+
+```c title="src/elf.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* The start of every ELF file. */
+struct elf_header {
+    uint8_t  ident[16];     /* 0x7F 'E' 'L' 'F', class, byte order, version ... */
+    uint16_t type;          /* 2: an executable                                 */
+    uint16_t machine;       /* 0x3E: x86-64                                     */
+    uint32_t version;
+    uint64_t entry;         /* where the program starts                         */
+    uint64_t phoff;         /* where the program headers are in the file        */
+    uint64_t shoff;
+    uint32_t flags;
+    uint16_t ehsize;
+    uint16_t phentsize;     /* size of one program header                       */
+    uint16_t phnum;         /* how many program headers                         */
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+};
+
+/* A program header: describes one piece (segment) of the program. */
+struct elf_program_header {
+    uint32_t type;          /* 1: PT_LOAD, "put this in memory"   */
+    uint32_t flags;         /* 1: execute, 2: write, 4: read      */
+    uint64_t offset;        /* where its bytes are in the file    */
+    uint64_t vaddr;         /* where it goes in memory            */
+    uint64_t paddr;
+    uint64_t filesz;        /* bytes to copy from the file        */
+    uint64_t memsz;         /* bytes in memory (the rest is zero) */
+    uint64_t align;
+};
+
+#define PT_LOAD 1
+#define PF_X    1
+#define PF_W    2
+
+/* Check an ELF file and load its segments into the user half of the
+   address space. Sets *entry to the program's start. False if invalid. */
+bool elf_load(const uint8_t *file, size_t size, uint64_t *entry);
+```
+
+```c title="src/elf.c"
+#include "elf.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "user.h"
+#include "string.h"
+#include "print.h"
+
+/* Is the ELF header something we can run? */
+static bool header_ok(const struct elf_header *h, size_t size) {
+    if (size < sizeof(*h)) return false;
+    if (memcmp(h->ident, "\x7F" "ELF", 4) != 0) return false;
+    if (h->ident[4] != 2 || h->ident[5] != 1) return false;   /* 64-bit, little-endian */
+    if (h->type != 2 || h->machine != 0x3E) return false;     /* executable, x86-64    */
+    if (h->phentsize != sizeof(struct elf_program_header)) return false;
+    if (h->phoff > size || (size - h->phoff) / sizeof(struct elf_program_header) < h->phnum) return false;
+    return true;
+}
+
+/* Map fresh, zeroed user pages for [start, end) if they are not mapped yet. */
+static bool map_segment(uint64_t start, uint64_t end, uint64_t flags) {
+    for (uint64_t page = align_down(start); page < end; page += PAGE_SIZE) {
+        if (vmm_translate(page)) continue;          /* shared with the previous segment */
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map(page, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* Copy bytes into user pages through the HHDM, one page at a time.
+   (The pages may be read-only, so we cannot simply write to `virt`.) */
+static void copy_to_user(uint64_t virt, const uint8_t *source, uint64_t length) {
+    while (length > 0) {
+        uint64_t in_page = PAGE_SIZE - (virt % PAGE_SIZE);
+        uint64_t chunk = length < in_page ? length : in_page;
+        memcpy(phys_to_virt(vmm_translate(virt)), source, chunk);
+        virt += chunk;
+        source += chunk;
+        length -= chunk;
+    }
+}
+
+bool elf_load(const uint8_t *file, size_t size, uint64_t *entry) {
+    const struct elf_header *h = (const struct elf_header *)file;
+    if (!header_ok(h, size)) {
+        kprintf("ELF: not an x86-64 executable\n");
+        return false;
+    }
+
+    const struct elf_program_header *ph = (const struct elf_program_header *)(file + h->phoff);
+    for (int i = 0; i < h->phnum; i++) {
+        const struct elf_program_header *p = &ph[i];
+        if (p->type != PT_LOAD) continue;
+
+        /* Never trust a file: check every number before using it. */
+        if (p->memsz < p->filesz || p->offset > size || size - p->offset < p->filesz ||
+            p->vaddr < USER_CODE_START || p->vaddr + p->memsz < p->vaddr ||
+            p->vaddr + p->memsz > USER_STACK_TOP - USER_STACK_SIZE) {
+            kprintf("ELF: segment %d is invalid\n", i);
+            return false;
+        }
+
+        uint64_t flags = 0;
+        if (p->flags & PF_W) flags |= PTE_WRITABLE;
+        if (!(p->flags & PF_X)) flags |= PTE_NO_EXECUTE;
+        if (!map_segment(p->vaddr, p->vaddr + p->memsz, flags)) {
+            kprintf("ELF: out of memory\n");
+            return false;
+        }
+        /* The pages start zeroed, so the part after filesz (.bss) is already 0. */
+        copy_to_user(p->vaddr, file + p->offset, p->filesz);
+    }
+    *entry = h->entry;
+    return true;
+}
+```
+
+<CodeInfo>
+<What>
+- `header_ok` checks the magic bytes `0x7F 'E' 'L' 'F'`, that it is 64-bit, little-endian, an executable for x86-64, and that the program header table fits inside the file.
+- `elf_load` walks the program headers. For each `PT_LOAD` segment it checks the numbers, maps zeroed user pages over its whole memory size with matching rights, and copies the file bytes in.
+- `copy_to_user` writes through the HHDM, page by page.
+</What>
+<Why>
+- **Check everything.** A file on the disk is just as untrusted as a pointer from a program. A bad offset could make the kernel read past the end of the buffer; a bad address could make it map pages over the kernel. Every number is checked before use, including for overflow.
+- **`memsz` can be bigger than `filesz`.** The difference is the `.bss`: variables that start at zero and take no space in the file. The pages start zeroed, so nothing needs copying.
+- **Segments can share a page.** If a segment does not start on a page boundary, its first page may already be mapped by the previous one, so `map_segment` skips pages that exist.
+- **Writes through the HHDM.** The code pages are read-only even for the kernel (step 20), and the HHDM always reaches the frame.
+</Why>
+</CodeInfo>
+
+## Starting a program: src/user.h and src/user.c
+
+Delete `src/user_demo.asm`: the programs come from the disk now. Replace `user.h` and `user.c`:
+
+```c title="src/user.h"
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+/* Where user programs live in the address space. */
+#define USER_CODE_START 0x0000000000400000ull   /* 4 MiB                    */
+#define USER_STACK_TOP  0x00007FFFFFFFF000ull   /* near the top of the lower half */
+#define USER_STACK_SIZE (16 * 1024)
+#define USER_SPACE_END  0x0000800000000000ull   /* the lower half ends here */
+
+/* Load an ELF program and start a thread that runs it in user mode.
+   Returns the thread's id, or -1 if the program could not be loaded. */
+int user_run_program(const char *name, const uint8_t *elf, size_t size);
+```
+
+```c title="src/user.c"
+#include <stdbool.h>
+#include "user.h"
+#include "elf.h"
+#include "thread.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "string.h"
+#include "print.h"
+
+/* In usermode.asm. */
+void enter_user_mode(uint64_t rip, uint64_t rsp);
+
+static uint64_t program_entry;
+
+/* Map `size` bytes of fresh, zeroed memory at `virt` for user mode. */
+static bool map_user_memory(uint64_t virt, uint64_t size, uint64_t flags) {
+    for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map(virt + offset, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* The new thread starts here, in the kernel, then leaves for user mode. */
+static void user_thread_entry(void *arg) {
+    (void)arg;
+    enter_user_mode(program_entry, USER_STACK_TOP);
+}
+
+int user_run_program(const char *name, const uint8_t *elf, size_t size) {
+    /* All programs share one user half for now, so first throw away
+       whatever the last program left there. */
+    vmm_clear_user_space();
+
+    if (!elf_load(elf, size, &program_entry)) return -1;
+    if (!map_user_memory(USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE,
+                         PTE_WRITABLE | PTE_NO_EXECUTE)) return -1;
+
+    struct thread *t = thread_create(name, user_thread_entry, NULL);
+    return t ? t->id : -1;
+}
+```
+
+<CodeInfo>
+<What>
+`user_run_program` clears the user half of the address space, loads the ELF file, maps a fresh stack and starts a thread. That thread enters user mode at the program's entry point.
+</What>
+<Why>
+- **One user half for everyone.** All threads share one set of page tables, so there is only room for one program at a time at `0x400000`. Before loading, the last program's pages are thrown away. Step 23 lifts that limit.
+- **The entry point.** It comes from the ELF header, not a fixed address. Our linker script happens to put `_start` first, but the loader should not rely on that.
+</Why>
+</CodeInfo>
+
+`vmm_clear_user_space` frees every page and table in the lower half. Add it to `vmm.c` and declare it in `vmm.h`:
+
+```c title="src/vmm.c (add)"
+/* Free a page table and, below it, every table and page it points to.
+   `level` is 3 for a PDPT, 2 for a page directory, 1 for a page table. */
+static void free_table(uint64_t table_phys, int level) {
+    uint64_t *table = phys_to_virt(table_phys);
+    for (int i = 0; i < 512; i++) {
+        if (!(table[i] & PTE_PRESENT)) continue;
+        uint64_t next = table[i] & PTE_ADDRESS_MASK;
+        if (level > 1) free_table(next, level - 1);
+        else pmm_free(next);                        /* a user page */
+    }
+    pmm_free(table_phys);
+}
+
+void vmm_clear_user_space(void) {
+    for (int i = 0; i < 256; i++) {                 /* entries 0-255: the lower half */
+        if (pml4[i] & PTE_PRESENT) {
+            free_table(pml4[i] & PTE_ADDRESS_MASK, 3);
+            pml4[i] = 0;
+        }
+    }
+    /* Reloading CR3 makes the CPU forget every cached translation. */
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(pml4_phys) : "memory");
+}
+```
+
+<CodeInfo>
+<What>
+`free_table` calls itself to walk down the levels: at the bottom it frees the pages, on the way back it frees the tables. `vmm_clear_user_space` runs it on each of the 256 lower-half PML4 entries, then clears them.
+</What>
+<Why>
+- **Only the lower half.** Entries 256 to 511 hold the kernel, the HHDM and the heap, which must stay.
+- **Reloading CR3** is the simple way to flush every old translation from the TLB at once.
+</Why>
+</CodeInfo>
+
+## The run command: src/thread.c and src/shell.c
+
+The shell needs to know when a program has finished. Add this to `thread.c` (and declare it in `thread.h`, which now needs `#include <stdbool.h>`):
+
+```c title="src/thread.c (add)"
+bool thread_exists(int id) {
+    uint64_t flags = interrupts_off();
+    bool found = false;
+    struct thread *t = current;
+    do {
+        if (t->id == id && t->state != THREAD_DEAD) found = true;
+        t = t->next;
+    } while (t != current);
+    interrupts_restore(flags);
+    return found;
+}
+```
+
+In `shell.c`, replace the `user` command with `run FILE` (and in the help text), and add this function above `write_sector`:
+
+```c title="src/shell.c (new function)"
+/* Load a program from the disk, run it in user mode, and wait until it ends. */
+static void run_program(const char *path) {
+    struct fat_entry file;
+    if (!fat_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = fat_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
+    while (thread_exists(id)) {     /* wait for it, without using the CPU */
+        thread_sleep(20);
+    }
+}
+```
+
+```c title="src/shell.c (run)"
+    } else if (strncmp(line, "run ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 4);
+```
+
+<CodeInfo>
+<What>
+`run` reads the file with the FAT driver from step 16, hands it to the loader, frees the file buffer, and sleeps in 20 ms steps until the program's thread has gone.
+</What>
+<Why>
+- **Freeing early.** Once loaded, the program lives in its own pages; the copy of the file is no longer needed.
+- **Waiting by sleeping** lets the program and the idle thread have the CPU. Without waiting, the prompt would appear in the middle of the program's output.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+```text
+> ls bin
+  ./
+  ../
+  CRASH.ELF  (8864 bytes)
+  HELLO.ELF  (8880 bytes)
+> run bin/hello.elf
+Hello from a C program in user mode!
+My thread id is 2
+Counting: 1
+Counting: 2
+Counting: 3
+The system has been up for 7010 ms. Goodbye!
+[kernel] thread 2 exited with code 0
+> run /bin/crash.elf
+I am going to write to the kernel's memory...
+
+[user] thread 3: Page fault at 0x0000000000400045 (error code 0x7)
+[user] it touched 0xffffffff80000000
+[user] ending the thread.
+> run hello.txt
+ELF: not an x86-64 executable
+Could not start hello.txt
+```
+
+Error code `0x7` means: the page was present, it was a write, and it came from user mode. The kernel's pages are present but have no user bit, so the CPU refused.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"mmd: command not found"**: `mmd` is part of `mtools`, which you installed in step 16.
+- **`ls bin` shows nothing**: delete `disk.img` and run `make run` again so the image is rebuilt with the programs.
+- **"ELF: segment 0 is invalid"**: the program was not linked with `user/linker.ld`, so it starts below `0x400000`.
+- **Page fault at an address in the program as soon as it starts**: a segment was mapped without `PTE_USER`, or code was mapped with `PTE_NO_EXECUTE`. Check the flags conversion in `elf_load`.
+- **Running a second program crashes**: `vmm_clear_user_space` is not called, or does not reload CR3.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- User programs are compiled separately, linked to a fixed address and stored as ELF files.
+- A small library turns system calls into C functions, and `_start` calls `main` then `exit`.
+- The loader maps each `PT_LOAD` segment as user pages with matching rights, copies `filesz` bytes and leaves the rest zero.
+- Files from the disk are untrusted input: every number in them must be checked.
+
+**Next:** [Step 23: Give each program its own memory](/build/give-each-program-its-own-memory).
+</Summary>

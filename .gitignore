@@ -35,3 +35,4 @@ examples/**/*.iso
 examples/**/src/limine.h
 examples/**/src/font8x8_basic.h
 examples/**/disk.img
+examples/**/user/build/

@@ -1,0 +1,13 @@
+#pragma once
+#include <stdint.h>
+
+/* Everything the stubs in interrupts.asm saved, in memory order.
+   The last thing pushed (r15) is at the lowest address, so it comes first. */
+struct interrupt_frame {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vector, error_code;          /* pushed by our stub         */
+    uint64_t rip, cs, rflags, rsp, ss;    /* pushed by the CPU itself   */
+};
+
+void idt_init(void);

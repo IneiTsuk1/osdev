@@ -23,6 +23,10 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-17` | Step 17: Create kernel threads |
 | `step-18` | Step 18: Schedule threads with the timer |
 | `step-19` | Step 19: Sleep, wait and lock |
+| `step-20` | Step 20: Run code in user mode |
+| `step-21` | Step 21: Add system calls |
+| `step-22` | Step 22: Run programs from the disk (`user/` holds the programs) |
+| `step-23` | Step 23: Give each program its own memory |
 
 Step 1 only installs tools, so it has no folder.
 

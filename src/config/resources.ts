@@ -261,6 +261,23 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['6.2 The Critical-Section Problem', '6.5 Semaphores'] },
     { book: 'stallings', parts: ['5.1 Principles of Concurrency', '5.2 Mutual Exclusion: Hardware Support'] },
   ],
+  'run-code-in-user-mode': [
+    { book: 'ostep', parts: ['Mechanism: Limited Direct Execution'] },
+    { book: 'osc', parts: ['1.5 Operating-System Operations'] },
+  ],
+  'add-system-calls': [
+    { book: 'ostep', parts: ['Mechanism: Limited Direct Execution'] },
+    { book: 'osc', parts: ['2.3 System Calls', '2.4 Types of System Calls'] },
+  ],
+  'run-programs-from-the-disk': [
+    { book: 'ostep', parts: ['Interlude: Process API'] },
+    { book: 'osc', parts: ['3.3 Operations on Processes'] },
+  ],
+  'give-each-program-its-own-memory': [
+    { book: 'ostep', parts: ['The Abstraction: Address Spaces', 'Paging: Introduction'] },
+    { book: 'osc', parts: ['8.4 Paging'] },
+    { book: 'stallings', parts: ['3.4 Process Control'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

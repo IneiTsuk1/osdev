@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+Build your own OS, part 7: Run programs in user mode.
+
+- Step 20 enters ring 3 with `iretq`, sets the TSS RSP0 to each thread's kernel stack on every switch, and ends a faulting user thread instead of panicking
+- Step 21 adds system calls through an `int 0x80` gate with DPL 3 (`exit`, `write`, `sleep`, `getpid`, `uptime`), with page-by-page checks on user pointers
+- Step 22 builds user programs in C (a small syscall library, `_start`, a linker script at 0x400000) onto the disk and adds an ELF loader and a `run` command
+- Step 23 gives every process its own address space sharing a pre-created kernel half, switches CR3 on thread switches, frees address spaces when processes end, and adds `start` for background programs
+
 ## 0.7.0
 
 Build your own OS, part 6: Run many tasks.

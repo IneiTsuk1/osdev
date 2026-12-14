@@ -133,4 +133,10 @@ export const buildParts: BuildPart[] = [
     summary: 'Kernel threads, a round-robin scheduler driven by the timer, sleeping, blocking and locks.',
     result: 'Your kernel runs background jobs while the shell stays responsive.',
   },
+  {
+    id: 'user-mode',
+    title: 'Run programs in user mode',
+    summary: 'Ring 3, system calls, an ELF loader for programs on the disk, and a separate address space for each process.',
+    result: 'Your kernel runs C programs from the disk as isolated processes.',
+  },
 ]
