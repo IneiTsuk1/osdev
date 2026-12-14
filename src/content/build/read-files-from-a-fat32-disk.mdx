@@ -354,7 +354,14 @@ uint8_t *fat_read_file(const struct fat_entry *file) {
 void shell_run(bool have_disk, bool have_files);
 ```
 
-In `shell.c`, add `#include "fat.h"` and `#include "heap.h"`, add `ls [DIR]` and `cat FILE` to the help text, add the `files_ready` variable and this function above `write_sector`:
+In `shell.c`, first add two includes at the top. `fat.h` gives the file functions, and `heap.h` gives `kfree`, which `cat_file` uses to give back the file's memory:
+
+```c title="src/shell.c (top, add)"
+#include "fat.h"
+#include "heap.h"
+```
+
+Then add `ls [DIR]` and `cat FILE` to the help text, and add the `files_ready` variable and this function above `write_sector`:
 
 ```c title="src/shell.c (new function)"
 static bool files_ready;
@@ -460,6 +467,7 @@ Add a file to `disk/` and run `make run` again: it appears in `ls`.
 <Callout type="danger" title="If something goes wrong">
 - **"the disk does not hold a FAT32 file system"**: `disk.img` is still the blank one from step 15. Delete it and run `make run`.
 - **"mkfs.fat: command not found"** or **"mcopy: command not found"**: install `dosfstools` and `mtools`.
+- **"call to undeclared function 'kfree'"** (or `kmalloc`): `#include "heap.h"` is missing at the top of `shell.c` or `fat.c`.
 - **`ls` shows nothing, or garbage names**: check `data_start` includes *all* FAT copies (`fat_count * fat_size`), and the `- 2` in `cluster_to_sector`.
 - **Files longer than one cluster are cut off or wrong**: `next_cluster` must mask with `0x0FFFFFFF`, and the offset in the FAT sector is `(cluster * 4) % 512`.
 </Callout>
