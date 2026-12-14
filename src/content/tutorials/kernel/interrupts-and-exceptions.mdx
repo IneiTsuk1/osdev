@@ -1,0 +1,238 @@
+---
+title: Interrupts and exceptions
+description: Build the interrupt descriptor table, write handler stubs that save the CPU's state, and turn crashes into readable error messages.
+type: tutorial
+difficulty: intermediate
+category: kernel-fundamentals
+order: 4
+estimatedTime: 25
+architecture: x86-64
+prerequisites:
+  - gdt-and-tss
+related:
+  - interrupt-controllers
+  - x86-64-paging
+sources:
+  - title: Intel SDM Volume 3A – Interrupt and Exception Handling
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Interrupt Descriptor Table
+    url: https://wiki.osdev.org/Interrupt_Descriptor_Table
+  - title: OSDev Wiki – Exceptions
+    url: https://wiki.osdev.org/Exceptions
+  - title: OSDev Wiki – Interrupt Service Routines
+    url: https://wiki.osdev.org/Interrupt_Service_Routines
+---
+
+<LearningObjectives>
+- Describe the three sources of interrupts and how the CPU finds a handler.
+- Build and load a 64-bit IDT.
+- Write assembly stubs that save and restore all registers around a C handler.
+- Recognise the common exceptions and print useful information when one happens.
+</LearningObjectives>
+
+## What is an interrupt?
+
+An <Term id="interrupt">interrupt</Term> makes the CPU stop what it is doing, run a handler function, then continue exactly where it left off, as if nothing happened. There are three sources:
+
+| Source | Example | Vector numbers |
+| --- | --- | --- |
+| **Exceptions**: the CPU reports a problem with an instruction | Divide by zero, page fault | 0 to 31 (reserved by the CPU) |
+| **Hardware interrupts**: a device wants attention | Timer tick, key press | Any of 32 to 255, chosen by you |
+| **Software interrupts**: the `int n` instruction | Debug breakpoints, old-style system calls | Any |
+
+Each interrupt has a number from 0 to 255, its **vector**. The CPU uses the vector as an index into the <Term id="idt">Interrupt Descriptor Table</Term> (IDT), which holds the address of each handler.
+
+## What happens when an interrupt arrives?
+
+<Steps>
+**The CPU finishes the current instruction** (or, for a fault, stops before completing it).
+
+**It looks up the vector** in the IDT, and checks the entry is present and allowed.
+
+**It switches stack if needed**: to `RSP0` from the TSS if it was running user code, or to an IST stack if the entry asks for one.
+
+**It pushes the interrupted state** onto the stack: `SS`, `RSP`, `RFLAGS`, `CS` and `RIP`, and for some exceptions an error code.
+
+**It jumps to the handler.** For an interrupt gate it also clears `IF`, so no other interrupt arrives until you allow it.
+
+**The handler ends with `iretq`**, which pops the saved state and resumes the interrupted code.
+</Steps>
+
+## The IDT
+
+In 64-bit mode each IDT entry is 16 bytes:
+
+```c
+struct __attribute__((packed)) idt_entry {
+    uint16_t offset_low;     /* handler address bits 0..15 */
+    uint16_t selector;       /* code segment: 0x08, kernel code */
+    uint8_t  ist;            /* bits 0..2: IST stack number, 0 = none */
+    uint8_t  type_attr;      /* 0x8E: present, ring 0, interrupt gate */
+    uint16_t offset_mid;     /* bits 16..31 */
+    uint32_t offset_high;    /* bits 32..63 */
+    uint32_t reserved;
+};
+
+static struct idt_entry idt[256];
+
+static void idt_set(int vector, void *handler, uint8_t ist, uint8_t type_attr) {
+    uint64_t a = (uint64_t)handler;
+    idt[vector] = (struct idt_entry){
+        .offset_low = a & 0xFFFF, .selector = 0x08, .ist = ist,
+        .type_attr = type_attr, .offset_mid = (a >> 16) & 0xFFFF,
+        .offset_high = a >> 32,
+    };
+}
+```
+
+The `type_attr` byte: `0x8E` is a present, ring-0 **interrupt gate** (interrupts are disabled on entry). `0x8F` is a **trap gate** (interrupts stay enabled). `0xEE` is an interrupt gate that ring-3 code may trigger with `int`, which you only want for system call vectors.
+
+Load the table with `lidt`, which takes the same 10-byte limit-and-base structure as `lgdt`.
+
+## Handler stubs
+
+A handler cannot be an ordinary C function. It can interrupt *any* code, so it must save every register, and it must return with `iretq`, not `ret`. The usual design is one small assembly stub per vector that funnels into a shared routine:
+
+```nasm
+; Exceptions that do not push an error code: push a dummy 0 so every
+; stack frame has the same shape.
+%macro ISR_NOERR 1
+isr%1:
+    push 0
+    push %1
+    jmp isr_common
+%endmacro
+
+%macro ISR_ERR 1
+isr%1:
+    push %1               ; the CPU already pushed the error code
+    jmp isr_common
+%endmacro
+
+ISR_NOERR 0    ; divide error
+ISR_NOERR 6    ; invalid opcode
+ISR_ERR   8    ; double fault (error code is always 0)
+ISR_ERR   13   ; general protection
+ISR_ERR   14   ; page fault
+; ... one line for every vector you use
+
+extern interrupt_dispatch
+isr_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp          ; argument: pointer to the saved state
+    cld                   ; the C ABI expects the direction flag clear
+    call interrupt_dispatch
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16           ; drop the vector number and error code
+    iretq
+```
+
+Because everything was pushed in a fixed order, C can see it as one struct. The first member is the last thing pushed:
+
+```c
+struct interrupt_frame {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vector, error_code;
+    uint64_t rip, cs, rflags, rsp, ss;   /* pushed by the CPU */
+};
+
+void interrupt_dispatch(struct interrupt_frame *f) {
+    if (f->vector < 32) {
+        exception_handler(f);
+    } else {
+        irq_handler(f);      /* hardware interrupts: next stage */
+    }
+}
+```
+
+<Callout type="note" title="Stack alignment">
+At interrupt entry, 64-bit x86 aligns the stack to 16 bytes before pushing its 40-byte frame. Then come the error code (from the CPU or the stub's dummy), the vector and 15 registers: 17 values, 136 bytes, giving 176 bytes in total, a multiple of 16. So `rsp` is 16-byte aligned at the `call`, as the C calling convention requires. If you add or remove a push, re-check this.
+</Callout>
+
+## The exceptions you will meet
+
+<Terminology ids={['exception', 'page-fault', 'triple-fault']} />
+
+| Vector | Name | Error code | Usual cause in a young kernel |
+| --- | --- | --- | --- |
+| 0 | `#DE` Divide error | No | Division by zero |
+| 3 | `#BP` Breakpoint | No | An `int3` instruction, used by debuggers |
+| 6 | `#UD` Invalid opcode | No | Jumping into data; SSE instructions without SSE enabled |
+| 8 | `#DF` Double fault | Yes (always 0) | A fault while starting another fault's handler |
+| 13 | `#GP` General protection | Yes | Bad segment selector, non-canonical address, privileged instruction in ring 3 |
+| 14 | `#PF` Page fault | Yes | Unmapped address, write to read-only page, user access to kernel page |
+
+Vectors 10, 11, 12, 17, 21, 29 and 30 also push error codes. Get this list right in your stubs: a missing or extra push shifts every field of the frame, and `iretq` returns to garbage.
+
+<PracticalExample title="A crash report instead of a reboot">
+```c
+static const char *names[32] = {
+    [0] = "Divide error", [6] = "Invalid opcode", [8] = "Double fault",
+    [13] = "General protection fault", [14] = "Page fault",
+};
+
+void exception_handler(struct interrupt_frame *f) {
+    kprintf("\n*** %s (vector %lu, error %lx)\n",
+            names[f->vector] ? names[f->vector] : "Exception", f->vector, f->error_code);
+    kprintf("RIP=%lx  CS=%lx  RFLAGS=%lx  RSP=%lx\n", f->rip, f->cs, f->rflags, f->rsp);
+    if (f->vector == 14) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        kprintf("Faulting address (CR2)=%lx\n", cr2);
+    }
+    panic("unhandled exception");
+}
+```
+
+Test it on purpose: `volatile int zero = 0; int x = 1 / zero;` should print `Divide error` and the `RIP` of the division. Then `*(volatile int *)0 = 1;` should print a page fault with `CR2=0`.
+
+Give the double fault handler its own IST stack (`idt_set(8, isr8, 1, 0x8E)` with `tss.ist[0]` pointing to a spare stack), so it still works when the fault was caused by a broken stack.
+</PracticalExample>
+
+<Callout type="warning" title="Do not enable interrupts yet">
+Hardware interrupts need an interrupt controller set up first, covered in the [interrupt controllers lesson](/learn/interrupt-controllers). Until then, leave `IF` clear. Exceptions work regardless, because they come from the CPU itself.
+</Callout>
+
+<Callout type="remember">
+The IDT maps each of 256 vectors to a handler. Stubs save every register, call C with a pointer to the saved state, restore and `iretq`. Exceptions 0 to 31 are the CPU telling you exactly what went wrong.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Interrupts come from CPU exceptions, devices and the `int` instruction, numbered by vector.
+- The 64-bit IDT has 256 entries of 16 bytes; load it with `lidt`.
+- Stubs push a uniform frame (dummy error code where needed), save all registers and return with `iretq`.
+- Print the vector, error code, `RIP` and, for page faults, `CR2`.
+
+**Milestone:** catch a CPU exception and print what went wrong instead of rebooting. **Next stage:** [Physical memory management](/learn/physical-memory-manager).
+</Summary>

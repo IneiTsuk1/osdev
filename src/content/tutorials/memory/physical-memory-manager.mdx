@@ -1,0 +1,198 @@
+---
+title: Physical memory management
+description: Read the memory map, track every 4 KiB frame of RAM, and hand frames out and take them back.
+type: tutorial
+difficulty: intermediate
+category: memory-management
+order: 1
+estimatedTime: 20
+architecture: generic
+prerequisites:
+  - interrupts-and-exceptions
+  - memory-fundamentals
+related:
+  - virtual-memory-manager
+  - booting-with-limine
+sources:
+  - title: OSDev Wiki – Page Frame Allocation
+    url: https://wiki.osdev.org/Page_Frame_Allocation
+  - title: OSDev Wiki – Detecting Memory (x86)
+    url: https://wiki.osdev.org/Detecting_Memory_(x86)
+  - title: Limine boot protocol – Memory Map Feature
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+---
+
+<LearningObjectives>
+- Read a memory map and pick out the RAM you are allowed to use.
+- Compare bitmap and free-list frame allocators.
+- Write a frame allocator with `alloc_frame` and `free_frame`.
+</LearningObjectives>
+
+## What is physical memory management?
+
+Physical RAM is the real memory chips. Your kernel will constantly need pieces of it: for page tables, for each program's memory, for its own data. The **physical memory manager** (PMM) is the bookkeeper. It knows which pieces are free and which are in use, and it hands them out one <Term id="frame">frame</Term> (usually 4 KiB) at a time.
+
+It is deliberately simple: it does not know *what* a frame is used for, only *whether* it is used.
+
+## Which memory can you use?
+
+Not all addresses are usable RAM. Some belong to firmware, some to devices, some hold your kernel. The bootloader's <Term id="memory-map">memory map</Term> lists every range and its type. With Limine:
+
+| Type | Can the PMM use it? |
+| --- | --- |
+| `LIMINE_MEMMAP_USABLE` | **Yes.** Free RAM |
+| `LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE` | Later. It holds the bootloader's data, including the memory map itself and your starting stack. Free it once you no longer need any of that |
+| `LIMINE_MEMMAP_ACPI_RECLAIMABLE` | Later, after you have finished reading the ACPI tables |
+| `LIMINE_MEMMAP_EXECUTABLE_AND_MODULES` | No: your kernel and loaded modules |
+| `LIMINE_MEMMAP_FRAMEBUFFER` | No: the screen |
+| `LIMINE_MEMMAP_RESERVED`, `ACPI_NVS`, `BAD_MEMORY`, `RESERVED_MAPPED` | Never |
+
+```c
+extern volatile struct limine_memmap_request memmap_request;
+
+void print_memory_map(void) {
+    struct limine_memmap_response *r = memmap_request.response;
+    for (uint64_t i = 0; i < r->entry_count; i++) {
+        struct limine_memmap_entry *e = r->entries[i];
+        kprintf("%lx - %lx  type %lu\n", e->base, e->base + e->length, e->type);
+    }
+}
+```
+
+<Callout type="note">
+Limine guarantees that usable and bootloader-reclaimable entries are 4 KiB aligned and never overlap. Other bootloaders and firmware may not, so a portable PMM rounds each usable range's start up and end down to a page boundary.
+</Callout>
+
+## How do you track frames?
+
+### Option 1: a bitmap
+
+Use one bit per frame: 0 is free, 1 is used. 4 GiB of RAM is about a million 4 KiB frames, so the bitmap is 128 KiB, which is tiny.
+
+<Diagram
+  caption="A bitmap allocator: bit n records whether frame n (at address n × 4096) is in use."
+  chart={`flowchart LR
+  subgraph B["Bitmap in memory"]
+    b0["1"] --- b1["1"] --- b2["0"] --- b3["0"] --- b4["1"] --- b5["0"]
+  end
+  b2 -. "frame 2 is free: address 0x2000" .-> F["alloc_frame() returns 0x2000"]`}
+/>
+
+- **Allocate**: find a 0 bit, set it, return `bit × 4096`.
+- **Free**: clear the bit.
+- **Strength**: easy to reason about; easy to find runs of contiguous frames.
+- **Weakness**: finding a free bit can mean scanning a lot. Remember where the last search stopped to make it fast in practice.
+
+### Option 2: a free list
+
+Each free frame stores, inside itself, the address of the next free frame. The allocator only remembers the head of the list.
+
+- **Allocate**: take the head, move the head to the next frame. Constant time.
+- **Free**: write the old head into the frame, make it the new head. Constant time.
+- **Weakness**: hard to find contiguous runs; a write after free silently corrupts the list.
+
+Both are fine for a first kernel. Real kernels such as Linux use a **buddy allocator**, which manages blocks of 1, 2, 4, 8... frames and makes contiguous allocations cheap.
+
+## Building a bitmap allocator
+
+<Steps>
+**Find the highest usable address** in the memory map, to know how many frames there are and how big the bitmap must be.
+
+**Find a home for the bitmap**: the first usable range big enough to hold it.
+
+**Mark everything as used**, by filling the bitmap with 1s. It is safer to start pessimistic.
+
+**Mark usable ranges as free**, frame by frame.
+
+**Mark the bitmap's own frames as used**, so you never hand them out.
+</Steps>
+
+```c
+#define PAGE_SIZE 4096
+
+static uint8_t *bitmap;
+static uint64_t total_frames, last_index;
+extern uint64_t hhdm_offset;   /* from the Limine HHDM response */
+
+static void set(uint64_t f)   { bitmap[f / 8] |=  (uint8_t)(1 << (f % 8)); }
+static void clear(uint64_t f) { bitmap[f / 8] &= (uint8_t)~(1 << (f % 8)); }
+static bool test(uint64_t f)  { return bitmap[f / 8] & (1 << (f % 8)); }
+
+void pmm_init(struct limine_memmap_response *map) {
+    uint64_t top = 0;
+    for (uint64_t i = 0; i < map->entry_count; i++) {
+        struct limine_memmap_entry *e = map->entries[i];
+        if (e->type == LIMINE_MEMMAP_USABLE && e->base + e->length > top) top = e->base + e->length;
+    }
+    total_frames = top / PAGE_SIZE;
+    uint64_t bytes = (total_frames + 7) / 8;
+
+    for (uint64_t i = 0; i < map->entry_count; i++) {
+        struct limine_memmap_entry *e = map->entries[i];
+        if (e->type == LIMINE_MEMMAP_USABLE && e->length >= bytes) {
+            bitmap = (uint8_t *)(e->base + hhdm_offset);   /* physical -> virtual */
+            break;
+        }
+    }
+    if (!bitmap) panic("no room for the frame bitmap");
+    memset(bitmap, 0xFF, bytes);
+
+    for (uint64_t i = 0; i < map->entry_count; i++) {
+        struct limine_memmap_entry *e = map->entries[i];
+        if (e->type != LIMINE_MEMMAP_USABLE) continue;
+        for (uint64_t a = e->base; a < e->base + e->length; a += PAGE_SIZE) clear(a / PAGE_SIZE);
+    }
+
+    uint64_t first = ((uint64_t)bitmap - hhdm_offset) / PAGE_SIZE;
+    for (uint64_t f = first; f < first + (bytes + PAGE_SIZE - 1) / PAGE_SIZE; f++) set(f);
+}
+
+/* Returns a physical address, or 0 if memory is exhausted. */
+uint64_t alloc_frame(void) {
+    for (uint64_t n = 0; n < total_frames; n++) {
+        uint64_t f = (last_index + n) % total_frames;
+        if (f != 0 && !test(f)) {        /* never hand out frame 0: it looks like NULL */
+            set(f);
+            last_index = f + 1;
+            return f * PAGE_SIZE;
+        }
+    }
+    return 0;
+}
+
+void free_frame(uint64_t phys) {
+    uint64_t f = phys / PAGE_SIZE;
+    if (!test(f)) panic("double free of a physical frame");
+    clear(f);
+}
+```
+
+Note the `+ hhdm_offset`: the bitmap lives at a *physical* address, but your code runs with paging on and can only use *virtual* addresses. Limine's higher-half direct map makes every physical address reachable at physical + offset.
+
+<PracticalExample title="Sanity checks">
+After `pmm_init`, print the totals and test a round trip:
+
+```c
+uint64_t a = alloc_frame(), b = alloc_frame();
+kprintf("free: %lu MiB, got %lx and %lx\n", free_frames() * 4 / 1024, a, b);
+free_frame(a);
+kprintf("after free, next alloc = %lx\n", alloc_frame());
+```
+
+With `-m 256M`, the free total should be a little under 256 MiB, both addresses should be 4 KiB aligned and different, and the numbers should look sensible. Freeing a frame twice should panic. (`free_frames` simply counts the clear bits.)
+</PracticalExample>
+
+<Callout type="remember">
+The PMM tracks every physical frame as free or used, starting from the bootloader's memory map. It knows nothing about virtual addresses; it just hands out 4 KiB pieces of RAM.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Only `USABLE` memory map entries are free to use at first; reclaimable ones can be freed later.
+- A bitmap uses one bit per frame; a free list chains free frames together.
+- Start by marking everything used, then free the usable ranges, then re-mark the allocator's own memory.
+- Reach physical memory through the HHDM: virtual = physical + offset.
+
+**Next:** [Virtual memory management](/learn/virtual-memory-manager).
+</Summary>

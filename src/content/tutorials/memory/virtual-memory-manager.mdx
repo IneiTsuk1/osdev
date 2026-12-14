@@ -1,0 +1,159 @@
+---
+title: Virtual memory management
+description: Build your own page tables, map and unmap pages, and plan the layout of your kernel's address space.
+type: tutorial
+difficulty: intermediate
+category: memory-management
+order: 2
+estimatedTime: 25
+architecture: x86-64
+prerequisites:
+  - physical-memory-manager
+related:
+  - x86-64-paging
+  - kernel-heap
+sources:
+  - title: OSDev Wiki – Paging
+    url: https://wiki.osdev.org/Paging
+  - title: OSDev Wiki – Setting Up Paging
+    url: https://wiki.osdev.org/Setting_Up_Paging
+  - title: Intel SDM Volume 3A – Chapter 4, Paging
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+---
+
+<LearningObjectives>
+- Explain what the virtual memory manager does and how it uses the frame allocator.
+- Write `map_page` and `unmap_page` for 4-level x86-64 paging.
+- Plan a kernel address space and create a new one for a process.
+</LearningObjectives>
+
+## What does the virtual memory manager do?
+
+The [frame allocator](/learn/physical-memory-manager) hands out physical RAM. But code never uses physical addresses directly: with <Term id="paging">paging</Term> on, every address goes through the page tables. The **virtual memory manager** (VMM) edits those tables. Its core job is one sentence: *make virtual page V point at physical frame P, with these permissions*, and undo it later.
+
+Everything else is built on that: the kernel heap, each program's private memory, shared memory, memory-mapped files.
+
+## How does a mapping work?
+
+On x86-64, translating an address walks four tables. Each table is one 4 KiB frame of 512 eight-byte entries. The address itself says which entry to use at each level; the [paging reference](/reference/x86-64-paging) shows the exact bits, and lets you split an address interactively.
+
+<Diagram
+  caption="Mapping one 4 KiB page means making sure a path of tables exists from CR3 down to an entry that points at the frame."
+  chart={`flowchart LR
+  CR3["CR3"] --> L4["PML4<br/>entry bits 47-39"]
+  L4 --> L3["PDPT<br/>entry bits 38-30"]
+  L3 --> L2["Page directory<br/>entry bits 29-21"]
+  L2 --> L1["Page table<br/>entry bits 20-12"]
+  L1 --> P["Physical frame<br/>+ offset bits 11-0"]`}
+/>
+
+To map a page, walk down from the top. If an entry on the way is not present, allocate a fresh frame from the PMM, zero it, and point the entry at it. At the bottom, write the frame address and the permission flags.
+
+## Writing map_page
+
+```c
+#define PTE_PRESENT  (1ull << 0)
+#define PTE_WRITE    (1ull << 1)
+#define PTE_USER     (1ull << 2)
+#define PTE_NX       (1ull << 63)
+#define PTE_ADDR     0x000FFFFFFFFFF000ull
+
+extern uint64_t hhdm_offset;
+static inline void *phys_to_virt(uint64_t p) { return (void *)(p + hhdm_offset); }
+
+/* Returns the next-level table for entry `index`, creating it if asked. */
+static uint64_t *next_table(uint64_t *table, unsigned index, bool create) {
+    if (table[index] & PTE_PRESENT)
+        return phys_to_virt(table[index] & PTE_ADDR);
+    if (!create) return NULL;
+    uint64_t frame = alloc_frame();
+    if (!frame) panic("out of memory for page tables");
+    memset(phys_to_virt(frame), 0, 4096);
+    /* Intermediate entries get generous permissions; the final entry restricts. */
+    table[index] = frame | PTE_PRESENT | PTE_WRITE | PTE_USER;
+    return phys_to_virt(frame);
+}
+
+void map_page(uint64_t *pml4, uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t *pdpt = next_table(pml4, (virt >> 39) & 0x1FF, true);
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 0x1FF, true);
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 0x1FF, true);
+    pt[(virt >> 12) & 0x1FF] = (phys & PTE_ADDR) | flags | PTE_PRESENT;
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+
+void unmap_page(uint64_t *pml4, uint64_t virt) {
+    uint64_t *pdpt = next_table(pml4, (virt >> 39) & 0x1FF, false); if (!pdpt) return;
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 0x1FF, false); if (!pd) return;
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 0x1FF, false); if (!pt) return;
+    pt[(virt >> 12) & 0x1FF] = 0;
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+```
+
+Three details that cause most paging bugs:
+
+- **Entries hold physical addresses**, but your code must use virtual addresses to read the tables. That is what `phys_to_virt` is for.
+- **Permissions combine**: a page is user-accessible only if `PTE_USER` is set at all four levels, which is why intermediate entries are generous and the last entry decides.
+- **The CPU caches translations** in the <Term id="tlb">TLB</Term>. After changing or removing a mapping, `invlpg` drops the stale copy. (This example assumes the page tables being edited are the active ones; on multi-core systems other CPUs must be told too.)
+
+<Callout type="warning" title="Do not use 2 MiB or 1 GiB entries with this code">
+If an entry at the page directory or PDPT level has the `PS` (huge page) bit set, it maps memory directly instead of pointing to another table. Limine's HHDM may use huge pages. Code that walks tables you did not create must check `PS` before treating an entry as a table pointer.
+</Callout>
+
+## Planning the address space
+
+Each address space is split in two. The lower half belongs to the current program; the upper half belongs to the kernel and is the same in every address space, so the kernel stays reachable after a switch.
+
+| Virtual range | Used for |
+| --- | --- |
+| `0x0000000000000000` – `0x0000000000000FFF` | Left unmapped, so null pointer accesses fault |
+| `0x0000000000001000` – `0x00007FFFFFFFFFFF` | User program: code, data, heap, stack |
+| non-canonical hole | Unusable |
+| `0xFFFF800000000000` and up (Limine's usual HHDM) | All of physical memory, direct-mapped |
+| A range you choose, e.g. `0xFFFFC00000000000` | Kernel heap |
+| `0xFFFFFFFF80000000` – top | Kernel code and data |
+
+The upper half is PML4 entries 256 to 511. To create a new address space for a process, allocate a zeroed PML4 and copy entries 256 to 511 from the kernel's PML4. Both now share the same kernel page tables below those entries; only the lower half differs.
+
+```c
+uint64_t *create_address_space(uint64_t *kernel_pml4) {
+    uint64_t frame = alloc_frame();
+    uint64_t *pml4 = phys_to_virt(frame);
+    memset(pml4, 0, 4096);
+    for (int i = 256; i < 512; i++) pml4[i] = kernel_pml4[i];
+    return pml4;
+}
+
+void switch_address_space(uint64_t *pml4) {
+    uint64_t phys = (uint64_t)pml4 - hhdm_offset;
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(phys) : "memory");
+}
+```
+
+<Callout type="note">
+For copying entries 256 to 511 to keep working, every kernel PML4 entry must exist *before* the first process is created; otherwise a table added later to the kernel's PML4 will not appear in older copies. Pre-allocating all 256 upper-half PDPTs at boot (1 MiB of memory) is a common, simple fix.
+</Callout>
+
+<PracticalExample title="Taking over from the bootloader's tables">
+1. Read the current tables with `read_cr3()` to find Limine's PML4.
+2. Create your own empty PML4.
+3. Map your kernel's sections from the linker script symbols, with the right permissions: `.text` read-only and executable, `.rodata` read-only and `PTE_NX`, `.data` and `.bss` writable and `PTE_NX`. The Limine executable address response gives the physical and virtual base.
+4. Map the HHDM: every usable, reclaimable, kernel and framebuffer range from the memory map at physical + `hhdm_offset`.
+5. Load your PML4 into `CR3`. If you missed anything that is in use, the very next instruction or stack access will page fault, and your exception handler will tell you which address.
+</PracticalExample>
+
+<Callout type="remember">
+The VMM's core is `map_page(virt, phys, flags)`: walk four levels, creating tables as needed, write the final entry, flush the TLB. The kernel lives in the upper half of every address space.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The VMM edits page tables, using the PMM for frames and the HHDM to reach them.
+- Mapping walks PML4, PDPT, PD and PT, creating missing tables along the way.
+- Permissions combine across levels; `invlpg` removes stale TLB entries.
+- The upper half (PML4 entries 256 to 511) is shared by every address space; the lower half is per process.
+
+**Next:** [A kernel heap](/learn/kernel-heap).
+</Summary>

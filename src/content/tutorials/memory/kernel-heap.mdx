@@ -1,0 +1,161 @@
+---
+title: A kernel heap
+description: Build kmalloc and kfree on top of page allocation, from a ten-line bump allocator to a free-list allocator with merging.
+type: tutorial
+difficulty: intermediate
+category: memory-management
+order: 3
+estimatedTime: 20
+architecture: generic
+prerequisites:
+  - virtual-memory-manager
+related:
+  - physical-memory-manager
+  - processes-and-threads
+sources:
+  - title: OSDev Wiki – Heap
+    url: https://wiki.osdev.org/Heap
+  - title: OSDev Wiki – Memory Allocation
+    url: https://wiki.osdev.org/Memory_Allocation
+  - title: Wikipedia – Slab allocation
+    url: https://en.wikipedia.org/wiki/Slab_allocation
+---
+
+<LearningObjectives>
+- Explain why a kernel needs a heap on top of page allocation.
+- Write a bump allocator, then a free-list allocator with block headers.
+- Avoid fragmentation by splitting and merging blocks.
+- Know when a slab allocator is the better tool.
+</LearningObjectives>
+
+## What is a kernel heap?
+
+The frame allocator and VMM work in whole pages: 4 KiB at a time. But most things a kernel creates are small: a 96-byte record for each process, a 40-byte list node, a 12-byte string. Giving each its own page would waste nearly all of it.
+
+A <Term id="heap">heap</Term> takes pages and cuts them into pieces of any size. It gives your kernel `kmalloc(size)` and `kfree(pointer)`, its own versions of `malloc` and `free`. Once you have them, the rest of the kernel becomes much easier to write.
+
+## Step 1: a bump allocator
+
+The simplest possible heap keeps one pointer and moves it forward on every request. It never reuses memory.
+
+```c
+static uint8_t *heap_next, *heap_end;   /* set up from a mapped region */
+
+void *kmalloc(size_t size) {
+    size = (size + 15) & ~(size_t)15;    /* keep everything 16-byte aligned */
+    if (heap_next + size > heap_end) return NULL;
+    void *p = heap_next;
+    heap_next += size;
+    return p;
+}
+
+void kfree(void *p) { (void)p; }        /* does nothing */
+```
+
+That is not a joke: a bump allocator is a perfectly good way to unblock yourself. Use it while building other parts, and replace it when memory starts to run out.
+
+## Step 2: blocks with headers
+
+To free and reuse memory, the heap must remember the size of every block. The classic way is a small **header** in front of each block, and a list linking all blocks in address order:
+
+<Diagram
+  caption="Each block starts with a header holding its size and whether it is free. kmalloc returns the address just after the header."
+  chart={`flowchart LR
+  H1["header<br/>64 B, used"] --> D1["data"] --> H2["header<br/>256 B, free"] --> D2["data"] --> H3["header<br/>32 B, used"] --> D3["data"]`}
+/>
+
+```c
+struct block {
+    size_t size;            /* bytes of data after this header */
+    bool free;
+    struct block *next;     /* next block in address order */
+    uint32_t magic;         /* catches corruption early */
+};
+#define MAGIC 0xC0FFEE42
+#define HDR   ((sizeof(struct block) + 15) & ~(size_t)15)   /* keep data aligned */
+
+static struct block *head;
+
+void *kmalloc(size_t size) {
+    size = (size + 15) & ~(size_t)15;
+    for (struct block *b = head; b; b = b->next) {
+        if (!b->free || b->size < size) continue;
+        /* Split if the leftover is big enough to be useful. */
+        if (b->size >= size + HDR + 32) {
+            struct block *rest = (struct block *)((uint8_t *)b + HDR + size);
+            *rest = (struct block){ b->size - size - HDR, true, b->next, MAGIC };
+            b->size = size;
+            b->next = rest;
+        }
+        b->free = false;
+        return (uint8_t *)b + HDR;
+    }
+    return grow_and_retry(size);   /* map more pages at the end, then try again */
+}
+
+void kfree(void *p) {
+    if (!p) return;
+    struct block *b = (struct block *)((uint8_t *)p - HDR);
+    if (b->magic != MAGIC) panic("kfree: bad pointer or corrupted heap");
+    if (b->free) panic("kfree: double free");
+    b->free = true;
+    /* Merge with following free blocks so memory does not crumble. */
+    while (b->next && b->next->free) {
+        b->size += HDR + b->next->size;
+        b->next = b->next->next;
+    }
+}
+```
+
+This is a **first-fit** allocator: it takes the first free block that is big enough.
+
+### Fragmentation
+
+Over time, memory can end up as many small free blocks with used blocks between them. There may be 1 MiB free in total, but no single piece large enough for a 64 KiB request. This is **fragmentation**. Two habits keep it under control:
+
+- **Split** large free blocks when allocating, so a 24-byte request does not consume a 4 KiB block.
+- **Merge** neighbouring free blocks when freeing. The code above merges with blocks *after* the freed one; a doubly linked list also lets you merge with the block *before*.
+
+## Step 3: growing the heap
+
+Reserve a large range of virtual addresses for the heap, for example starting at `0xFFFFC00000000000`, but map only a few pages at first. When `kmalloc` finds nothing big enough, map more pages at the end of the heap (frames from the PMM, `map_page` from the VMM), turn them into one free block, and retry.
+
+<Callout type="tip" title="Slab allocators">
+Kernels allocate the same few object sizes over and over: process records, file handles, list nodes. A **slab allocator** keeps a separate pool for each size, carved into equal slots. Allocation and freeing become a single list operation, with no fragmentation within a pool. Linux, FreeBSD and Solaris use slab-style allocators for exactly this reason. A good design is a slab allocator for small sizes (up to about 2 KiB) and whole pages for anything larger.
+</Callout>
+
+<PracticalExample title="Testing the heap">
+Heaps fail quietly, so test them hard before relying on them:
+
+```c
+void heap_selftest(void) {
+    void *p[100];
+    for (int round = 0; round < 50; round++) {
+        for (int i = 0; i < 100; i++) {
+            p[i] = kmalloc(1 + (i * 37 + round) % 700);
+            memset(p[i], i, 1 + (i * 37 + round) % 700);   /* scribble */
+        }
+        for (int i = 0; i < 100; i += 2) kfree(p[i]);       /* free every other */
+        for (int i = 1; i < 100; i += 2) kfree(p[i]);       /* then the rest */
+    }
+    kprintf("heap self-test passed\n");
+}
+```
+
+If a header gets overwritten, the magic number check makes the next `kfree` panic close to the bug, instead of corrupting memory silently.
+</PracticalExample>
+
+<Callout type="remember">
+A heap turns pages into pieces of any size. Headers record each block's size, splitting and merging fight fragmentation, and the heap grows by asking the VMM for more pages.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- `kmalloc` and `kfree` sit on top of the PMM and VMM.
+- A bump allocator is ten lines and a fine start.
+- A free-list allocator stores a header before each block, splits on allocation and merges on free.
+- Slab allocators suit the fixed-size objects kernels use most.
+
+**Milestone:** map pages on demand and allocate memory with your own `kmalloc`. **Next stage:** [Interrupt controllers](/learn/interrupt-controllers).
+</Summary>

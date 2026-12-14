@@ -1,0 +1,178 @@
+---
+title: Basic output
+description: Draw pixels on the framebuffer, turn a bitmap font into text, and write the kprintf function every later lesson relies on.
+type: tutorial
+difficulty: intermediate
+category: kernel-fundamentals
+order: 2
+estimatedTime: 20
+architecture: generic
+prerequisites:
+  - booting-with-limine
+related:
+  - kernel-introduction
+  - emulators-and-debugging
+sources:
+  - title: OSDev Wiki – Drawing In a Linear Framebuffer
+    url: https://wiki.osdev.org/Drawing_In_a_Linear_Framebuffer
+  - title: OSDev Wiki – PC Screen Font
+    url: https://wiki.osdev.org/PC_Screen_Font
+  - title: Flanterm (terminal emulator often used with Limine)
+    url: https://codeberg.org/mintsuki/flanterm
+---
+
+<LearningObjectives>
+- Work out the memory address of any pixel on a framebuffer.
+- Draw text with a bitmap font, and scroll the screen.
+- Write a small `kprintf` that formats strings and numbers.
+</LearningObjectives>
+
+## What is a framebuffer?
+
+A <Term id="framebuffer">framebuffer</Term> is a block of memory that *is* the screen. The display hardware reads it many times a second and turns each group of bytes into one pixel. Write the bytes for "white" at the right address, and a white dot appears. There is no "print text" feature: letters are just patterns of pixels you draw yourself.
+
+The bootloader sets up a screen mode and tells you about it. With Limine, the framebuffer response gives you:
+
+| Field | Meaning |
+| --- | --- |
+| `address` | Virtual address of the first pixel (top-left) |
+| `width`, `height` | Size in pixels |
+| `bpp` | Bits per pixel, almost always 32 |
+| `pitch` | Bytes from the start of one row to the start of the next |
+| `red_mask_shift` etc. | Where each colour sits inside the 32-bit pixel |
+
+## How do you find a pixel?
+
+Rows are stored one after another, top to bottom. To reach pixel (x, y):
+
+```c
+/* Assumes 32 bits per pixel: 4 bytes. */
+static void put_pixel(struct limine_framebuffer *fb, size_t x, size_t y, uint32_t colour) {
+    volatile uint8_t *row = (volatile uint8_t *)fb->address + y * fb->pitch;
+    ((volatile uint32_t *)row)[x] = colour;
+}
+```
+
+<Callout type="warning" title="Use pitch, not width × 4">
+Hardware often pads each row, so `pitch` can be larger than `width * 4`. Code that assumes `width * 4` works on one machine and draws slanted garbage on another.
+</Callout>
+
+With the usual layout (red shift 16, green 8, blue 0), `0x00RRGGBB` gives a colour: `0xFFFFFF` is white, `0x2563EB` is a strong blue. For full correctness, build the pixel from the mask shifts the bootloader reports.
+
+## From pixels to text
+
+A **bitmap font** stores each character as a small grid of bits: 1 means "draw a pixel", 0 means "leave the background". An 8×16 font uses 16 bytes per character, one byte per row, with the leftmost pixel in the highest bit.
+
+```c
+/* font: 256 glyphs × 16 rows, one byte per row (8 pixels wide). */
+extern const uint8_t font8x16[256][16];
+
+static void draw_char(struct limine_framebuffer *fb, char c, size_t col, size_t row,
+                      uint32_t fg, uint32_t bg) {
+    const uint8_t *glyph = font8x16[(uint8_t)c];
+    for (size_t y = 0; y < 16; y++) {
+        for (size_t x = 0; x < 8; x++) {
+            bool on = glyph[y] & (0x80 >> x);
+            put_pixel(fb, col * 8 + x, row * 16 + y, on ? fg : bg);
+        }
+    }
+}
+```
+
+Fonts in the **PC Screen Font** (PSF) format, the format Linux uses for its console, are easy to embed: convert the file to a C array, or link it straight in as a binary object.
+
+### A console on top
+
+A console remembers a cursor position and handles a few special cases:
+
+<Steps>
+**Normal character**: draw it at the cursor, then move the cursor one column right.
+
+**End of line or `\n`**: move to column 0 of the next row.
+
+**Past the last row**: scroll. Copy every pixel row up by one text row (16 pixel rows) with `memmove`, clear the last text row, and keep the cursor on the last row.
+</Steps>
+
+Scrolling by copying the whole framebuffer is slow, because reading video memory is slow. Keeping a copy of the screen in ordinary RAM (a **back buffer**), editing that and copying it to the framebuffer is much faster. Leave that until text output becomes a bottleneck.
+
+<Callout type="tip" title="Or use a ready-made terminal">
+Writing your own console is a good exercise, but you can also use **Flanterm**, a small terminal emulator for kernels designed to work with Limine's framebuffer. Many hobby kernels use it so they can focus on other parts.
+</Callout>
+
+## Writing kprintf
+
+Every later lesson needs messages like `page fault at 0xffff800000123000`. A tiny formatted printer covers almost all of it. It sends each character to a `putchar` that writes to the serial port and the screen:
+
+```c
+#include <stdarg.h>
+#include <stdint.h>
+
+void kputchar(char c);          /* writes to serial and console */
+
+static void print_unsigned(uint64_t value, unsigned base) {
+    char buf[24];
+    int i = 0;
+    do {
+        buf[i++] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value);
+    while (i--) kputchar(buf[i]);
+}
+
+void kprintf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    for (; *fmt; fmt++) {
+        if (*fmt != '%') { kputchar(*fmt); continue; }
+        switch (*++fmt) {
+        case 's': { const char *s = va_arg(args, const char *);
+                    while (*s) kputchar(*s++); break; }
+        case 'c': kputchar((char)va_arg(args, int)); break;
+        case 'd': { int64_t v = va_arg(args, int);
+                    if (v < 0) { kputchar('-'); v = -v; }
+                    print_unsigned((uint64_t)v, 10); break; }
+        case 'u': print_unsigned(va_arg(args, unsigned), 10); break;
+        case 'x': print_unsigned(va_arg(args, unsigned), 16); break;
+        case 'p': kputchar('0'); kputchar('x');
+                  print_unsigned((uintptr_t)va_arg(args, void *), 16); break;
+        case 'l': /* %lx and %lu for 64-bit values */
+            if (fmt[1] == 'x') { fmt++; print_unsigned(va_arg(args, uint64_t), 16); }
+            else if (fmt[1] == 'u') { fmt++; print_unsigned(va_arg(args, uint64_t), 10); }
+            break;
+        case '%': kputchar('%'); break;
+        default:  kputchar('%'); kputchar(*fmt); break;
+        }
+    }
+    va_end(args);
+}
+```
+
+Usage: `kprintf("memory: %lu KiB free, map at %p\n", free_kib, map);`
+
+<PracticalExample title="Output on both screen and serial">
+Make `kputchar` write to both places:
+
+```c
+void kputchar(char c) {
+    serial_putc(c);        /* survives even if the screen code breaks */
+    console_putc(c);       /* what a person sees */
+}
+```
+
+When something goes wrong in your console code, the serial log in your terminal still shows every message. That redundancy saves hours.
+</PracticalExample>
+
+<Callout type="remember">
+The screen is memory. Pixel (x, y) is at `address + y × pitch + x × 4`, text is a font drawn pixel by pixel, and `kprintf` is the most-used function in your kernel.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A framebuffer is memory the display reads; you draw by writing pixel values.
+- Always use `pitch` for the row length.
+- Text comes from bitmap fonts; a console tracks a cursor and scrolls.
+- A small `kprintf` with `%s`, `%d`, `%x`, `%p` and `%lx` covers nearly every debugging need.
+
+**Next:** [The GDT and TSS](/learn/gdt-and-tss).
+</Summary>

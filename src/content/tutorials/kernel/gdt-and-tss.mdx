@@ -1,0 +1,170 @@
+---
+title: The GDT and TSS
+description: Why x86-64 still needs a descriptor table, which five entries a kernel uses, and how the task state segment gives interrupts a safe stack.
+type: tutorial
+difficulty: intermediate
+category: kernel-fundamentals
+order: 3
+estimatedTime: 18
+architecture: x86-64
+prerequisites:
+  - basic-output
+related:
+  - interrupts-and-exceptions
+  - user-mode-and-system-calls
+sources:
+  - title: Intel SDM Volume 3A – Protected-mode memory management and task management
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Global Descriptor Table
+    url: https://wiki.osdev.org/Global_Descriptor_Table
+  - title: OSDev Wiki – GDT Tutorial
+    url: https://wiki.osdev.org/GDT_Tutorial
+  - title: OSDev Wiki – Task State Segment
+    url: https://wiki.osdev.org/Task_State_Segment
+---
+
+<LearningObjectives>
+- Explain what segmentation was for and what is left of it in 64-bit mode.
+- Build a GDT with kernel and user segments and load it.
+- Explain what the TSS does in 64-bit mode, including RSP0 and the IST.
+</LearningObjectives>
+
+## What is the GDT?
+
+Early x86 processors divided memory into **segments**: a program's addresses were offsets inside a segment, and each segment had a start address, a size and access rules. The <Term id="gdt">Global Descriptor Table</Term> (GDT) is the list of those segments.
+
+In 64-bit mode, paging does all the real work, and segmentation is almost switched off: the CPU ignores the base and limit of the code, data and stack segments. Two things still matter, and that is why every x86-64 kernel builds a GDT:
+
+1. **Privilege.** The code segment you are running in decides whether the CPU is in ring 0 (kernel) or ring 3 (user). Switching between them means switching segments.
+2. **The TSS.** A special GDT entry points to the task state segment, which tells the CPU which stack to use when an interrupt arrives.
+
+Limine gives you a temporary GDT, but it lives in memory you will reuse and has no user segments or TSS. Build your own early.
+
+## The entries you need
+
+Each normal entry is 8 bytes. A **selector** is the byte offset of an entry in the table, plus the privilege level in the low 2 bits.
+
+| Index | Selector | Entry | Encoded value |
+| --- | --- | --- | --- |
+| 0 | `0x00` | Null (required) | `0x0000000000000000` |
+| 1 | `0x08` | Kernel code, 64-bit, ring 0 | `0x00AF9A000000FFFF` |
+| 2 | `0x10` | Kernel data, ring 0 | `0x00CF92000000FFFF` |
+| 3 | `0x18` (`0x1B` with RPL 3) | User data, ring 3 | `0x00CFF2000000FFFF` |
+| 4 | `0x20` (`0x23` with RPL 3) | User code, 64-bit, ring 3 | `0x00AFFA000000FFFF` |
+| 5 and 6 | `0x28` | TSS (16 bytes in 64-bit mode) | Built at run time |
+
+The important byte in each value is the **access byte** (`9A`, `92`, `F2`, `FA`): present, privilege level and code or data. The `A` in `AF` sets the **L** bit, which marks a code segment as 64-bit.
+
+<Callout type="note" title="Why user data comes before user code">
+The fast `syscall`/`sysret` instructions, covered in the [system calls lesson](/learn/user-mode-and-system-calls), calculate the user selectors from one base value: user data at base + 8 and user code at base + 16. Laying the entries out in this order now saves a rewrite later.
+</Callout>
+
+## The TSS
+
+In 32-bit mode the task state segment was used for hardware task switching. In 64-bit mode that feature is gone, and the <Term id="tss">TSS</Term> is just a small structure holding stack pointers:
+
+```c
+struct __attribute__((packed)) tss {
+    uint32_t reserved0;
+    uint64_t rsp[3];       /* rsp[0]: stack to use when entering ring 0 from ring 3 */
+    uint64_t reserved1;
+    uint64_t ist[7];       /* interrupt stack table: stacks for specific interrupts */
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iopb_offset;  /* set to sizeof(struct tss): no I/O permission bitmap */
+};
+_Static_assert(sizeof(struct tss) == 104, "TSS must be 104 bytes");
+```
+
+Two fields matter:
+
+- **RSP0.** When an interrupt or system call arrives while user code is running, the CPU must not keep using the user's stack: it could be invalid or malicious. It switches to the stack in `rsp[0]`. Each task needs its own kernel stack, so the scheduler updates `rsp[0]` on every task switch.
+- **IST.** An entry in the interrupt table can say "always use IST stack *n*". Use it for faults that may happen *because* the stack is broken, like a double fault. Running the handler on a known-good stack lets it print a message instead of triple-faulting.
+
+## Loading the GDT
+
+<Steps>
+**Fill in the table**, including the 16-byte TSS descriptor built from the TSS's address and size.
+
+**Load it** with `lgdt`, giving the table's size minus 1 and its address.
+
+**Reload the segment registers.** Data segments (`ds`, `es`, `ss`) can be loaded with `mov`. The code segment `cs` cannot: in 64-bit mode the usual trick is to push the new selector and a return address, then execute a far return, `lretq`.
+
+**Load the TSS** with `ltr 0x28`.
+</Steps>
+
+```c
+static uint64_t gdt[7];
+static struct tss tss;
+
+struct __attribute__((packed)) gdt_pointer { uint16_t limit; uint64_t base; };
+
+void gdt_init(void) {
+    gdt[0] = 0;
+    gdt[1] = 0x00AF9A000000FFFF;   /* kernel code */
+    gdt[2] = 0x00CF92000000FFFF;   /* kernel data */
+    gdt[3] = 0x00CFF2000000FFFF;   /* user data   */
+    gdt[4] = 0x00AFFA000000FFFF;   /* user code   */
+
+    uint64_t base = (uint64_t)&tss, limit = sizeof(tss) - 1;
+    tss.iopb_offset = sizeof(tss);
+    gdt[5] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16)
+           | (0x89ull << 40)                    /* present, 64-bit TSS (available) */
+           | (((limit >> 16) & 0xF) << 48)
+           | (((base >> 24) & 0xFF) << 56);
+    gdt[6] = base >> 32;                        /* upper half of the base */
+
+    struct gdt_pointer ptr = { sizeof(gdt) - 1, (uint64_t)gdt };
+    __asm__ volatile (
+        "lgdt %0\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%ss\n"
+        "xor %%ax, %%ax\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "pushq $0x08\n"            /* new CS */
+        "lea 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"            /* where to continue */
+        "lretq\n"
+        "1:\n"
+        "mov $0x28, %%ax\n"
+        "ltr %%ax\n"
+        : : "m"(ptr) : "rax", "memory");
+}
+```
+
+<Callout type="warning" title="Common mistakes">
+- **Triple fault right after `lgdt`**: a wrong access byte, or the table is not where the pointer says. Check with QEMU's `info registers`, which decodes the GDT.
+- **Fault on `ltr`**: the TSS descriptor type must be `0x9` (available 64-bit TSS). `ltr` marks it busy, so loading the same TSS twice faults.
+- **Clearing FS and GS** also clears their hidden base registers. Later you will set the GS base through an MSR for per-CPU data.
+</Callout>
+
+<PracticalExample title="Checking your work">
+After `gdt_init`, in the QEMU monitor (`info registers`) you should see something like:
+
+```text
+CS =0008 0000000000000000 ffffffff 00af9a00 DPL=0 CS64 [-RA]
+SS =0010 0000000000000000 ffffffff 00cf9300 DPL=0 DS   [-WA]
+TR =0028 ffffffff80105040 00000067 00008b00 DPL=0 TSS64-busy
+GDT=     ffffffff80105000 00000037
+```
+
+`CS64` confirms a 64-bit code segment, `TSS64-busy` confirms the TSS is loaded, and the GDT limit `0x37` is 7 entries × 8 bytes − 1.
+</PracticalExample>
+
+<Callout type="remember">
+In 64-bit mode the GDT is about privilege and the TSS, not memory. You need null, kernel code and data, user data and code, and a TSS whose RSP0 and IST give interrupts a safe stack.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Segmentation is mostly disabled in 64-bit mode, but segments still set the privilege level.
+- A kernel's GDT holds null, kernel code and data, user data and code, and a 16-byte TSS descriptor.
+- `cs` is reloaded with a far return; the TSS is loaded with `ltr`.
+- The TSS's RSP0 is the stack used when entering the kernel from user mode; IST stacks protect critical fault handlers.
+
+**Next:** [Interrupts and exceptions](/learn/interrupts-and-exceptions).
+</Summary>
