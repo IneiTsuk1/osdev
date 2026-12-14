@@ -121,4 +121,10 @@ export const buildParts: BuildPart[] = [
     summary: 'Hardware interrupts, a timer and the keyboard.',
     result: 'Your kernel reacts to key presses and keeps time.',
   },
+  {
+    id: 'storage',
+    title: 'Store data',
+    summary: 'Find devices on the PCI bus, read and write a disk, and read files from a FAT32 file system.',
+    result: 'Your kernel lists folders and prints files from a real disk.',
+  },
 ]

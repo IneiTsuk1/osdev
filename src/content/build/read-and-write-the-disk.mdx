@@ -1,0 +1,529 @@
+---
+title: "Step 15: Read and write the disk"
+description: Attach a disk to QEMU, find its IDE controller with PCI, and write an ATA driver that reads and writes 512-byte sectors.
+type: guide
+difficulty: advanced
+category: storage
+order: 15
+estimatedTime: 45
+architecture: x86-64
+prerequisites:
+  - find-devices-on-the-pci-bus
+  - storage
+related:
+  - storage
+  - pci
+  - file-systems
+sources:
+  - title: OSDev Wiki – ATA PIO Mode
+    url: https://wiki.osdev.org/ATA_PIO_Mode
+  - title: OSDev Wiki – PCI IDE Controller
+    url: https://wiki.osdev.org/PCI_IDE_Controller
+  - title: QEMU documentation – Disk images and the -drive option
+    url: https://www.qemu.org/docs/master/system/images.html
+---
+
+<LearningObjectives title="In this step you will">
+- Give QEMU a 64 MiB disk on an IDE controller.
+- Learn how a disk is just numbered 512-byte **sectors**.
+- Write an ATA driver that identifies the disk, then reads and writes sectors.
+- Add `disk`, `sector` and `write` commands, and see your data survive a reboot.
+</LearningObjectives>
+
+## A disk is a row of sectors
+
+Memory forgets everything when the power goes off; a disk does not. But a disk doesn't know about files. It offers one thing: a long row of numbered blocks called **sectors**, usually 512 bytes each. You ask for "sector 5" and get 512 bytes back, or hand it 512 bytes to keep. The number is called the **LBA** (logical block address). Files and folders are a layer the kernel builds on top, in step 16.
+
+To reach the disk we talk to its **controller**. We use the oldest and simplest kind, an **IDE** controller speaking **ATA**, in **PIO** mode (programmed I/O): the CPU moves every 16-bit word itself through an I/O port. It is slow, but it needs no DMA, no interrupts and no memory structures, so a working driver fits in one short file.
+
+<Diagram
+  caption="Reading one sector with ATA PIO: describe the sectors, send the command, wait, then read 256 words."
+  chart={`sequenceDiagram
+  participant K as Kernel
+  participant D as Disk
+  K->>D: drive + LBA + sector count (ports 0x1F2-0x1F6)
+  K->>D: command 0x20 READ SECTORS (port 0x1F7)
+  loop until ready
+    K->>D: read status (port 0x1F7)
+    D-->>K: BSY set ... then DRQ set
+  end
+  K->>D: inw(0x1F0) x 256
+  D-->>K: 512 bytes of the sector`}
+/>
+
+<Callout type="note" title="What real PCs use">
+New computers attach SATA disks through **AHCI** and fast SSDs through **NVMe**. Both use DMA and command queues, which are much faster but need far more code. ATA PIO is where everyone starts, and the [storage lesson](/learn/storage) explains the modern interfaces for when you are ready.
+</Callout>
+
+<LearnMore slugs={['storage']} />
+
+## Give QEMU a disk: Makefile
+
+Change the `QEMUFLAGS` line, and the `run` and `debug` targets, so that they look like this:
+
+```makefile title="Makefile (changes)"
+# The disk: a 64 MiB file of zeros, attached to an IDE controller.
+DISKFLAGS := -device piix3-ide,id=piix \
+             -drive id=disk,file=disk.img,format=raw,if=none \
+             -device ide-hd,drive=disk,bus=piix.0
+QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+
+disk.img:
+	dd if=/dev/zero of=disk.img bs=1M count=64
+
+run: myos.iso disk.img
+	qemu-system-x86_64 $(QEMUFLAGS)
+
+debug: myos.iso disk.img
+	qemu-system-x86_64 $(QEMUFLAGS) -d int,cpu_reset -no-shutdown
+```
+
+<CodeInfo>
+<What>
+- `disk.img` is a 64 MiB file of zeros made by `dd`. To QEMU it is a hard disk; every 512 bytes of the file is one sector.
+- `-device piix3-ide` adds an Intel PIIX3 IDE controller. `-drive ... if=none` opens the file, and `-device ide-hd` plugs it into the controller's first channel (`piix.0`) as a hard disk.
+- `-boot d` tells the firmware to boot from the CD.
+- `run` and `debug` now depend on `disk.img`, so it is created the first time you run.
+</What>
+<Why>
+- **Why add a controller?** The `q35` machine's own disk controller is AHCI (the "SATA controller" in `lspci`). Adding a PIIX3 gives us the classic IDE interface that ATA PIO needs.
+- **`format=raw`** means the file holds the sectors exactly, byte for byte, with no extra format around them. You can open it with any hex viewer to check what your kernel wrote.
+- **`-boot d`** matters from step 16 on. A disk with a file system looks bootable to the firmware, and it would try that instead of your CD.
+- **`make clean` keeps the disk.** It only deletes build files, so what you write survives. Delete `disk.img` yourself to start with an empty disk.
+</Why>
+</CodeInfo>
+
+## The disk driver: src/ata.h and src/ata.c
+
+```c title="src/ata.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+#define SECTOR_SIZE 512
+
+/* Find the IDE controller and the first hard disk on it. Returns false if none. */
+bool ata_init(void);
+
+/* Facts about the disk, from the IDENTIFY command. */
+const char *ata_model(void);
+uint64_t ata_sector_count(void);
+
+/* Read or write `count` sectors starting at sector `lba`. Returns false on error. */
+bool ata_read(uint32_t lba, uint8_t count, void *buffer);
+bool ata_write(uint32_t lba, uint8_t count, const void *buffer);
+```
+
+```c title="src/ata.c"
+#include "ata.h"
+#include "io.h"
+#include "pci.h"
+#include "print.h"
+
+/* Registers of an ATA channel, as offsets from its I/O base. */
+#define REG_DATA        0   /* 16-bit: sector data goes through here   */
+#define REG_ERROR       1
+#define REG_SECTORS     2   /* how many sectors                         */
+#define REG_LBA_LOW     3   /* sector number, bits 0-7                  */
+#define REG_LBA_MID     4   /*                bits 8-15                 */
+#define REG_LBA_HIGH    5   /*                bits 16-23                */
+#define REG_DRIVE       6   /* drive select, and LBA bits 24-27         */
+#define REG_STATUS      7   /* read: status                             */
+#define REG_COMMAND     7   /* write: command                           */
+
+/* Bits in the status register. */
+#define STATUS_ERR  0x01    /* the last command failed                  */
+#define STATUS_DRQ  0x08    /* data is ready to move                    */
+#define STATUS_DF   0x20    /* drive fault                              */
+#define STATUS_BSY  0x80    /* busy: ignore every other bit             */
+
+#define CMD_READ_SECTORS  0x20
+#define CMD_WRITE_SECTORS 0x30
+#define CMD_CACHE_FLUSH   0xE7
+#define CMD_IDENTIFY      0xEC
+
+static uint16_t io_base;        /* the 8 task-file registers         */
+static uint16_t control_base;   /* alternate status / device control */
+static char model[41];
+static uint64_t sectors;
+
+/* Reading the alternate status register 4 times takes about 400 ns:
+   the time a drive needs before its status is valid after a change. */
+static void delay_400ns(void) {
+    for (int i = 0; i < 4; i++) inb(control_base);
+}
+
+/* Wait until the drive is not busy. Then return its status. */
+static uint8_t wait_not_busy(void) {
+    uint8_t status;
+    for (uint32_t tries = 0; tries < 10000000; tries++) {
+        status = inb(io_base + REG_STATUS);
+        if (!(status & STATUS_BSY)) return status;
+    }
+    return STATUS_ERR;   /* gave up: report it as an error */
+}
+
+/* Wait until the drive has data for us (or wants data from us). */
+static bool wait_data_ready(void) {
+    uint8_t status = wait_not_busy();
+    if (status & (STATUS_ERR | STATUS_DF)) return false;
+    return status & STATUS_DRQ;
+}
+
+/* Choose the controller's ports. In "compatibility mode" the primary channel
+   uses the old fixed ports; in "native mode" its BARs say where they are. */
+static bool find_controller(void) {
+    struct pci_device ide;
+    if (!pci_find(0x01, 0x01, &ide)) {
+        kprintf("ATA: no IDE controller found\n");
+        return false;
+    }
+    /* Bit 0 of the command register switches on I/O port access. */
+    uint32_t command = pci_read32(ide.bus, ide.device, ide.function, 0x04);
+    pci_write32(ide.bus, ide.device, ide.function, 0x04, command | 1);
+
+    if (ide.prog_if & 0x01) {                      /* primary channel in native mode */
+        io_base      = pci_read32(ide.bus, ide.device, ide.function, 0x10) & 0xFFFC;
+        control_base = (pci_read32(ide.bus, ide.device, ide.function, 0x14) & 0xFFFC) + 2;
+    } else {                                       /* compatibility mode */
+        io_base      = 0x1F0;
+        control_base = 0x3F6;
+    }
+    return true;
+}
+
+bool ata_init(void) {
+    if (!find_controller()) return false;
+
+    outb(control_base, 0x02);                      /* nIEN: no interrupts, we will poll */
+    outb(io_base + REG_DRIVE, 0xA0);               /* select the first ("master") drive */
+    delay_400ns();
+    if (inb(io_base + REG_STATUS) == 0xFF) {       /* nothing is driving the bus */
+        kprintf("ATA: no drive on the primary channel\n");
+        return false;
+    }
+
+    /* IDENTIFY: the drive answers with 256 words describing itself. */
+    outb(io_base + REG_SECTORS, 0);
+    outb(io_base + REG_LBA_LOW, 0);
+    outb(io_base + REG_LBA_MID, 0);
+    outb(io_base + REG_LBA_HIGH, 0);
+    outb(io_base + REG_COMMAND, CMD_IDENTIFY);
+    delay_400ns();
+    if (inb(io_base + REG_STATUS) == 0) {
+        kprintf("ATA: no drive on the primary channel\n");
+        return false;
+    }
+    wait_not_busy();
+    if (inb(io_base + REG_LBA_MID) || inb(io_base + REG_LBA_HIGH)) {
+        kprintf("ATA: the drive is not an ATA hard disk (a CD drive?)\n");
+        return false;
+    }
+    if (!wait_data_ready()) {
+        kprintf("ATA: IDENTIFY failed\n");
+        return false;
+    }
+    uint16_t id[256];
+    for (int i = 0; i < 256; i++) id[i] = inw(io_base + REG_DATA);
+
+    /* Words 27-46: the model name, two characters per word, high byte first. */
+    for (int i = 0; i < 20; i++) {
+        model[i * 2]     = id[27 + i] >> 8;
+        model[i * 2 + 1] = id[27 + i] & 0xFF;
+    }
+    for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = '\0';   /* trim spaces */
+
+    /* Words 60-61: how many sectors can be reached with 28-bit addresses. */
+    sectors = id[60] | ((uint32_t)id[61] << 16);
+    return true;
+}
+
+const char *ata_model(void) { return model; }
+uint64_t ata_sector_count(void) { return sectors; }
+
+/* Tell the drive which sectors the next command is about (28-bit LBA). */
+static void select_sectors(uint32_t lba, uint8_t count) {
+    wait_not_busy();
+    outb(io_base + REG_DRIVE, 0xE0 | ((lba >> 24) & 0x0F));   /* master, LBA mode */
+    delay_400ns();
+    outb(io_base + REG_SECTORS, count);
+    outb(io_base + REG_LBA_LOW,  lba & 0xFF);
+    outb(io_base + REG_LBA_MID,  (lba >> 8) & 0xFF);
+    outb(io_base + REG_LBA_HIGH, (lba >> 16) & 0xFF);
+}
+
+bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
+    if (count == 0 || lba + count > sectors) return false;
+    uint16_t *words = buffer;
+    select_sectors(lba, count);
+    outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
+    for (int s = 0; s < count; s++) {
+        delay_400ns();
+        if (!wait_data_ready()) return false;
+        for (int i = 0; i < 256; i++) *words++ = inw(io_base + REG_DATA);
+    }
+    return true;
+}
+
+bool ata_write(uint32_t lba, uint8_t count, const void *buffer) {
+    if (count == 0 || lba + count > sectors) return false;
+    const uint16_t *words = buffer;
+    select_sectors(lba, count);
+    outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
+    for (int s = 0; s < count; s++) {
+        delay_400ns();
+        if (!wait_data_ready()) return false;
+        for (int i = 0; i < 256; i++) outw(io_base + REG_DATA, *words++);
+    }
+    /* Make the drive save its cache to the disk itself before we say "done". */
+    outb(io_base + REG_COMMAND, CMD_CACHE_FLUSH);
+    return !(wait_not_busy() & (STATUS_ERR | STATUS_DF));
+}
+```
+
+<CodeInfo>
+<What>
+- `find_controller` asks the PCI code from step 14 for an IDE controller (class `0x01`, subclass `0x01`), switches on its I/O ports, and works out which ports its first channel uses.
+- `ata_init` selects the first drive, sends **IDENTIFY** (`0xEC`), and reads back 256 words that describe the disk: its model name and how many sectors it has.
+- `ata_read` writes the drive, LBA and count into the channel's registers, sends **READ SECTORS** (`0x20`), then for each sector waits until data is ready and reads 256 words from the data port.
+- `ata_write` does the same with **WRITE SECTORS** (`0x30`), sending words instead of reading them, and ends with **CACHE FLUSH** (`0xE7`).
+</What>
+<Why>
+- **Compatibility or native mode.** Bit 0 of the programming interface byte (`prog_if`) says how the primary channel is wired. In compatibility mode it uses the fixed ports `0x1F0`–`0x1F7` and `0x3F6` that every PC has had since the 1980s; in native mode BAR0 and BAR1 hold the ports. QEMU's PIIX3 uses compatibility mode, but handling both costs four lines.
+- **Polling, not interrupts.** Setting bit 1 (`nIEN`) of the device control register stops the drive from raising IRQ 14. The driver checks the status register instead. Interrupts would let the CPU do other work while it waits, but there is no other work yet.
+- **BSY first.** While the busy bit is set, every other status bit is meaningless. Only after it clears can you trust `DRQ` (data ready) or `ERR`.
+- **The 400 ns delay.** After selecting a drive or sending a command, the status register needs a moment to update. Reading the alternate status port four times takes about that long without changing anything.
+- **IDENTIFY checks.** A status of `0xFF` means nothing is connected; `0` after IDENTIFY means no drive answered; non-zero LBA mid/high values mean the device is a CD drive, which speaks a different command set.
+- **Swapped model name.** Each 16-bit word holds two characters with the *first* in the high byte, so they are swapped while copying.
+- **28-bit addresses.** `0xE0 | (lba >> 24)` puts the top 4 bits of the LBA in the drive register, giving 2<sup>28</sup> sectors (128 GiB). Bigger disks need the LBA48 commands, a small change for later.
+- **Flushing.** Drives keep written data in a cache. Without CACHE FLUSH, a power cut right after "done" could lose it.
+- **Giving up.** `wait_not_busy` stops after many tries, so a broken drive gives an error instead of freezing the kernel.
+</Why>
+</CodeInfo>
+
+## Disk commands: src/shell.h and src/shell.c
+
+`shell_run` now takes a flag saying whether a disk was found, so that the disk commands can refuse politely when there isn't one:
+
+```c title="src/shell.h"
+#pragma once
+#include <stdbool.h>
+
+/* Read commands from the keyboard and run them. Never returns.
+   `have_disk` says whether the disk commands can be used. */
+void shell_run(bool have_disk);
+```
+
+Here is the whole of `shell.c`. The new parts are `parse_number`, `show_sector`, `write_sector` and the `disk`, `sector` and `write` branches in `run`:
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+
+#define LINE_MAX 80
+
+static bool disk_ready;
+
+/* Read a decimal number from the start of `text`. Moves `text` past it. */
+static bool parse_number(const char **text, uint32_t *out) {
+    const char *p = *text;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t value = 0;
+    while (*p >= '0' && *p <= '9') value = value * 10 + (*p++ - '0');
+    *out = value;
+    *text = p;
+    return true;
+}
+
+/* Show one sector: 16 bytes per line in hex, then the same bytes as text. */
+static void show_sector(uint32_t lba) {
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(lba, 1, data)) {
+        kprintf("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put `text` at the start of sector `lba`, and zeros after it. */
+static void write_sector(uint32_t lba, const char *text) {
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else kprintf("Could not write sector %u\n", lba);
+}
+
+/* Read one line, showing each key as it is typed. Backspace removes a character. */
+static void read_line(char *line) {
+    size_t length = 0;
+    for (;;) {
+        char c = keyboard_getchar();
+        if (c == '\n') {
+            kprintf("\n");
+            line[length] = '\0';
+            return;
+        }
+        if (c == '\b') {
+            if (length > 0) {
+                length--;
+                kprintf("\b \b");   /* back, overwrite with a space, back again */
+            }
+            continue;
+        }
+        if (c >= ' ' && length < LINE_MAX - 1) {
+            line[length++] = c;
+            kprintf("%c", c);
+        }
+    }
+}
+
+static void reboot(void) {
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static void run(const char *line) {
+    if (strcmp(line, "") == 0) {
+        return;
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, reboot\n");
+    } else if (strcmp(line, "clear") == 0) {
+        console_clear();
+    } else if (strncmp(line, "echo ", 5) == 0) {
+        kprintf("%s\n", line + 5);
+    } else if (strcmp(line, "uptime") == 0) {
+        uint64_t t = timer_ticks();
+        kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+    } else if (strcmp(line, "mem") == 0) {
+        kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    } else if (strcmp(line, "lspci") == 0) {
+        pci_list();
+    } else if (strcmp(line, "disk") == 0) {
+        if (disk_ready) kprintf("%s, %lu sectors (%lu MiB)\n", ata_model(),
+                                ata_sector_count(), ata_sector_count() / 2048);
+        else kprintf("No disk.\n");
+    } else if (strncmp(line, "sector ", 7) == 0) {
+        const char *p = line + 7;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba)) kprintf("Usage: sector N\n");
+        else show_sector(lba);
+    } else if (strncmp(line, "write ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba) || *p != ' ') kprintf("Usage: write N TEXT\n");
+        else write_sector(lba, p + 1);
+    } else if (strcmp(line, "reboot") == 0) {
+        reboot();
+    } else {
+        kprintf("Unknown command: %s (type help)\n", line);
+    }
+}
+
+void shell_run(bool have_disk) {
+    char line[LINE_MAX];
+    disk_ready = have_disk;
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        kprintf("> ");
+        read_line(line);
+        run(line);
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- `disk` prints the model and size.
+- `sector N` reads sector N and shows it as a **hex dump**: the offset, 16 bytes in hex, then the same bytes as text with `.` for anything unprintable.
+- `write N TEXT` puts TEXT at the start of sector N, with zeros after it.
+- `parse_number` reads a decimal number and moves past it, so `write` can find the text that follows.
+</What>
+<Why>
+- **The sector buffers are on the stack.** 512 bytes is small enough, and the stack is 64 KiB or more. Larger buffers should come from `kmalloc`.
+- **Hex dumps** are how you check binary data: you see the exact bytes, and the text column makes words easy to spot.
+- **A whole sector at a time.** Disks cannot write less than one sector. To change a few bytes you read the sector, change it in memory and write it all back. Here we simply fill the rest with zeros.
+</Why>
+</CodeInfo>
+
+## Use it: src/main.c
+
+Add `#include "ata.h"`, then find the disk after the PCI scan and pass the result to the shell:
+
+```c title="src/main.c (kmain, end)"
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    bool have_disk = ata_init();
+    if (have_disk) {
+        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
+    }
+
+    shell_run(have_disk);
+```
+
+<CodeInfo>
+<What>
+Finds the disk, prints its model and size (2048 sectors of 512 bytes make 1 MiB), and starts the shell.
+</What>
+<Why>
+`ata_init` must come after `pci_scan`, because it looks the controller up in the list the scan made.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+At boot you see `Disk: QEMU HARDDISK, 64 MiB`, and `lspci` now lists an `IDE controller` too. Write something, then read it back:
+
+```text
+> disk
+QEMU HARDDISK, 131072 sectors (64 MiB)
+> write 5 Hello disk!
+Wrote sector 5
+> sector 5
+000: 48 65 6c 6c 6f 20 64 69 73 6b 21 00 00 00 00 00 Hello disk!.....
+010: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ................
+...
+```
+
+Now type `reboot` (QEMU closes), run `make run` again and type `sector 5`. The text is still there: it is in `disk.img`.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"ATA: no IDE controller found"**: QEMU was started without `DISKFLAGS`. Run `make run`, not an old command.
+- **"ATA: the drive is not an ATA hard disk"**: the disk was attached as a CD (`ide-cd`) instead of `ide-hd`.
+- **QEMU says "Not bootable" or boots the wrong thing**: `-boot d` is missing.
+- **The data comes back shifted or garbled**: check you use `inw`/`outw` (16 bits) on the data port, 256 times per sector.
+- **The kernel hangs in `ata_read`**: the LBA and count must be written *after* selecting the drive, and the command last.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A disk is a row of numbered 512-byte sectors; the number is the LBA.
+- PCI finds the IDE controller; its `prog_if` byte says which ports the channel uses.
+- ATA PIO: describe the sectors, send a command, wait for BSY to clear and DRQ to set, then move 256 words per sector.
+- IDENTIFY tells you what the disk is; CACHE FLUSH makes sure writes really reach it.
+
+**Next:** [Step 16: Read files from a FAT32 disk](/build/read-files-from-a-fat32-disk).
+</Summary>

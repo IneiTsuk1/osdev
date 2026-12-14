@@ -236,6 +236,16 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['13.2 I/O Hardware', '13.4 Kernel I/O Subsystem'] },
     { book: 'stallings', parts: ['11.4 I/O Buffering'] },
   ],
+  'find-devices-on-the-pci-bus': [{ book: 'osc', parts: ['13.2 I/O Hardware'] }],
+  'read-and-write-the-disk': [
+    { book: 'ostep', parts: ['I/O Devices', 'Hard Disk Drives'] },
+    { book: 'osc', parts: ['13.2 I/O Hardware'] },
+    { book: 'stallings', parts: ['11.2 Organization of the I/O Function'] },
+  ],
+  'read-files-from-a-fat32-disk': [
+    { book: 'ostep', parts: ['File System Implementation'] },
+    { book: 'osc', parts: ['11.4 Allocation Methods'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

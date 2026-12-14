@@ -1,0 +1,371 @@
+---
+title: "Step 14: Find devices on the PCI bus"
+description: Scan the PCI bus to discover every device in the machine, read what each one is, and add an lspci command to your shell.
+type: guide
+difficulty: intermediate
+category: storage
+order: 14
+estimatedTime: 30
+architecture: x86-64
+prerequisites:
+  - read-the-keyboard
+  - pci
+related:
+  - pci
+  - storage
+sources:
+  - title: OSDev Wiki – PCI
+    url: https://wiki.osdev.org/PCI
+  - title: PCI ID Repository
+    url: https://pci-ids.ucw.cz/
+---
+
+<LearningObjectives title="In this step you will">
+- Learn how PCI lets a kernel discover hardware instead of being told about it.
+- Read a device's configuration space through I/O ports `0xCF8` and `0xCFC`.
+- Scan every bus, device and function, and name what you find.
+- Add an `lspci` command to the shell.
+</LearningObjectives>
+
+## Why scan for devices?
+
+To store files, the kernel needs to talk to a disk controller. But which controller, and at which address? The keyboard and timer from Part 4 sit at fixed ports that every PC has used since the 1980s. Most other hardware doesn't: a disk controller, network card or USB controller can be at a different place on every machine.
+
+**PCI** solves this. Every PCI device carries a small block of standard registers, its **configuration space**, that says what it is (vendor and device ID), what kind of device it is (class code) and where its own registers are. The kernel walks the bus, asks every slot "is anyone there?", and builds a list. Nearly every driver starts by finding its device this way.
+
+Each device is addressed by three numbers, written `bus:device.function`:
+
+- **bus** 0 to 255
+- **device** 0 to 31 on each bus
+- **function** 0 to 7: one chip can contain several separate devices, such as a storage controller with two channels
+
+<Diagram
+  caption="To read a configuration register, write its address to port 0xCF8, then read the value from port 0xCFC."
+  chart={`flowchart LR
+  K["Kernel"] -->|"1: outl 0xCF8<br/>bus, device, function, offset"| A["CONFIG_ADDRESS"]
+  K -->|"2: inl 0xCFC"| D["CONFIG_DATA"]
+  A --> PCI["Chosen device's<br/>configuration space"]
+  PCI --> D`}
+/>
+
+<LearnMore slugs={['pci']} />
+
+## 16 and 32-bit ports: src/io.h
+
+So far the kernel has only moved single bytes through I/O ports. PCI needs 32-bit accesses, and the disk in the next step needs 16-bit ones. Add these to the end of `io.h`:
+
+```c title="src/io.h (add at the end)"
+/* Write and read 16 bits (a "word") at an I/O port. */
+static inline void outw(uint16_t port, uint16_t value) {
+    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint16_t inw(uint16_t port) {
+    uint16_t value;
+    __asm__ volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+/* Write and read 32 bits (a "long") at an I/O port. */
+static inline void outl(uint16_t port, uint32_t value) {
+    __asm__ volatile ("outl %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint32_t inl(uint16_t port) {
+    uint32_t value;
+    __asm__ volatile ("inl %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+```
+
+<CodeInfo>
+<What>
+The same as `outb` and `inb` from step 3, for 16-bit and 32-bit values. The `w` and `l` at the end of the instruction name give the size.
+</What>
+<Why>
+A device decides how wide each register is, and you must use that width. Reading a 32-bit PCI register one byte at a time does not work.
+</Why>
+</CodeInfo>
+
+## The PCI driver: src/pci.h and src/pci.c
+
+```c title="src/pci.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+/* One PCI function, and the facts we read from its configuration space. */
+struct pci_device {
+    uint8_t bus, device, function;
+    uint16_t vendor_id, device_id;
+    uint8_t class_code, subclass, prog_if;
+};
+
+/* Read and write the configuration space of one function. `offset` is in bytes. */
+uint32_t pci_read32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset);
+void pci_write32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset, uint32_t value);
+
+/* Scan every bus and remember each function found. Returns how many. */
+int pci_scan(void);
+
+/* Print one line per function found by pci_scan. */
+void pci_list(void);
+
+/* Find the first function with this class and subclass. Returns false if none. */
+bool pci_find(uint8_t class_code, uint8_t subclass, struct pci_device *out);
+```
+
+```c title="src/pci.c"
+#include "pci.h"
+#include "io.h"
+#include "print.h"
+
+/* Configuration space is reached through two I/O ports: write the address
+   of the register you want to 0xCF8, then read or write it at 0xCFC. */
+#define PCI_CONFIG_ADDRESS 0xCF8
+#define PCI_CONFIG_DATA    0xCFC
+
+#define MAX_DEVICES 64
+static struct pci_device devices[MAX_DEVICES];
+static int device_count;
+
+static uint32_t config_address(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset) {
+    return (1u << 31)                   /* enable bit: "this is a config access" */
+         | ((uint32_t)bus << 16)
+         | ((uint32_t)(device & 31) << 11)
+         | ((uint32_t)(function & 7) << 8)
+         | (offset & 0xFC);             /* registers are read 4 bytes at a time */
+}
+
+uint32_t pci_read32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset) {
+    outl(PCI_CONFIG_ADDRESS, config_address(bus, device, function, offset));
+    return inl(PCI_CONFIG_DATA);
+}
+
+void pci_write32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset, uint32_t value) {
+    outl(PCI_CONFIG_ADDRESS, config_address(bus, device, function, offset));
+    outl(PCI_CONFIG_DATA, value);
+}
+
+/* Read the identity of one function and add it to the list. */
+static void add_function(uint8_t bus, uint8_t device, uint8_t function) {
+    uint32_t id = pci_read32(bus, device, function, 0x00);
+    uint32_t class_reg = pci_read32(bus, device, function, 0x08);
+    if (device_count == MAX_DEVICES) return;
+    devices[device_count++] = (struct pci_device){
+        .bus = bus, .device = device, .function = function,
+        .vendor_id  = id & 0xFFFF,
+        .device_id  = id >> 16,
+        .class_code = class_reg >> 24,
+        .subclass   = (class_reg >> 16) & 0xFF,
+        .prog_if    = (class_reg >> 8) & 0xFF,
+    };
+}
+
+int pci_scan(void) {
+    device_count = 0;
+    for (int bus = 0; bus < 256; bus++) {
+        for (int device = 0; device < 32; device++) {
+            /* Vendor ID 0xFFFF means "nothing here". */
+            if ((pci_read32(bus, device, 0, 0x00) & 0xFFFF) == 0xFFFF) continue;
+            add_function(bus, device, 0);
+
+            /* Bit 7 of the header type says the device has functions 1-7 too. */
+            uint8_t header_type = (pci_read32(bus, device, 0, 0x0C) >> 16) & 0xFF;
+            if (!(header_type & 0x80)) continue;
+            for (int function = 1; function < 8; function++) {
+                if ((pci_read32(bus, device, function, 0x00) & 0xFFFF) == 0xFFFF) continue;
+                add_function(bus, device, function);
+            }
+        }
+    }
+    return device_count;
+}
+
+/* A readable name for the most common classes and subclasses. */
+static const char *class_name(uint8_t class_code, uint8_t subclass) {
+    switch (class_code) {
+    case 0x01:
+        switch (subclass) {
+        case 0x01: return "IDE controller";
+        case 0x06: return "SATA controller";
+        case 0x08: return "NVMe controller";
+        default:   return "Storage controller";
+        }
+    case 0x02: return "Network controller";
+    case 0x03: return "Display controller";
+    case 0x04: return "Multimedia controller";
+    case 0x05: return "Memory controller";
+    case 0x06:
+        switch (subclass) {
+        case 0x00: return "Host bridge";
+        case 0x01: return "ISA bridge";
+        case 0x04: return "PCI-to-PCI bridge";
+        default:   return "Bridge";
+        }
+    case 0x0C:
+        switch (subclass) {
+        case 0x03: return "USB controller";
+        case 0x05: return "SMBus controller";
+        default:   return "Serial bus controller";
+        }
+    default:   return "Other device";
+    }
+}
+
+void pci_list(void) {
+    for (int i = 0; i < device_count; i++) {
+        struct pci_device *d = &devices[i];
+        kprintf("%02x:%02x.%u  %04x:%04x  class %02x.%02x.%02x  %s\n",
+                d->bus, d->device, d->function, d->vendor_id, d->device_id,
+                d->class_code, d->subclass, d->prog_if,
+                class_name(d->class_code, d->subclass));
+    }
+}
+
+bool pci_find(uint8_t class_code, uint8_t subclass, struct pci_device *out) {
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i].class_code == class_code && devices[i].subclass == subclass) {
+            *out = devices[i];
+            return true;
+        }
+    }
+    return false;
+}
+```
+
+<CodeInfo>
+<What>
+- `config_address` packs bus, device, function and register offset into the 32-bit address format, with bit 31 set to say "this is a configuration access".
+- `pci_read32` and `pci_write32` write that address to `0xCF8`, then move the value through `0xCFC`.
+- `pci_scan` tries every bus and device. If function 0 exists and the header type says it is **multi-function**, it tries functions 1 to 7 as well. Each function it finds is saved with its IDs and class.
+- `pci_list` prints the list; `pci_find` returns the first device of a given class, which the next step uses to find the disk controller.
+</What>
+<Why>
+- **Vendor ID `0xFFFF`.** Reading an empty slot returns all ones, and no real vendor has ID `0xFFFF`. That is how you know nothing is there.
+- **The register layout.** Offset `0x00` holds the vendor ID (low 16 bits) and device ID (high 16). Offset `0x08` holds the class code, subclass and programming interface in its top three bytes. Offset `0x0C` holds the header type in bits 16 to 23.
+- **Class codes** are what drivers look for, not vendor IDs. Class `0x01` subclass `0x01` is "an IDE controller", whoever made it, so one driver works for all of them.
+- **Brute force is fine here.** 256 buses × 32 devices is 8192 reads, which takes a fraction of a second. Faster scanners follow PCI-to-PCI bridges to visit only the buses that exist.
+- **A fixed list of 64.** The heap could hold any number, but real machines rarely have more than a few dozen functions, and a fixed array keeps the code short.
+</Why>
+</CodeInfo>
+
+## Use it: src/shell.c and src/main.c
+
+In `shell.c`, add `#include "pci.h"`, add `lspci` to the `help` text, and add a branch to `run`:
+
+```c title="src/shell.c (run)"
+    } else if (strcmp(line, "lspci") == 0) {
+        pci_list();
+    } else if (strcmp(line, "reboot") == 0) {
+```
+
+In `main.c`, add `#include "pci.h"` and scan after the keyboard is ready:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
+
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    shell_run();
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+`kmain` scans the bus once at boot and prints how many functions it found. The `lspci` command prints the full list whenever you ask.
+</What>
+<Why>
+Scanning once and keeping the list means later drivers can call `pci_find` without touching the hardware again. The command is named after the Linux tool that does the same job.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+At boot you see `PCI: found 6 devices`. Type `lspci`:
+
+```text
+> lspci
+00:00.0  8086:29c0  class 06.00.00  Host bridge
+00:01.0  1234:1111  class 03.00.00  Display controller
+00:02.0  8086:10d3  class 02.00.00  Network controller
+00:1f.0  8086:2918  class 06.01.00  ISA bridge
+00:1f.2  8086:2922  class 01.06.01  SATA controller
+00:1f.3  8086:2930  class 0c.05.00  SMBus controller
+```
+
+These are the parts of QEMU's `q35` machine: Intel's (`8086`) Q35 chipset, QEMU's display (`1234:1111`) and an Intel network card. You can look any ID up in the [PCI ID Repository](https://pci-ids.ucw.cz/).
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"found 0 devices"**: check `config_address` sets bit 31, and that `pci_read32` uses `outl` and `inl`, not the byte versions.
+- **Every device appears 8 times**: the multi-function check is missing, and single-function devices answer for every function number.
+- **Strange class numbers**: the class code is in the *top* byte of offset `0x08` (`>> 24`), not the bottom one.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- PCI devices describe themselves in a configuration space, so the kernel can discover them.
+- Ports `0xCF8` (address) and `0xCFC` (data) give access to the first 256 bytes of each function's configuration space.
+- A vendor ID of `0xFFFF` means the slot is empty; bit 7 of the header type means more functions to check.
+- Drivers find their hardware by class code, not by brand.
+
+**Next:** [Step 15: Read and write the disk](/build/read-and-write-the-disk).
+</Summary>

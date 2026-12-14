@@ -17,6 +17,9 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-11` | Step 11: Handle hardware interrupts (prints keyboard scancodes) |
 | `step-12` | Step 12: Count time with a timer |
 | `step-13` | Step 13: Read the keyboard (a small command shell) |
+| `step-14` | Step 14: Find devices on the PCI bus |
+| `step-15` | Step 15: Read and write the disk |
+| `step-16` | Step 16: Read files from a FAT32 disk (`disk/` holds the files put on it) |
 
 Step 1 only installs tools, so it has no folder.
 
@@ -33,6 +36,9 @@ curl -L -o src/limine.h https://raw.githubusercontent.com/Limine-Bootloader/limi
 curl -L -o src/font8x8_basic.h https://raw.githubusercontent.com/dhepper/font8x8/master/font8x8_basic.h   # step 4 onwards
 make run
 ```
+
+From step 15 on, `make run` also creates `disk.img`, the virtual hard disk.
+Step 16 needs `mkfs.fat` and `mcopy` for that (`sudo apt install dosfstools mtools`).
 
 Every step was built with Clang 18, ld.lld and NASM, and booted in QEMU with
 both BIOS (SeaBIOS) and UEFI (OVMF) firmware.

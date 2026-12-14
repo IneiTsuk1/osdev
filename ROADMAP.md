@@ -56,7 +56,7 @@ Status as of the first release (v0.1.0). Ticked items are done.
 
 The whole learning path is written: 31 lessons across all eight stages, from Getting started to Graphics. Reference: Multiboot2, x86-64 paging.
 
-Build your own OS: steps 1 to 13 written and tested in four parts (boot, CPU setup, memory, hardware), ending with a small keyboard shell. Ideas for Part 5: processes and a round-robin scheduler, user mode and system calls, then a RAM disk file system.
+Build your own OS: steps 1 to 16 written and tested in five parts (boot, CPU setup, memory, hardware, storage), ending with a shell that lists and prints files from a FAT32 disk. Ideas for Part 6: writing files, processes and a round-robin scheduler, user mode and system calls, loading programs from the disk.
 
 Next, in order:
 1. Reference pages for each category (GDT/IDT layouts, APIC registers, PCI configuration space, ELF, USTAR, FAT32, ext2), so lessons can link to exact tables

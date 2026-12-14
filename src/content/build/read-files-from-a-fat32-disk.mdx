@@ -1,0 +1,476 @@
+---
+title: "Step 16: Read files from a FAT32 disk"
+description: Put real files on the disk with standard tools, then teach your kernel the FAT32 file system so the shell can list folders and print files.
+type: guide
+difficulty: advanced
+category: storage
+order: 16
+estimatedTime: 50
+architecture: x86-64
+prerequisites:
+  - read-and-write-the-disk
+  - file-systems
+related:
+  - file-systems
+  - storage
+  - kernel-heap
+sources:
+  - title: OSDev Wiki – FAT
+    url: https://wiki.osdev.org/FAT
+  - title: dosfstools – mkfs.fat
+    url: https://github.com/dosfstools/dosfstools
+---
+
+<LearningObjectives title="In this step you will">
+- Build a FAT32 disk image from a folder on your computer.
+- Read the boot sector to find where the FAT, the directories and the data are.
+- Follow cluster chains through the file allocation table.
+- Add `ls` and `cat` to the shell, with paths such as `DOCS/NOTES.TXT`.
+</LearningObjectives>
+
+## From sectors to files
+
+Step 15 gave you numbered sectors. A **file system** is the set of rules that turns them into named files and folders: where each file's data is, what it is called, how big it is. We use **FAT32**, because it is simple, well documented, and every operating system can create and read it. Your kernel will read a disk that Linux tools made, which is a good test that it follows the rules exactly.
+
+A FAT32 disk has three areas:
+
+<Diagram
+  caption="The layout of a FAT32 volume. The boot sector says where each area starts."
+  chart={`flowchart LR
+  B["Boot sector<br/>+ reserved sectors"] --> F["File allocation table<br/>(usually 2 copies)"]
+  F --> D["Data area<br/>clusters 2, 3, 4 ..."]`}
+/>
+
+- The **boot sector** (sector 0) holds the **BPB**, the BIOS parameter block: sector size, sectors per cluster, how many reserved sectors and FATs there are, and where the root directory starts.
+- The **data area** is split into **clusters**, groups of sectors. Every file and directory is stored in clusters. Numbering starts at 2.
+- The **file allocation table** (FAT) has one 4-byte entry per cluster, saying which cluster comes *next* in the same file. A file is a **chain**: start at its first cluster, look it up in the FAT to find the next, and so on until an end-of-chain value (`0x0FFFFFF8` or above).
+
+A **directory** is just a file whose contents are 32-byte entries, one per file: an 8-character name, a 3-character extension, attribute bits (such as "this is a directory"), the first cluster and the size in bytes.
+
+<LearnMore slugs={['file-systems', 'storage']} />
+
+## Put files on the disk: Makefile and disk/
+
+Install two small tool packages: `dosfstools` (makes FAT file systems) and `mtools` (copies files into them without mounting):
+
+```bash
+sudo apt install dosfstools mtools      # Ubuntu, Debian, WSL
+brew install dosfstools mtools          # macOS
+```
+
+Make a folder called `disk` next to your `Makefile`, and put some text files in it. For example, `disk/HELLO.TXT`, `disk/DOCS/NOTES.TXT` and `disk/my-long-file-name.txt`. Then replace the `disk.img` rule:
+
+```makefile title="Makefile (changes)"
+# The disk: a 64 MiB FAT32 image holding everything in the disk/ folder,
+# attached to an IDE controller.
+DISK_FILES := $(shell find disk -type f)
+
+disk.img: $(DISK_FILES)
+	rm -f disk.img
+	dd if=/dev/zero of=disk.img bs=1M count=64
+	mkfs.fat -F 32 -s 1 -n MYOS disk.img
+	mcopy -s -i disk.img disk/* ::/
+```
+
+<CodeInfo>
+<What>
+- `DISK_FILES` lists every file in `disk/`, so `make` rebuilds the image whenever one of them changes.
+- `mkfs.fat -F 32 -s 1 -n MYOS` writes an empty FAT32 file system with 1 sector per cluster and the volume name MYOS.
+- `mcopy -s` copies the folder's contents, subfolders included, into the image's root (`::/`).
+</What>
+<Why>
+- **The image is rebuilt from scratch.** Anything your kernel wrote to it with `write` in step 15 is gone. That is what we want now: the step 15 test would have damaged the file system.
+- **`-s 1`.** FAT32 needs at least 65,525 clusters. With 64 MiB and one 512-byte sector per cluster we have about 130,000. Larger clusters would make too few, and `mkfs.fat` would refuse.
+- **No partition table.** Real disks start with an MBR or GPT partition table, and the file system starts later. Our image is one file system from sector 0, which keeps the driver simpler. Reading a partition table is a good next exercise.
+- **File names without spaces.** `make` cannot handle spaces in file names, so use `-` or `_` instead.
+</Why>
+</CodeInfo>
+
+## The FAT32 driver: src/fat.h and src/fat.c
+
+```c title="src/fat.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+/* One file or directory, as found in a directory. */
+struct fat_entry {
+    char name[13];              /* "NAME.EXT" plus '\0'          */
+    bool is_directory;
+    uint32_t first_cluster;
+    uint32_t size;              /* in bytes; 0 for directories   */
+};
+
+/* Read the boot sector and check that the disk holds a FAT32 file system. */
+bool fat_init(void);
+
+/* Find a file or directory by path, such as "DOCS/NOTES.TXT". "" or "/" is the root. */
+bool fat_find(const char *path, struct fat_entry *out);
+
+/* Print the contents of a directory. */
+void fat_list(const char *path);
+
+/* Read a whole file into memory from kmalloc. The caller kfrees it. NULL on error. */
+uint8_t *fat_read_file(const struct fat_entry *file);
+```
+
+```c title="src/fat.c"
+#include "fat.h"
+#include "ata.h"
+#include "heap.h"
+#include "print.h"
+#include "string.h"
+
+/* Where things are on the disk, worked out from the boot sector. */
+static uint32_t sectors_per_cluster;
+static uint32_t fat_start;          /* first sector of the first FAT        */
+static uint32_t data_start;         /* first sector of cluster 2            */
+static uint32_t root_cluster;       /* first cluster of the root directory  */
+static uint32_t cluster_bytes;
+
+#define END_OF_CHAIN   0x0FFFFFF8   /* FAT values from here up mean "last cluster" */
+#define ATTR_DIRECTORY 0x10
+#define ATTR_VOLUME_ID 0x08
+#define ATTR_LONG_NAME 0x0F         /* a piece of a long file name: skip it */
+
+/* A directory entry exactly as it is stored on the disk: 32 bytes. */
+struct __attribute__((packed)) dir_entry {
+    char name[8];                   /* padded with spaces          */
+    char ext[3];
+    uint8_t attributes;
+    uint8_t lowercase;              /* bit 3: name, bit 4: extension */
+    uint8_t created[7];
+    uint16_t cluster_high;
+    uint8_t modified[4];
+    uint16_t cluster_low;
+    uint32_t size;
+};
+_Static_assert(sizeof(struct dir_entry) == 32, "directory entries are 32 bytes");
+
+static uint16_t read16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t read32(const uint8_t *p) { return read16(p) | ((uint32_t)read16(p + 2) << 16); }
+
+bool fat_init(void) {
+    uint8_t boot[SECTOR_SIZE];
+    if (!ata_read(0, 1, boot)) return false;
+
+    if (boot[510] != 0x55 || boot[511] != 0xAA || memcmp(boot + 82, "FAT32   ", 8) != 0) {
+        kprintf("FAT: the disk does not hold a FAT32 file system\n");
+        return false;
+    }
+    if (read16(boot + 11) != SECTOR_SIZE) {
+        kprintf("FAT: only 512-byte sectors are supported\n");
+        return false;
+    }
+    sectors_per_cluster = boot[13];
+    uint32_t reserved   = read16(boot + 14);
+    uint32_t fat_count  = boot[16];
+    uint32_t fat_size   = read32(boot + 36);
+    root_cluster        = read32(boot + 44);
+
+    fat_start     = reserved;
+    data_start    = reserved + fat_count * fat_size;
+    cluster_bytes = sectors_per_cluster * SECTOR_SIZE;
+    char label[12];                               /* bytes 71-81: the volume label */
+    memcpy(label, boot + 71, 11);
+    label[11] = '\0';
+    for (int i = 10; i >= 0 && label[i] == ' '; i--) label[i] = '\0';
+    kprintf("FAT: volume %s, %u-byte clusters\n", label, cluster_bytes);
+    return true;
+}
+
+static uint32_t cluster_to_sector(uint32_t cluster) {
+    return data_start + (cluster - 2) * sectors_per_cluster;
+}
+
+/* Look up the cluster that follows `cluster` in the file allocation table. */
+static uint32_t next_cluster(uint32_t cluster) {
+    static uint8_t sector[SECTOR_SIZE];
+    static uint32_t cached = 0xFFFFFFFF;          /* which FAT sector is in `sector` */
+    uint32_t offset = cluster * 4;                /* 4 bytes per FAT32 entry */
+    uint32_t lba = fat_start + offset / SECTOR_SIZE;
+    if (lba != cached) {
+        if (!ata_read(lba, 1, sector)) return END_OF_CHAIN;
+        cached = lba;
+    }
+    return read32(sector + offset % SECTOR_SIZE) & 0x0FFFFFFF;   /* top 4 bits are reserved */
+}
+
+/* Turn "HELLO   " + "TXT" into "HELLO.TXT", honouring the lowercase flags. */
+static void format_name(const struct dir_entry *e, char *out) {
+    int n = 0;
+    for (int i = 0; i < 8 && e->name[i] != ' '; i++) {
+        char c = e->name[i];
+        out[n++] = (e->lowercase & 0x08 && c >= 'A' && c <= 'Z') ? c + 32 : c;
+    }
+    if (e->ext[0] != ' ') {
+        out[n++] = '.';
+        for (int i = 0; i < 3 && e->ext[i] != ' '; i++) {
+            char c = e->ext[i];
+            out[n++] = (e->lowercase & 0x10 && c >= 'A' && c <= 'Z') ? c + 32 : c;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* Call `visit` for every file and directory in the directory starting at `cluster`.
+   Stops early if `visit` returns false. */
+static void for_each_entry(uint32_t cluster,
+                           bool (*visit)(const struct fat_entry *, void *), void *context) {
+    uint8_t *buffer = kmalloc(cluster_bytes);
+    if (buffer == NULL) return;
+
+    while (cluster >= 2 && cluster < END_OF_CHAIN) {
+        if (!ata_read(cluster_to_sector(cluster), sectors_per_cluster, buffer)) break;
+        struct dir_entry *entries = (struct dir_entry *)buffer;
+        for (uint32_t i = 0; i < cluster_bytes / sizeof(struct dir_entry); i++) {
+            struct dir_entry *e = &entries[i];
+            if (e->name[0] == 0x00) { kfree(buffer); return; }      /* no more entries */
+            if ((uint8_t)e->name[0] == 0xE5) continue;              /* deleted          */
+            if (e->attributes == ATTR_LONG_NAME) continue;          /* long-name piece  */
+            if (e->attributes & ATTR_VOLUME_ID) continue;           /* the disk's label */
+
+            struct fat_entry entry = {
+                .is_directory  = e->attributes & ATTR_DIRECTORY,
+                .first_cluster = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
+                .size          = e->size,
+            };
+            format_name(e, entry.name);
+            if (!visit(&entry, context)) { kfree(buffer); return; }
+        }
+        cluster = next_cluster(cluster);
+    }
+    kfree(buffer);
+}
+
+/* Compare two names without caring about upper or lower case. */
+static bool same_name(const char *a, const char *b, size_t length) {
+    for (size_t i = 0; i < length; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return false;
+    }
+    return b[length] == '\0';
+}
+
+struct search { const char *name; size_t length; struct fat_entry *result; bool found; };
+
+static bool match(const struct fat_entry *entry, void *context) {
+    struct search *s = context;
+    if (same_name(s->name, entry->name, s->length)) {
+        *s->result = *entry;
+        s->found = true;
+        return false;               /* stop looking */
+    }
+    return true;
+}
+
+bool fat_find(const char *path, struct fat_entry *out) {
+    /* Start at the root directory, then follow the path one name at a time. */
+    *out = (struct fat_entry){ .name = "/", .is_directory = true, .first_cluster = root_cluster };
+    while (*path != '\0') {
+        while (*path == '/') path++;
+        if (*path == '\0') break;
+        size_t length = 0;
+        while (path[length] != '\0' && path[length] != '/') length++;
+
+        if (!out->is_directory) return false;      /* "HELLO.TXT/x" makes no sense */
+        uint32_t directory = out->first_cluster ? out->first_cluster : root_cluster;
+        struct search s = { path, length, out, false };
+        for_each_entry(directory, match, &s);
+        if (!s.found) return false;
+        path += length;
+    }
+    return true;
+}
+
+static bool print_entry(const struct fat_entry *entry, void *context) {
+    (void)context;
+    if (entry->is_directory) kprintf("  %s/\n", entry->name);
+    else kprintf("  %s  (%u bytes)\n", entry->name, entry->size);
+    return true;
+}
+
+void fat_list(const char *path) {
+    struct fat_entry dir;
+    if (!fat_find(path, &dir) || !dir.is_directory) {
+        kprintf("No such directory: %s\n", path);
+        return;
+    }
+    for_each_entry(dir.first_cluster ? dir.first_cluster : root_cluster, print_entry, NULL);
+}
+
+uint8_t *fat_read_file(const struct fat_entry *file) {
+    /* Round up to whole clusters: we always read a whole cluster at a time. */
+    uint32_t clusters = (file->size + cluster_bytes - 1) / cluster_bytes;
+    uint8_t *data = kmalloc(clusters * cluster_bytes + 1);
+    if (data == NULL) return NULL;
+
+    uint32_t cluster = file->first_cluster;
+    for (uint32_t i = 0; i < clusters; i++) {
+        if (cluster < 2 || cluster >= END_OF_CHAIN ||
+            !ata_read(cluster_to_sector(cluster), sectors_per_cluster, data + i * cluster_bytes)) {
+            kfree(data);
+            return NULL;
+        }
+        cluster = next_cluster(cluster);
+    }
+    data[file->size] = '\0';        /* handy for text files */
+    return data;
+}
+```
+
+<CodeInfo>
+<What>
+- `fat_init` reads sector 0, checks the `0x55 0xAA` signature and the `"FAT32   "` type string, then works out where the FAT and the data area start.
+- `next_cluster` looks up a cluster's FAT entry to find the next cluster in its chain. It keeps the last FAT sector it read, because the next lookup is usually in the same sector.
+- `for_each_entry` reads a directory cluster by cluster, skips entries that are deleted, long-name pieces or the volume label, and calls a function for each real one.
+- `fat_find` follows a path one name at a time, starting at the root directory.
+- `fat_read_file` allocates memory and reads a file's whole cluster chain into it.
+</What>
+<Why>
+- **Reading the BPB byte by byte.** `read16` and `read32` pick values out of the sector at their documented offsets (11, 13, 14, 16, 36, 44, 71, 82). Many fields are not aligned, and reading them one by one is clearer than a large packed struct.
+- **The arithmetic.** The FAT starts right after the reserved sectors; the data area starts after all copies of the FAT; cluster *n* is at `data_start + (n − 2) × sectors_per_cluster`, because numbering starts at 2.
+- **The top 4 bits.** FAT32 entries are 32 bits, but only the low 28 are the cluster number. The rest are reserved, so they are masked off.
+- **Directory entries.** A first byte of `0x00` means "no more entries after this"; `0xE5` means "deleted". Attribute `0x0F` marks a piece of a **long file name**, which we skip, so a file called `my-long-file-name.txt` shows its short name `MY-LON~1.TXT`. Supporting long names means joining those pieces together.
+- **Lower-case short names.** Windows and Linux store a name like `notes.txt` as `NOTES   TXT` with flags in byte 12 that say "show this in lower case". `format_name` honours them.
+- **A callback.** Both `ls` (print every entry) and `fat_find` (stop at a match) need to walk a directory. Passing a function to `for_each_entry` writes the walking code once.
+- **`.` and `..`.** Every subdirectory starts with these two entries. `..` in a folder inside the root has cluster 0, which by convention means the root.
+- **Reading whole clusters.** `fat_read_file` rounds the buffer up to whole clusters and adds one byte for a `'\0'`, so text files can be printed as strings.
+</Why>
+</CodeInfo>
+
+## File commands: src/shell.h, src/shell.c and src/main.c
+
+`shell_run` gets a second flag, for whether a file system was found:
+
+```c title="src/shell.h"
+#pragma once
+#include <stdbool.h>
+
+/* Read commands from the keyboard and run them. Never returns.
+   `have_disk` and `have_files` say whether the disk and file commands can be used. */
+void shell_run(bool have_disk, bool have_files);
+```
+
+In `shell.c`, add `#include "fat.h"` and `#include "heap.h"`, add `ls [DIR]` and `cat FILE` to the help text, add the `files_ready` variable and this function above `write_sector`:
+
+```c title="src/shell.c (new function)"
+static bool files_ready;
+
+/* Print a text file. */
+static void cat_file(const char *path) {
+    struct fat_entry file;
+    if (!fat_find(path, &file) || file.is_directory) {
+        kprintf("No such file: %s\n", path);
+        return;
+    }
+    uint8_t *data = fat_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    kprintf("%s", (char *)data);
+    if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
+    kfree(data);
+}
+```
+
+Then add the commands to `run`, and save the flag in `shell_run`:
+
+```c title="src/shell.c (run and shell_run)"
+    } else if (strcmp(line, "ls") == 0 || strncmp(line, "ls ", 3) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else fat_list(line[2] ? line + 3 : "/");
+    } else if (strncmp(line, "cat ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else cat_file(line + 4);
+    } else if (strcmp(line, "reboot") == 0) {
+
+// ...
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    disk_ready = have_disk;
+    files_ready = have_files;
+```
+
+<CodeInfo>
+<What>
+- `ls` with no argument lists the root; `ls DOCS` lists a folder.
+- `cat FILE` finds the file, reads it into heap memory, prints it and frees the memory.
+</What>
+<Why>
+- **The heap at work.** A file can be any size, so its buffer comes from the `kmalloc` you wrote in step 10, and goes back with `kfree` once printed.
+- **Adding a newline.** If a file does not end with one, the prompt would appear on the same line as its last line.
+</Why>
+</CodeInfo>
+
+Finally, in `main.c` add `#include "fat.h"` and mount the file system after the disk:
+
+```c title="src/main.c (kmain, end)"
+    bool have_disk = ata_init();
+    if (have_disk) {
+        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
+    }
+    bool have_files = have_disk && fat_init();
+
+    shell_run(have_disk, have_files);
+```
+
+<CodeInfo>
+<What>
+Only tries FAT32 if a disk was found, and tells the shell which commands will work.
+</What>
+<Why>
+`&&` stops at the first false value, so `fat_init` never runs without a disk.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+Delete the old blank `disk.img` from step 15 (or run `make disk.img`), then `make run`.
+
+<Checkpoint>
+At boot: `FAT: volume MYOS, 512-byte clusters`. Then try the files:
+
+```text
+> ls
+  DOCS/
+  HELLO.TXT  (71 bytes)
+  MY-LON~1.TXT  (75 bytes)
+> cat hello.txt
+Hello from a file on the disk!
+Your kernel just read me through FAT32.
+> ls docs
+  ./
+  ../
+  NOTES.TXT  (36 bytes)
+> cat DOCS/NOTES.TXT
+These notes live in a subdirectory.
+> cat MY-LON~1.TXT
+This file has a long, lowercase name.
+The kernel shows its short 8.3 name.
+```
+
+Add a file to `disk/` and run `make run` again: it appears in `ls`.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"the disk does not hold a FAT32 file system"**: `disk.img` is still the blank one from step 15. Delete it and run `make run`.
+- **"mkfs.fat: command not found"** or **"mcopy: command not found"**: install `dosfstools` and `mtools`.
+- **`ls` shows nothing, or garbage names**: check `data_start` includes *all* FAT copies (`fat_count * fat_size`), and the `- 2` in `cluster_to_sector`.
+- **Files longer than one cluster are cut off or wrong**: `next_cluster` must mask with `0x0FFFFFFF`, and the offset in the FAT sector is `(cluster * 4) % 512`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The boot sector's BPB says where the FAT, the root directory and the data area are.
+- Files are stored in clusters linked into chains by the file allocation table.
+- A directory is a file of 32-byte entries; paths are followed one name at a time from the root.
+- Your kernel reads a disk made by standard tools, so it is following the same rules as every other OS.
+
+**Part 5 complete.** Your kernel discovers its hardware, reads and writes a disk, and reads files and folders. Writing files means also updating the FAT and directory entries; the [file systems lesson](/learn/file-systems) explains how, and how a VFS lets one kernel use several file systems at once.
+</Summary>

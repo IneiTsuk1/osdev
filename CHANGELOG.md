@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+Build your own OS, part 5: Store data.
+
+- Step 14 scans the PCI bus through ports 0xCF8/0xCFC and adds an `lspci` shell command
+- Step 15 attaches a 64 MiB disk on a PIIX3 IDE controller and adds an ATA PIO driver (IDENTIFY, 28-bit LBA read and write, cache flush) with `disk`, `sector` and `write` commands
+- Step 16 builds a FAT32 image from a `disk/` folder with mkfs.fat and mtools, and adds a read-only FAT32 driver (BPB, cluster chains, 8.3 directory entries, paths) with `ls` and `cat`
+- Step 11 now empties the keyboard controller before enabling interrupts, so a key pressed during boot can no longer leave IRQ 1 silent
+
 ## 0.5.0
 
 Build your own OS, parts 3 and 4.
