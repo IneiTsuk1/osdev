@@ -1,0 +1,139 @@
+---
+title: Networking
+description: From a network card driver to sockets, one layer at a time, with Ethernet, ARP, IPv4, UDP and TCP explained in plain terms.
+type: tutorial
+difficulty: expert
+category: advanced-systems
+order: 3
+estimatedTime: 30
+architecture: generic
+prerequisites:
+  - pci
+  - file-systems
+related:
+  - storage
+  - multiprocessing
+sources:
+  - title: OSDev Wiki – Network Stack
+    url: https://wiki.osdev.org/Network_Stack
+  - title: OSDev Wiki – Virtio
+    url: https://wiki.osdev.org/Virtio
+  - title: RFC 826 – Address Resolution Protocol
+    url: https://www.rfc-editor.org/rfc/rfc826
+  - title: RFC 791 – Internet Protocol
+    url: https://www.rfc-editor.org/rfc/rfc791
+  - title: RFC 768 – User Datagram Protocol
+    url: https://www.rfc-editor.org/rfc/rfc768
+  - title: RFC 9293 – Transmission Control Protocol
+    url: https://www.rfc-editor.org/rfc/rfc9293
+---
+
+<LearningObjectives>
+- Describe the layers of a network stack and what each one adds.
+- Send and receive raw Ethernet frames through a NIC driver.
+- Use ARP to find a neighbour's hardware address, and send an IPv4 packet.
+- Explain the difference between UDP and TCP, and how sockets present them to programs.
+</LearningObjectives>
+
+## What is a network stack?
+
+Sending "hello" to another computer involves several jobs: put bits on a wire, deliver them to the right machine on the local network, route them across many networks, and hand them to the right program. Each job is done by one **layer**, and each layer wraps the data from the layer above in its own **header**, like envelopes inside envelopes.
+
+<Diagram
+  caption="Each layer adds a header on the way out and removes it on the way in."
+  chart={`flowchart TB
+  APP["Program: sendto(sock, 'hello')"] --> UDP["UDP header: ports, length, checksum"]
+  UDP --> IP["IPv4 header: source and destination IP, protocol, TTL"]
+  IP --> ETH["Ethernet header: destination and source MAC, type 0x0800"]
+  ETH --> NIC["NIC driver: put the frame in a transmit buffer"]
+  NIC --> WIRE["Wire or virtual network"]`}
+/>
+
+## Layer 1 and 2: the NIC driver and Ethernet
+
+The network card (NIC) is a <Term id="dma">DMA</Term> device found through [PCI](/learn/pci). Your driver gives it **rings** of buffers: a transmit ring it reads frames from, and a receive ring it writes incoming frames into, raising an interrupt when there is something new. In QEMU, two good first targets are:
+
+- **virtio-net** (`-device virtio-net-pci`): a device designed for virtual machines, with a clean, documented interface shared with other virtio devices.
+- **Intel e1000** (`-device e1000`): emulates real hardware, so the same driver can work on some physical machines.
+
+An **Ethernet frame** starts with a 14-byte header: destination MAC address (6 bytes), source MAC (6 bytes) and an **EtherType** (2 bytes) saying what is inside: `0x0800` for IPv4, `0x0806` for ARP. Multi-byte fields on the network are big-endian ("network byte order"), so on x86 you must swap them with a helper like `htons`.
+
+```c
+struct __attribute__((packed)) eth_header {
+    uint8_t  dst[6];
+    uint8_t  src[6];
+    uint16_t type;          /* big-endian */
+};
+```
+
+## Finding neighbours: ARP
+
+IP addresses are what programs use, but Ethernet delivers by MAC address. **ARP** bridges the two. To send to 10.0.2.2, broadcast "who has 10.0.2.2? tell 10.0.2.15" to `ff:ff:ff:ff:ff:ff`; the owner replies with its MAC. Cache the answer in a small table.
+
+If the destination is not on your local network, you do not ARP for it. You send the frame to your **gateway** (router) instead, and it forwards the packet onwards.
+
+## Layer 3: IPv4
+
+The IPv4 header (20 bytes without options) carries the source and destination IP address, a **TTL** that each router decrements, a **protocol** number for what is inside (1 ICMP, 6 TCP, 17 UDP) and a **checksum** over the header itself: the ones' complement of the ones' complement sum of its 16-bit words.
+
+```c
+uint16_t ip_checksum(const void *data, size_t len) {
+    const uint8_t *p = data;
+    uint32_t sum = 0;
+    for (; len > 1; p += 2, len -= 2) sum += (uint32_t)(p[0] << 8 | p[1]);
+    if (len) sum += (uint32_t)(p[0] << 8);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;     /* store it big-endian */
+}
+```
+
+Get **ping** (ICMP echo) working first: once your OS can ping the gateway and see the reply, you know your driver, Ethernet, ARP, IPv4 and checksums all work.
+
+## Layer 4: UDP and TCP
+
+| | UDP | TCP |
+| --- | --- | --- |
+| Model | Separate messages (datagrams) | A continuous stream of bytes |
+| Delivery | Best effort: may be lost, duplicated or reordered | Reliable and in order, with retransmission |
+| Connection | None | Three-way handshake (SYN, SYN-ACK, ACK) and orderly close |
+| Effort to implement | Small: an 8-byte header with ports, length and checksum | Large: sequence numbers, acknowledgements, windows, timers, congestion control |
+| Good for | DNS, DHCP, games, your first tests | The web, SSH, almost everything else |
+
+Both use **ports** to deliver data to the right program. Implement UDP first, use it for DHCP to get an address, then attempt TCP with the RFC beside you.
+
+## Sockets
+
+Programs use **sockets**: file-descriptor-like handles created with `socket`, then `bind`, `connect`, `sendto`/`recvfrom` (UDP) or `listen`/`accept`/`send`/`recv` (TCP). If sockets live in the same descriptor table as files, `read` and `write` work on TCP connections too, which is the Unix way.
+
+<Callout type="tip" title="Do not write TCP first">
+TCP is a large protocol with many edge cases. Many hobby OSes port an existing small stack such as lwIP once their driver and UDP work, and spend their time on the parts that are specific to their kernel.
+</Callout>
+
+<PracticalExample title="Your first ping reply">
+QEMU's default user networking puts your guest at 10.0.2.15 with a gateway at 10.0.2.2. Forwarding a host port lets you test from your own machine:
+
+```bash
+qemu-system-x86_64 -cdrom os.iso -serial stdio \
+  -netdev user,id=n0,hostfwd=udp::5555-:5555 \
+  -device virtio-net-pci,netdev=n0 \
+  -object filter-dump,id=f0,netdev=n0,file=net.pcap
+```
+
+Open `net.pcap` in Wireshark to see every frame your OS sent and received, decoded layer by layer. QEMU's user networking cannot deliver a ping from your host to the guest, so test ICMP the other way round: ping the gateway, 10.0.2.2, from inside your OS. For traffic in both directions, use a TAP device instead.
+</PracticalExample>
+
+<Callout type="remember">
+Each layer wraps the one above: Ethernet frames carry IP packets, which carry UDP or TCP segments, which carry your data. Build from the bottom: driver, Ethernet, ARP, IPv4 and ICMP, UDP, then TCP and sockets.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A NIC driver exchanges frames with the card through DMA rings.
+- Ethernet delivers by MAC address; ARP maps IP addresses to MACs on the local network.
+- IPv4 routes packets between networks; its header has a ones'-complement checksum.
+- UDP sends separate datagrams; TCP provides a reliable byte stream.
+- Sockets present both to programs as file descriptors.
+
+**Next:** [Graphics](/learn/graphics).
+</Summary>

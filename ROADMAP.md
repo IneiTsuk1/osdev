@@ -54,10 +54,10 @@ Status as of the first release (v0.1.0). Ticked items are done.
 
 ## Content backlog
 
-MVP lessons written: Getting started, Computer architecture, CPU fundamentals, Memory fundamentals, The boot process, Introduction to kernels. Reference: Multiboot2, x86-64 paging.
+The whole learning path is written: 31 lessons across all eight stages, from Getting started to Graphics. Reference: Multiboot2, x86-64 paging.
 
 Next, in order:
-1. Development environment: cross-compiler, linker scripts, QEMU and GDB
-2. Kernel fundamentals: descriptor tables, interrupts and exceptions, basic output
-3. Memory management: physical frame allocator, paging in practice, kernel heap
-4. Architecture branches: ARM64 and RISC-V equivalents of the x86-64 pages
+1. Reference pages for each category (GDT/IDT layouts, APIC registers, PCI configuration space, ELF, USTAR, FAT32, ext2), so lessons can link to exact tables
+2. Architecture branches: ARM64 and RISC-V versions of the x86-64 lessons (boot, interrupts, paging, timers)
+3. Exercises and "check yourself" questions at the end of each lesson
+4. A companion example kernel repository that follows the lessons step by step

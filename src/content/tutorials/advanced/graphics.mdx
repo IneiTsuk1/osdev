@@ -1,0 +1,117 @@
+---
+title: Graphics
+description: Go from plotting pixels on the bootloader's framebuffer to fonts, double buffering and a simple window compositor, and see why GPU drivers are hard.
+type: tutorial
+difficulty: expert
+category: advanced-systems
+order: 4
+estimatedTime: 25
+architecture: generic
+prerequisites:
+  - basic-output
+  - kernel-heap
+related:
+  - booting-with-limine
+  - multiprocessing
+sources:
+  - title: OSDev Wiki – Drawing In a Linear Framebuffer
+    url: https://wiki.osdev.org/Drawing_In_a_Linear_Framebuffer
+  - title: OSDev Wiki – Double Buffering
+    url: https://wiki.osdev.org/Double_Buffering
+  - title: OSDev Wiki – PC Screen Font
+    url: https://wiki.osdev.org/PC_Screen_Font
+---
+
+<LearningObjectives>
+- Draw pixels and rectangles on a linear framebuffer using its pitch.
+- Explain why double buffering removes flicker.
+- Describe how a compositor combines windows from several programs.
+- Explain why full GPU drivers are hard, and what virtio-gpu offers instead.
+</LearningObjectives>
+
+## What is a framebuffer?
+
+A <Term id="framebuffer">framebuffer</Term> is an area of memory whose contents are shown on the screen. Write a colour value to the right address and that pixel changes. The firmware sets one up, and Limine hands you its address, width, height, **pitch** and pixel format, as you saw in [basic output](/learn/basic-output).
+
+The pitch is the number of **bytes** per row. It is often larger than `width × bytes per pixel`, because hardware pads rows. Always use it:
+
+```c
+struct fb { uint8_t *addr; uint32_t width, height, pitch; };
+
+static inline void put_pixel(struct fb *fb, uint32_t x, uint32_t y, uint32_t rgb) {
+    if (x >= fb->width || y >= fb->height) return;
+    *(uint32_t *)(fb->addr + y * fb->pitch + x * 4) = rgb;   /* 32 bits per pixel */
+}
+
+void fill_rect(struct fb *fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    for (uint32_t row = y; row < y + h && row < fb->height; row++)
+        for (uint32_t col = x; col < x + w && col < fb->width; col++)
+            put_pixel(fb, col, row, rgb);
+}
+```
+
+Check the pixel format Limine reports (the mask size and shift of red, green and blue) rather than assuming `0x00RRGGBB`. It is very common, but not guaranteed.
+
+## Text on a framebuffer
+
+There is no text mode here: characters are pictures you draw yourself. The simplest font format is a **bitmap font**, where each glyph is a grid of bits, one per pixel. The PC Screen Font (PSF) format used by the Linux console is a popular choice because it is easy to parse and many free fonts exist. Draw a glyph by testing each bit and plotting a foreground or background pixel.
+
+## Double buffering
+
+Video memory is often slow to read and is shown while you draw. Drawing a whole scene straight into it causes **flicker** (half-drawn frames) and **tearing** (the top of the screen from one frame, the bottom from the next).
+
+<Diagram
+  caption="Draw into a back buffer in normal RAM, then copy only what changed to the real framebuffer in one pass."
+  chart={`flowchart LR
+  D["Drawing code"] --> B["Back buffer<br/>(RAM from the heap)"]
+  B -->|"copy dirty rows"| F["Front buffer<br/>(framebuffer)"]
+  F --> S["Screen"]`}
+/>
+
+Allocate a back buffer of `pitch × height` bytes from your [kernel heap](/learn/kernel-heap), draw everything there, and copy it to the framebuffer when a frame is finished. Track a **dirty rectangle** so you copy only the area that changed: a blinking cursor should not cost a full-screen copy.
+
+<Callout type="note" title="Mapping the framebuffer">
+Mapping the framebuffer as write-combining (with the PAT on x86) lets the CPU batch writes to it, which can make the final copy several times faster than an uncached mapping.
+</Callout>
+
+## Windows and compositing
+
+Once user programs want to draw, giving each one direct access to the framebuffer is a bad idea: they would draw over each other. A **compositor** fixes that:
+
+<Steps>
+Each program gets its own **surface**: a buffer of pixels, shared with the compositor through memory mapped into both address spaces.
+
+The program draws into its surface and tells the compositor which area changed.
+
+The compositor draws all surfaces into the back buffer, from back to front, at their window positions, then adds the mouse cursor on top.
+
+It copies the dirty area to the screen and sends input events (keys, mouse clicks) to the program whose window has focus.
+</Steps>
+
+This is the design used by modern desktops, and a compositor can run as an ordinary user program that owns the framebuffer.
+
+## What about the GPU?
+
+The framebuffer gives you one fixed resolution and no hardware acceleration: the CPU does all the drawing. Modern GPUs can do far more, but each vendor's hardware is complex, often poorly documented, and their open drivers are hundreds of thousands of lines. Writing one is a long project, not a first step.
+
+In a virtual machine, **virtio-gpu** (`-device virtio-gpu-pci`) is the friendly middle ground: a documented interface that lets you change resolution and tell the host which areas to update. Bochs/QEMU's **BGA** display device (`-vga std`) is even simpler and lets you choose a mode by writing a few I/O ports.
+
+<PracticalExample title="A moving window">
+Fill the back buffer with a background colour, draw a 300 × 200 "window" rectangle with a title bar and a line of text, then move it 2 pixels to the right on every timer tick. Mark the old and new positions dirty and copy only those. If it moves smoothly without flicker, your double buffering works; watch how much slower it gets if you copy the whole screen each tick instead.
+</PracticalExample>
+
+<Callout type="remember">
+A framebuffer is memory you draw into, indexed with the pitch. Draw into a back buffer, copy dirty areas, and let a compositor share the screen between programs. Leave GPU drivers until much later.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Use the pitch, and the reported pixel format, when writing pixels.
+- Text on a framebuffer means drawing glyphs from a bitmap font such as PSF.
+- Double buffering and dirty rectangles remove flicker and save time.
+- A compositor gives each program a surface and combines them into the final image.
+- Real GPU drivers are large; virtio-gpu and BGA are the practical options in a VM.
+
+**Stage milestone:** bring up a second CPU core and schedule work on it. You have now walked the whole path, from a single instruction to a multicore OS with files, networking and graphics. Pick a stage and go deeper: the [reference](/reference) section is there for the details.
+</Summary>

@@ -25,6 +25,8 @@ test('fetch-decode-execute model steps through the program', async ({ page }) =>
 
 test('search finds a reference page', async ({ page }) => {
   await page.goto('/')
+  // Wait for the app to render so the shortcut listener is attached.
+  await expect(page.getByRole('button', { name: 'Search the documentation' })).toBeVisible()
   await page.keyboard.press('Control+k')
   await page.getByPlaceholder(/search lessons/i).fill('page fault')
   await page.keyboard.press('Enter')
@@ -45,5 +47,5 @@ test('marking a lesson complete updates progress', async ({ page }) => {
   await page.goto('/learn/getting-started')
   await page.getByRole('button', { name: 'Mark lesson as complete' }).click()
   await page.goto('/learn')
-  await expect(page.getByText('1 of 6 lessons completed')).toBeVisible()
+  await expect(page.getByText(/^1 of \d+ lessons completed$/)).toBeVisible()
 })

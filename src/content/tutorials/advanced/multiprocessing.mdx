@@ -1,0 +1,178 @@
+---
+title: Multiprocessing
+description: Wake the other CPU cores, give each one its own data, and keep them from trampling each other with locks, IPIs and TLB shootdowns.
+type: tutorial
+difficulty: expert
+category: advanced-systems
+order: 1
+estimatedTime: 30
+architecture: x86-64
+prerequisites:
+  - scheduling
+  - interrupt-controllers
+related:
+  - booting-with-limine
+  - virtual-memory-manager
+sources:
+  - title: OSDev Wiki – Symmetric Multiprocessing
+    url: https://wiki.osdev.org/Symmetric_Multiprocessing
+  - title: OSDev Wiki – Spinlock
+    url: https://wiki.osdev.org/Spinlock
+  - title: Limine boot protocol (MP feature)
+    url: https://codeberg.org/Limine/limine-protocol
+---
+
+<LearningObjectives>
+- Explain the difference between the bootstrap processor and application processors.
+- Start the other cores with Limine's MP request.
+- Keep per-CPU data behind the GS base register.
+- Protect shared data with spinlocks, and tell other cores about changes with IPIs.
+</LearningObjectives>
+
+## What is multiprocessing?
+
+Almost every modern machine has several CPU cores. They share the same RAM and devices, but each runs its own instruction stream with its own registers. **Symmetric multiprocessing** (SMP) means every core is equal: any core can run the kernel, take interrupts and run any thread.
+
+Until now your kernel has used one core. The others sat asleep. This lesson wakes them, and that changes one assumption everywhere: **two pieces of kernel code can now run at exactly the same time**.
+
+## How does it work?
+
+At power-on, the firmware picks one core, the **bootstrap processor** (BSP), to run the boot code. The rest, the **application processors** (APs), wait. On x86 the traditional way to start them is a sequence of INIT and STARTUP inter-processor interrupts through the local APIC, with a small 16-bit trampoline below 1 MiB. Limine does that work for you.
+
+<Diagram
+  caption="The BSP boots the kernel, then sends each AP to an entry function. Every core then runs its own scheduler loop."
+  chart={`sequenceDiagram
+  participant BSP
+  participant AP1 as AP 1
+  participant AP2 as AP 2
+  Note over BSP: kernel_main: GDT, IDT, memory
+  BSP->>AP1: write goto_address
+  BSP->>AP2: write goto_address
+  AP1->>AP1: load GDT, IDT, page tables, LAPIC
+  AP2->>AP2: load GDT, IDT, page tables, LAPIC
+  AP1-->>BSP: set "online" flag
+  AP2-->>BSP: set "online" flag
+  Note over BSP,AP2: every core enters the scheduler`}
+/>
+
+### Starting cores with Limine
+
+Ask for the MP response alongside your other requests. Each CPU entry has a `lapic_id`, a `goto_address` and an `extra_argument`. Limine parks each AP in a loop watching `goto_address`; an atomic write of a function pointer sends it on its way, on a stack of at least 64 KiB (or the size set by the stack size request), with its CPU entry in `rdi`. Fill in `extra_argument` first: the AP may start the instant `goto_address` changes.
+
+```c
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request = {
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0,
+};
+
+static void ap_entry(struct limine_mp_info *info);
+
+void smp_init(void) {
+    struct limine_mp_response *mp = mp_request.response;
+    if (!mp) return;                                    /* single core */
+    for (uint64_t i = 0; i < mp->cpu_count; i++) {
+        struct limine_mp_info *cpu = mp->cpus[i];
+        if (cpu->lapic_id == mp->bsp_lapic_id) continue;
+        cpu->extra_argument = (uint64_t)percpu_alloc(i);
+        __atomic_store_n(&cpu->goto_address, ap_entry, __ATOMIC_SEQ_CST);
+    }
+}
+
+static void ap_entry(struct limine_mp_info *info) {
+    struct percpu *me = (struct percpu *)info->extra_argument;
+    gdt_load_for_cpu(me);          /* each core needs its own TSS */
+    idt_load();                    /* the IDT itself can be shared */
+    vmm_switch(kernel_address_space);
+    wrmsr(MSR_GS_BASE, (uint64_t)me);
+    lapic_init();
+    lapic_timer_start(me);
+    __atomic_add_fetch(&cpus_online, 1, __ATOMIC_SEQ_CST);
+    scheduler_loop();              /* never returns */
+}
+```
+
+<Callout type="warning" title="One TSS per core">
+The TSS holds the stack the CPU switches to on an interrupt from user mode. Two cores sharing one TSS would share one interrupt stack, and corrupt it. Give every core its own TSS, and its own GDT entry for it.
+</Callout>
+
+### Per-CPU data
+
+Each core needs to know "which thread am I running?" and "where is my run queue?". A global variable cannot answer that, because every core sees the same globals. On x86-64 the usual trick is to point the **GS base** register at a per-CPU structure, then read fields with a `gs:` prefix:
+
+```c
+struct percpu {
+    struct percpu *self;           /* lets C code get a normal pointer */
+    struct thread *current;
+    uint32_t cpu_index;
+    uint32_t lapic_id;
+    struct run_queue rq;
+    struct tss tss;
+};
+
+static inline struct percpu *this_cpu(void) {
+    struct percpu *p;
+    __asm__ volatile ("mov %%gs:0, %0" : "=r"(p));
+    return p;
+}
+```
+
+When the CPU enters the kernel from user mode, GS still holds the user's value. The `swapgs` instruction swaps it with the kernel value kept in the `KERNEL_GS_BASE` MSR; your syscall and interrupt entry stubs must run it exactly once on the way in and once on the way out, and only when the interrupted code was in user mode.
+
+### Locks
+
+Disabling interrupts was enough to protect data on one core. It is not enough now: the other core does not care about your interrupt flag. A **spinlock** uses an atomic instruction so that only one core can hold it:
+
+```c
+struct spinlock { volatile uint32_t locked; };
+
+static inline uint64_t spin_lock_irqsave(struct spinlock *l) {
+    uint64_t flags = irq_save();               /* no interrupts while held */
+    while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&l->locked, __ATOMIC_RELAXED))
+            __builtin_ia32_pause();            /* be kind to the other core */
+    return flags;
+}
+
+static inline void spin_unlock_irqrestore(struct spinlock *l, uint64_t flags) {
+    __atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE);
+    irq_restore(flags);
+}
+```
+
+Interrupts stay off while the lock is held: if an interrupt handler on the same core tried to take the same lock, it would spin forever waiting for code that cannot run.
+
+<Callout type="danger" title="Deadlock">
+If core A holds lock 1 and wants lock 2, while core B holds lock 2 and wants lock 1, both spin forever. Pick a fixed order for your locks and always take them in that order.
+</Callout>
+
+### Inter-processor interrupts and TLB shootdowns
+
+An **IPI** is an interrupt one core sends to another through its local APIC. You need them for:
+
+- **Rescheduling:** wake an idle core when a thread becomes ready on its run queue.
+- **TLB shootdown:** when you unmap or change a page that other cores might have cached in their <Term id="tlb">TLB</Term>, each of them must run `invlpg` too. Send an IPI, have each handler flush the address and acknowledge, and wait for all the acknowledgements before you reuse the frame.
+- **Panic:** stop every other core so the screen shows one clear error.
+
+<PracticalExample title="Prove both cores run">
+Give each core its own counter in its `percpu` structure, incremented in its timer interrupt. Print all of them once a second from the BSP. If every counter rises, every core is taking interrupts. Then create eight busy threads that each print their CPU index: they should spread across all cores, which is this stage's milestone.
+
+```bash
+qemu-system-x86_64 -smp 4 -cdrom os.iso -serial stdio
+```
+</PracticalExample>
+
+<Callout type="remember">
+SMP means kernel code really runs in parallel. Give each core its own stack, TSS and per-CPU block; protect shared data with spinlocks taken with interrupts off; use IPIs to tell other cores to reschedule or flush their TLBs.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The BSP boots; Limine starts the APs when you write a `goto_address`.
+- Per-CPU data lives behind the GS base, swapped with `swapgs` on entry from user mode.
+- Spinlocks use atomic exchange; take them with interrupts disabled and in a fixed order.
+- IPIs carry reschedule requests, TLB shootdowns and panics between cores.
+
+**Next:** [Security](/learn/security).
+</Summary>

@@ -1,0 +1,119 @@
+---
+title: Kernel security
+description: The hardware features and habits that stop a buggy or hostile program from taking over the kernel.
+type: tutorial
+difficulty: expert
+category: advanced-systems
+order: 2
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - user-mode-and-system-calls
+  - virtual-memory-manager
+related:
+  - multiprocessing
+  - loading-programs
+sources:
+  - title: OSDev Wiki – Security
+    url: https://wiki.osdev.org/Security
+  - title: OSDev Wiki – Paging (NX bit)
+    url: https://wiki.osdev.org/Paging
+  - title: Linux kernel documentation – Speculation
+    url: https://docs.kernel.org/admin-guide/hw-vuln/index.html
+---
+
+<LearningObjectives>
+- Explain why the system call boundary is where most kernel security lives.
+- Check user pointers before the kernel touches them.
+- Turn on NX, W^X, SMEP and SMAP, and say what each one stops.
+- Name the further defences real kernels add: KASLR, stack canaries and speculation mitigations.
+</LearningObjectives>
+
+## What is kernel security?
+
+The kernel is the one program that can do anything. Everything else is protected only because the kernel enforces the rules. So the question is simple: **can a user program make the kernel do something it should not?** If it can, every other protection is gone.
+
+Most of the answer is not exotic. It is careful checking at the boundary, plus a handful of CPU features that turn whole classes of bugs into a clean crash instead of a takeover.
+
+## Rule one: never trust user input
+
+Every argument to a system call comes from a program that may be buggy or hostile. The most important case is a pointer:
+
+```c
+#define USER_TOP 0x0000800000000000ull     /* end of the lower half */
+
+static bool user_range_ok(const void *ptr, uint64_t len) {
+    uint64_t start = (uint64_t)ptr;
+    uint64_t end;
+    if (__builtin_add_overflow(start, len, &end)) return false;   /* wraps around */
+    return end <= USER_TOP;
+}
+```
+
+Without this check, `read(fd, (void *)0xffffffff80001000, 4096)` would let a program overwrite the kernel's own code. The range check is not the end of it: the pages might still be unmapped, so copy with a routine whose page faults are caught and turned into an `EFAULT` error, rather than a kernel panic.
+
+<Callout type="warning" title="Check once, use once">
+Copy user data into kernel memory, then check the copy. If you check a value in user memory and read it again later, another thread of that program can change it in between. This is called a TOCTOU (time-of-check to time-of-use) bug.
+</Callout>
+
+## Hardware protections
+
+| Feature | Turn it on with | What it stops |
+| --- | --- | --- |
+| **NX** (no-execute) | `EFER.NXE`, then bit 63 in page table entries | Running code from pages meant for data, such as the stack or heap |
+| **W^X** | A policy: never map a page writable and executable at once | Writing new code into memory and then jumping to it |
+| **SMEP** | `CR4` bit 20 | The kernel running code from a user page, a classic way to turn a kernel bug into an exploit |
+| **SMAP** | `CR4` bit 21; `stac` / `clac` around deliberate user copies | The kernel reading or writing user memory by accident |
+| **Write-protect** | `CR0.WP` | The kernel writing to read-only pages, such as its own code |
+
+Check `cpuid` before setting each bit: setting a CR4 bit the CPU does not support raises a #GP.
+
+```c
+void security_init(void) {
+    uint32_t a, b, c, d;
+    cpuid(7, 0, &a, &b, &c, &d);
+    uint64_t cr4 = read_cr4();
+    if (b & (1u << 7))  cr4 |= 1ull << 20;   /* SMEP */
+    if (b & (1u << 20)) cr4 |= 1ull << 21;   /* SMAP */
+    write_cr4(cr4);
+    write_cr0(read_cr0() | (1ull << 16));    /* WP */
+}
+```
+
+With SMAP on, your `copy_from_user` must execute `stac` before touching user memory and `clac` straight after. Everywhere else, an accidental user access now faults, which is exactly what you want.
+
+## Further defences
+
+- **KASLR** (kernel address space layout randomisation): load the kernel at a different address each boot, so an attacker cannot hard-code addresses. Limine can do this for a relocatable (PIE) kernel.
+- **Stack canaries:** compile with `-fstack-protector-strong`; the compiler puts a secret value before the return address and checks it before returning. You provide `__stack_chk_guard` and `__stack_chk_fail`.
+- **Guard pages:** leave an unmapped page below each kernel stack, so an overflow faults instead of silently corrupting the neighbour.
+- **Speculative execution attacks** (Spectre, Meltdown and their relatives): the CPU runs instructions ahead of time and leaves traces in the cache. Mitigations include separate page tables for user and kernel (KPTI) and barriers at bounds checks. These are deep topics; read the Linux documentation in the sources when you get there.
+
+<PracticalExample title="Test your own boundary">
+Write a user program that tries each attack and check that each one fails cleanly:
+
+<Steps>
+Call `write(1, (void *)0xffffffff80000000, 16)`: it must return an error, not print kernel memory.
+
+Call `read(0, (void *)0xffffffff80000000, 16)`: it must return an error, not overwrite the kernel.
+
+Jump to an address on your stack: with NX, the program gets a page fault and is killed.
+
+Pass a length of `0xffffffffffffffff`: the overflow check must reject it.
+</Steps>
+</PracticalExample>
+
+<Callout type="remember">
+Security starts at the system call boundary: copy, then check, every value a program gives you. NX, SMEP, SMAP and WP make the hardware catch the bugs you miss.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- User pointers must be range-checked, with overflow checks, and copied with fault handling.
+- Check the copy, not the original, to avoid TOCTOU bugs.
+- NX and W^X stop running data; SMEP and SMAP stop the kernel touching user pages by accident.
+- KASLR, stack canaries, guard pages and speculation mitigations add further layers.
+
+**Next:** [Networking](/learn/networking).
+</Summary>
