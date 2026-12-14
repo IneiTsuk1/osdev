@@ -1,0 +1,332 @@
+---
+title: "Step 4: Draw text on the screen"
+description: Turn the framebuffer into a text console with a bitmap font, a cursor, line wrapping and scrolling, and send every kprintf message to it.
+type: guide
+difficulty: beginner
+category: first-boot
+order: 4
+estimatedTime: 30
+architecture: x86-64
+prerequisites:
+  - print-to-serial
+related:
+  - basic-output
+  - graphics
+sources:
+  - title: OSDev Wiki – Drawing In a Linear Framebuffer
+    url: https://wiki.osdev.org/Drawing_In_a_Linear_Framebuffer
+  - title: font8x8 by Daniel Hepper (public domain)
+    url: https://github.com/dhepper/font8x8
+---
+
+<LearningObjectives title="In this step you will">
+- Add a bitmap font to your kernel.
+- Draw characters pixel by pixel on the framebuffer.
+- Keep track of a cursor, wrap long lines and scroll the screen.
+- Make every `kprintf` message appear on the screen as well as the serial port.
+</LearningObjectives>
+
+## Text is just pictures
+
+There is no "text mode" on a modern framebuffer. The screen is a grid of pixels, and a letter is a small picture you draw yourself. A **bitmap font** stores each character as a grid of bits: 1 means "draw a pixel here", 0 means "leave the background".
+
+This guide uses an 8 by 8 pixel font. Each character is 8 bytes, one per row, and in each byte the lowest bit is the leftmost pixel. Here is the letter A:
+
+```text
+0x0C  0 0 1 1 0 0 0 0   ..XX....
+0x1E  0 1 1 1 1 0 0 0   .XXXX...
+0x33  1 1 0 0 1 1 0 0   XX..XX..
+0x33  1 1 0 0 1 1 0 0   XX..XX..
+0x3F  1 1 1 1 1 1 0 0   XXXXXX..
+0x33  1 1 0 0 1 1 0 0   XX..XX..
+0x33  1 1 0 0 1 1 0 0   XX..XX..
+0x00  0 0 0 0 0 0 0 0   ........
+```
+
+The bits are written lowest first here, so `0x0C` (binary `00001100`) reads as `00110000`: pixels 2 and 3 are on.
+
+8 pixels is tiny on a modern screen, so the console draws every font pixel as a 2 by 2 square. Each character takes 16 by 16 pixels: on a 1280 by 800 screen that is 80 columns and 50 rows of text.
+
+## Download the font
+
+```bash
+curl -L -o src/font8x8_basic.h https://raw.githubusercontent.com/dhepper/font8x8/master/font8x8_basic.h
+```
+
+<CodeInfo>
+<What>
+Saves `font8x8_basic.h` in `src`. It contains one array, `font8x8_basic[128][8]`: 8 bytes for each of the 128 ASCII characters.
+</What>
+<Why>
+Designing 95 characters by hand takes a long time. This font is in the public domain, so you can use it in your OS freely, and it is plain C, so there is nothing to convert or load. The header *defines* the array rather than only declaring it, so include it in exactly one `.c` file (the console), or the linker will complain that it is defined twice.
+</Why>
+</CodeInfo>
+
+## The console: src/console.h and src/console.c
+
+```c title="src/console.h"
+#pragma once
+#include "limine.h"
+
+void console_init(struct limine_framebuffer *fb);
+void console_putc(char c);
+void console_clear(void);
+```
+
+```c title="src/console.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include "console.h"
+#include "string.h"
+#include "font8x8_basic.h"
+
+/* Each character in the font is 8 x 8 pixels. We draw every font pixel
+   as a SCALE x SCALE square, so characters are big enough to read. */
+#define SCALE   2
+#define CHAR_W  (8 * SCALE)
+#define CHAR_H  (8 * SCALE)
+
+#define FOREGROUND 0x00E5E7EB   /* light grey */
+#define BACKGROUND 0x001E3A8A   /* dark blue  */
+
+static struct limine_framebuffer *screen;
+static uint64_t columns, rows;      /* how many characters fit         */
+static uint64_t cursor_x, cursor_y; /* where the next character goes   */
+static bool ready = false;
+
+/* Address of the first pixel of row y. */
+static uint32_t *pixel_row(uint64_t y) {
+    return (uint32_t *)((uint8_t *)screen->address + y * screen->pitch);
+}
+
+static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t colour) {
+    for (uint64_t row = y; row < y + h; row++) {
+        uint32_t *line = pixel_row(row);
+        for (uint64_t col = x; col < x + w; col++) line[col] = colour;
+    }
+}
+
+/* Draw character c in the text cell at (cx, cy). */
+static void draw_char(char c, uint64_t cx, uint64_t cy) {
+    const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)c & 0x7F];
+    for (int gy = 0; gy < 8; gy++) {
+        for (int gx = 0; gx < 8; gx++) {
+            /* Bit 0 of each byte is the leftmost pixel of that row. */
+            bool on = (glyph[gy] >> gx) & 1;
+            fill_rect(cx * CHAR_W + gx * SCALE, cy * CHAR_H + gy * SCALE,
+                      SCALE, SCALE, on ? FOREGROUND : BACKGROUND);
+        }
+    }
+}
+
+/* Move every line of text up by one and clear the bottom line. */
+static void scroll(void) {
+    uint64_t line_bytes = CHAR_H * screen->pitch;
+    memmove(pixel_row(0), pixel_row(CHAR_H), (rows - 1) * line_bytes);
+    fill_rect(0, (rows - 1) * CHAR_H, columns * CHAR_W, CHAR_H, BACKGROUND);
+}
+
+static void new_line(void) {
+    cursor_x = 0;
+    if (cursor_y + 1 < rows) {
+        cursor_y++;
+    } else {
+        scroll();
+    }
+}
+
+void console_clear(void) {
+    fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
+    cursor_x = cursor_y = 0;
+}
+
+void console_init(struct limine_framebuffer *fb) {
+    /* We only know how to draw 32-bit pixels. */
+    if (fb->bpp != 32) return;
+    screen = fb;
+    columns = fb->width / CHAR_W;
+    rows = fb->height / CHAR_H;
+    ready = true;
+    console_clear();
+}
+
+void console_putc(char c) {
+    if (!ready) return;
+    switch (c) {
+    case '\n':
+        new_line();
+        return;
+    case '\r':
+        cursor_x = 0;
+        return;
+    case '\t':
+        do console_putc(' '); while (cursor_x % 4 != 0);
+        return;
+    }
+    draw_char(c, cursor_x, cursor_y);
+    if (++cursor_x == columns) new_line();
+}
+```
+
+<CodeInfo>
+<What>
+The console keeps a **cursor**: the column and row where the next character goes.
+
+- `console_init` remembers the framebuffer, works out how many columns and rows fit, and clears the screen.
+- `console_putc` draws one character at the cursor and moves the cursor right. `\n` moves to the start of the next line, `\r` to the start of this line, and `\t` adds spaces up to the next multiple of 4.
+- When the cursor passes the last column, `new_line` wraps to the next line. When it passes the last row, `scroll` moves all the text up one line and clears the bottom line.
+- `draw_char` looks up the character's 8 bytes, tests each bit, and paints a `SCALE` by `SCALE` square in the text or background colour.
+</What>
+<Why>
+- **`pixel_row`** finds a row using the pitch, for the same reason as in step 2: rows may be padded.
+- **Drawing the background too**: `draw_char` paints every pixel of the cell, not only the "on" ones, so a new character fully replaces whatever was there before.
+- **Scrolling with `memmove`**: the text block moves up by one line of characters (`CHAR_H` pixel rows). The source and destination overlap, so `memmove` is needed rather than `memcpy`.
+- **`ready`**: until `console_init` has run, `console_putc` does nothing. That makes it safe for `kprintf` to call it at any time, even before the screen is set up, or on a machine whose screen is not 32 bits per pixel.
+- **`& 0x7F`** keeps the index inside the 128-entry font even if a byte above 127 is printed.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['basic-output', 'graphics']} />
+
+## Send kprintf to the screen: src/print.c
+
+Only two lines change in `print.c`: include the console, and call `console_putc` from `put_char`.
+
+```c title="src/print.c (top of the file)"
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+
+/* Every character the kernel prints goes through here. */
+static void put_char(char c) {
+    serial_putc(c);
+    console_putc(c);
+}
+```
+
+<CodeInfo>
+<What>
+Every character `kprintf` prints now goes to both the serial port and the screen.
+</What>
+<Why>
+Because step 3 sent all output through one function, adding a second destination is a one-line change, and no other code needs to know the screen exists. Keeping the serial copy means you still have a log if the screen code breaks.
+</Why>
+</CodeInfo>
+
+## Use it: src/main.c
+
+```c title="src/main.c"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "limine.h"
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+
+/* ---- Requests to the bootloader ---------------------------------------- */
+
+/* Which version of the Limine protocol we speak. */
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
+
+/* Ask Limine for a framebuffer: memory we can draw pixels into. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Markers so Limine can find all our requests quickly. */
+__attribute__((used, section(".limine_requests_start")))
+static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
+
+/* ---- Helpers ------------------------------------------------------------ */
+
+/* Stop the CPU forever. "hlt" sleeps until an interrupt; the loop sends it
+   back to sleep if one ever arrives. */
+static void halt(void) {
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
+/* ---- Entry point -------------------------------------------------------- */
+
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+The blue-painting loop is gone: `console_init` now clears the screen to the console's background colour. `kmain` then prints a welcome message, the screen size and the text size.
+</What>
+<Why>
+`console_init` comes before the screen messages, but the two early `kprintf` calls still run before it. They go only to the serial port, because the console is not ready yet. That is the `ready` flag doing its job.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+```bash
+make run
+```
+
+<Checkpoint>
+The QEMU window shows white text on dark blue:
+
+```text
+Welcome to My OS!
+
+Screen: 1280 x 800 pixels
+Text:   80 columns x 50 rows
+```
+
+The terminal shows the same lines, plus the two from before the console started.
+
+**Try it:** print 100 numbered lines in a loop and watch the screen scroll. Then print a line longer than 80 characters and check that it wraps.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"duplicate symbol: font8x8_basic"**: the font header is included in more than one `.c` file. Only `console.c` should include it.
+- **Text appears slanted or stretched**: a row is being found with `width * 4` instead of `pitch`.
+- **Characters look mirrored**: the bit test must be `(glyph[gy] >> gx) & 1`, because bit 0 is the leftmost pixel in this font.
+- **Nothing on screen, but the terminal works**: check that `console_init(fb)` is called, and that the framebuffer is 32 bits per pixel (the step 3 output tells you).
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A framebuffer console draws every character as a small picture from a bitmap font.
+- A cursor, line wrapping and scrolling turn single characters into a usable text screen.
+- Sending all output through one function let you add the screen without changing any callers.
+
+**Part 1 complete:** your kernel boots and talks to you. **Next:** [Step 5: Load your own GDT](/build/load-your-own-gdt).
+</Summary>

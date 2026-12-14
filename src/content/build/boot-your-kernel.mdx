@@ -1,0 +1,348 @@
+---
+title: "Step 2: Boot your kernel"
+description: Write the smallest kernel that boots, a linker script that places it in memory, and a Makefile that builds a bootable image and runs it in QEMU.
+type: guide
+difficulty: beginner
+category: first-boot
+order: 2
+estimatedTime: 35
+architecture: x86-64
+prerequisites:
+  - setup-your-tools
+related:
+  - booting-with-limine
+  - linkers-and-linker-scripts
+  - c-and-assembly-for-kernels
+sources:
+  - title: Limine boot protocol specification
+    url: https://github.com/Limine-Bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+  - title: Limine C template
+    url: https://github.com/Limine-Bootloader/limine-c-template
+  - title: OSDev Wiki – Limine Bare Bones
+    url: https://wiki.osdev.org/Limine_Bare_Bones
+---
+
+<LearningObjectives title="In this step you will">
+- Write `kmain`, the first function of your kernel, and ask Limine for a framebuffer.
+- Write a linker script that tells the linker where your kernel lives in memory.
+- Write a Makefile that compiles, links, builds a bootable CD image and starts QEMU.
+- Boot your own code and paint the screen blue.
+</LearningObjectives>
+
+## The plan
+
+You will create four files:
+
+```text
+myos/
+├── Makefile        how to build and run everything
+├── limine.conf     the boot menu
+├── linker.ld       where each part of the kernel goes in memory
+└── src/
+    ├── limine.h    (downloaded in step 1)
+    └── main.c      your kernel
+```
+
+There is no `main()` and no `printf` in a kernel: nothing exists yet that could provide them. Your kernel starts at a function you choose, which this guide calls `kmain`, and the only way to show that it is running is to change something you can see. You will paint every pixel of the screen.
+
+## The kernel: src/main.c
+
+```c title="src/main.c"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "limine.h"
+
+/* ---- Requests to the bootloader ---------------------------------------- */
+
+/* Which version of the Limine protocol we speak. */
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
+
+/* Ask Limine for a framebuffer: memory we can draw pixels into. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Markers so Limine can find all our requests quickly. */
+__attribute__((used, section(".limine_requests_start")))
+static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
+
+/* ---- Helpers ------------------------------------------------------------ */
+
+/* Stop the CPU forever. "hlt" sleeps until an interrupt; the loop sends it
+   back to sleep if one ever arrives. */
+static void halt(void) {
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
+/* ---- Entry point -------------------------------------------------------- */
+
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+
+    /* Paint every pixel dark blue. Each pixel is 4 bytes, and each row
+       is fb->pitch bytes long. */
+    for (uint64_t y = 0; y < fb->height; y++) {
+        uint32_t *row = (uint32_t *)((uint8_t *)fb->address + y * fb->pitch);
+        for (uint64_t x = 0; x < fb->width; x++) {
+            row[x] = 0x001E3A8A;
+        }
+    }
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+This file does four things:
+
+1. **Requests.** The `static volatile` structures near the top are messages to Limine. `limine_base_revision` says which version of the Limine protocol you understand, and `framebuffer_request` asks for a **framebuffer**: an area of memory where every 4 bytes are one pixel on the screen. Before your kernel runs, Limine finds these requests and fills in their `response` field.
+2. **`halt()`** stops the CPU. A kernel must never return from `kmain`, because there is nothing to return to.
+3. **Safety checks.** `kmain` checks that Limine understood your base revision and actually gave you a framebuffer. If not, it halts rather than writing to a bad address.
+4. **Drawing.** Two loops visit every pixel and write the colour `0x001E3A8A`, a dark blue. Colours are `0x00RRGGBB`: red `1E`, green `3A`, blue `8A`.
+</What>
+<Why>
+- `__attribute__((used, section(".limine_requests")))` stops the compiler deleting the requests (nothing in your code reads them before Limine writes to them), and puts them in a section that the linker script keeps together, so Limine finds them quickly. `volatile` tells the compiler that something outside your code (Limine) changes these values.
+- The start and end markers let Limine scan only between them instead of the whole kernel.
+- `hlt` puts the CPU to sleep until an interrupt arrives. Interrupts are switched off when Limine starts your kernel, so in practice it sleeps forever. The `for (;;)` loop is a safety net in case it ever wakes.
+- Rows are found with `fb->pitch`, the number of **bytes** in each row, not `width * 4`. Graphics hardware often pads each row, so using the width would make the picture slant.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['booting-with-limine', 'basic-output']} />
+
+## The linker script: linker.ld
+
+Compiling turns each `.c` file into an **object file**. The linker then joins them into one kernel. On a normal OS the linker knows where programs are loaded. Here, nothing decides that except you, and the linker script is how you say it.
+
+```text title="linker.ld"
+/* Build a 64-bit x86 ELF file that starts running at kmain. */
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(kmain)
+
+/* One program header per kind of memory, so Limine can map each with the
+   right permissions. FLAGS: 4 = read, 2 = write, 1 = execute. */
+PHDRS
+{
+    limine_requests PT_LOAD FLAGS(6);  /* read + write */
+    text            PT_LOAD FLAGS(5);  /* read + execute */
+    rodata          PT_LOAD FLAGS(4);  /* read only */
+    data            PT_LOAD FLAGS(6);  /* read + write */
+}
+
+SECTIONS
+{
+    /* The kernel lives in the top 2 GiB of the address space. */
+    . = 0xffffffff80000000;
+
+    .limine_requests : {
+        KEEP(*(.limine_requests_start))
+        KEEP(*(.limine_requests))
+        KEEP(*(.limine_requests_end))
+    } :limine_requests
+
+    . = ALIGN(4096);
+    .text : {
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(4096);
+    .rodata : {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(4096);
+    .data : {
+        *(.data .data.*)
+    } :data
+
+    .bss : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- `ENTRY(kmain)` marks `kmain` as the place to start running. Limine reads this from the kernel file and jumps there.
+- `. = 0xffffffff80000000;` sets the address where the kernel begins.
+- The `SECTIONS` block lists the pieces of the kernel in order: the Limine requests, then **`.text`** (your code), **`.rodata`** (read-only data such as strings), **`.data`** (variables with a starting value) and **`.bss`** (variables that start at zero).
+- `PHDRS` groups those pieces into **program headers**, each with permissions: code can be run but not changed, constants can only be read, and data can be read and written.
+</What>
+<Why>
+- **Why that address?** `0xffffffff80000000` is the start of the top 2 GiB of the 64-bit address space. The Limine protocol requires kernels to live there, and keeping the kernel in the top 2 GiB lets the compiler use shorter, faster instructions (that is what `-mcmodel=kernel` in the Makefile means).
+- **Why `ALIGN(4096)`?** Memory permissions are set per 4 KiB **page**. Starting each kind of section on a new page means code and data never share a page, so each can get its own permissions.
+- `KEEP` stops the linker throwing the Limine requests away just because no code refers to them.
+- `/DISCARD/` drops sections a kernel does not need, such as the stack-unwinding tables used for C++ exceptions.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['linkers-and-linker-scripts', 'memory-fundamentals']} />
+
+## The boot menu: limine.conf
+
+```text title="limine.conf"
+# Wait 3 seconds on the boot menu, then boot the first entry.
+timeout: 3
+
+/My OS
+    protocol: limine
+    path: boot():/boot/kernel
+```
+
+<CodeInfo>
+<What>
+Limine reads this file when the PC starts. It shows a menu with one entry, "My OS", waits 3 seconds, then boots it. `protocol: limine` says the kernel speaks the Limine protocol, and `path: boot():/boot/kernel` says where to find the kernel file on the boot disk.
+</What>
+<Why>
+`boot():` means "the disk and partition Limine itself was loaded from", so the path works whether you boot from a CD image, a USB stick or a hard disk. The 3-second timeout gives you time to see the menu; set it to `0` later if it slows you down.
+</Why>
+</CodeInfo>
+
+## The build: Makefile
+
+```makefile title="Makefile"
+# ---- Tools ------------------------------------------------------------------
+CC     := clang
+LD     := ld.lld
+AS     := nasm
+
+# ---- Flags ------------------------------------------------------------------
+CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -g \
+          -Wall -Wextra \
+          -ffreestanding -fno-stack-protector -fno-stack-check \
+          -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone \
+          -mno-80387 -mno-mmx -mno-sse -mno-sse2
+LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T linker.ld
+ASFLAGS := -f elf64 -g -F dwarf
+
+# ---- Files ------------------------------------------------------------------
+SOURCES := $(wildcard src/*.c) $(wildcard src/*.asm)
+OBJECTS := $(patsubst src/%,build/%.o,$(SOURCES))
+
+.PHONY: all run debug clean
+all: myos.iso
+
+build/%.c.o: src/%.c $(wildcard src/*.h)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.asm.o: src/%.asm
+	@mkdir -p build
+	$(AS) $(ASFLAGS) $< -o $@
+
+build/kernel: $(OBJECTS) linker.ld
+	$(LD) $(LDFLAGS) $(OBJECTS) -o $@
+
+myos.iso: build/kernel limine.conf
+	rm -rf iso_root
+	mkdir -p iso_root/boot/limine iso_root/EFI/BOOT
+	cp build/kernel iso_root/boot/kernel
+	cp limine.conf limine-binary/limine-bios.sys limine-binary/limine-bios-cd.bin \
+	   limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
+	cp limine-binary/BOOTX64.EFI iso_root/EFI/BOOT/
+	xorriso -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin \
+	   -no-emul-boot -boot-load-size 4 -boot-info-table \
+	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+	   --protective-msdos-label iso_root -o $@
+	./limine-binary/limine bios-install $@
+	rm -rf iso_root
+
+QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot
+
+run: myos.iso
+	qemu-system-x86_64 $(QEMUFLAGS)
+
+debug: myos.iso
+	qemu-system-x86_64 $(QEMUFLAGS) -d int,cpu_reset -no-shutdown
+
+clean:
+	rm -rf build myos.iso iso_root
+```
+
+<Callout type="warning" title="Tabs, not spaces">
+In a Makefile, every command line under a rule must start with a **tab** character. If you type the Makefile yourself and your editor turns tabs into spaces, `make` stops with "missing separator". The copy button keeps the tabs.
+</Callout>
+
+<CodeInfo>
+<What>
+The Makefile describes how each file is made from others, and `make` runs only the steps that are needed:
+
+1. Every `src/*.c` file is compiled to `build/name.c.o`, and every `src/*.asm` file assembled to `build/name.asm.o`. You will add `.asm` files in step 6; the rule is ready for them.
+2. All object files are linked into `build/kernel` using `linker.ld`.
+3. `myos.iso` is built: the kernel, `limine.conf` and Limine's files are copied into a folder called `iso_root`, `xorriso` turns that folder into a CD image that can boot on both older BIOS PCs and newer UEFI PCs, and `limine bios-install` adds the BIOS boot code.
+4. `make run` starts QEMU with that image. `make debug` does the same but also logs every interrupt and CPU reset, which you will need when something goes wrong. `make clean` deletes everything that was built.
+</What>
+<Why>
+The compiler flags matter most. Each one switches off something that would break inside a kernel:
+
+- `--target=x86_64-unknown-none-elf`: build for 64-bit x86 with **no operating system**, producing ELF files.
+- `-ffreestanding`: there is no C library, and `main` is not special.
+- `-fno-stack-protector`, `-fno-stack-check`: these features call helper functions from a C library you do not have.
+- `-fno-pic -fno-pie -mcmodel=kernel`: build ordinary code that runs at the fixed address from the linker script.
+- `-mno-red-zone`: by default, functions may use 128 bytes *below* the stack pointer without reserving them. Once you have interrupts (step 6), an interrupt would write over that area. This flag forbids it.
+- `-mno-80387 -mno-mmx -mno-sse -mno-sse2`: stop the compiler using floating-point and vector registers. The kernel would have to save and restore them on every interrupt, and you have not set them up.
+
+On the linker side, `-nostdlib -static` means "no system libraries", and `-z max-page-size=0x1000` keeps the file's layout aligned to 4 KiB pages. `$(wildcard src/*.c)` finds your source files automatically, so you will not need to edit the Makefile when you add files.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['cross-compiler', 'emulators-and-debugging']} />
+
+## Build and run
+
+```bash
+make run
+```
+
+<Checkpoint>
+`make` prints the commands it runs, then a QEMU window opens. You should see:
+
+1. The Limine boot menu with one entry, **My OS**, counting down from 3.
+2. The whole window turning **dark blue**.
+
+That blue screen is your code running. Nothing else is happening: the CPU is halted. Close the QEMU window to stop it.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"missing separator"**: a command line in the Makefile starts with spaces instead of a tab.
+- **"limine.h: No such file or directory"**: `src/limine.h` is missing. Run the download command from step 1 again.
+- **QEMU keeps restarting or closes immediately**: the kernel crashed and the CPU reset. Run `make debug` and look at the last lines before `CPU Reset`: the [debugging lesson](/learn/emulators-and-debugging) explains how to read them.
+- **The menu appears but the screen stays black**: check the drawing loop and the colour, and that `halt()` comes *after* the loops.
+- **On macOS, clang says the target is unknown**: use Homebrew's clang instead: `make run CC=$(brew --prefix llvm)/bin/clang`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Limine finds your requests in the kernel, fills in the responses and jumps to `kmain`.
+- The linker script places the kernel in the top 2 GiB and gives code and data separate pages.
+- Kernel code is compiled with flags that remove everything that depends on an operating system.
+- `make run` builds a bootable image and starts it in QEMU.
+
+**Next:** [Step 3: Print messages over serial](/build/print-to-serial).
+</Summary>

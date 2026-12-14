@@ -56,6 +56,8 @@ Status as of the first release (v0.1.0). Ticked items are done.
 
 The whole learning path is written: 31 lessons across all eight stages, from Getting started to Graphics. Reference: Multiboot2, x86-64 paging.
 
+Build your own OS: steps 1 to 6 written and tested (tools, boot, serial, screen text, GDT, IDT). Next steps for the guide: Part 3 (physical memory manager, paging, heap) and Part 4 (interrupt controllers, timer, keyboard).
+
 Next, in order:
 1. Reference pages for each category (GDT/IDT layouts, APIC registers, PCI configuration space, ELF, USTAR, FAT32, ext2), so lessons can link to exact tables
 2. Architecture branches: ARM64 and RISC-V versions of the x86-64 lessons (boot, interrupts, paging, timers)

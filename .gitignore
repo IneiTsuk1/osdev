@@ -27,3 +27,10 @@ dist-ssr
 dist-preview
 test-results
 playwright-report
+
+# Build guide examples: downloaded and built files
+examples/**/limine-binary/
+examples/**/build/
+examples/**/*.iso
+examples/**/src/limine.h
+examples/**/src/font8x8_basic.h

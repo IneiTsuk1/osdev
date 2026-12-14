@@ -40,6 +40,8 @@ tests/unit, tests/e2e
 | `/` | Home |
 | `/learn` | Learning path overview |
 | `/learn/:slug` | Lesson |
+| `/build` | Build your own OS: overview of parts and steps |
+| `/build/:slug` | Build step |
 | `/reference` | Reference library |
 | `/reference/:slug` | Reference page |
 | `/glossary` | Glossary (`/glossary#id` jumps to a term) |

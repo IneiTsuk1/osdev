@@ -1,0 +1,195 @@
+---
+title: "Step 1: Set up your tools"
+description: Install the compiler, assembler, emulator and bootloader you need, and create the folder your OS will live in.
+type: guide
+difficulty: beginner
+category: first-boot
+order: 1
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - getting-started
+related:
+  - cross-compiler
+  - emulators-and-debugging
+sources:
+  - title: Limine bootloader
+    url: https://github.com/Limine-Bootloader/Limine
+  - title: OSDev Wiki – Limine Bare Bones
+    url: https://wiki.osdev.org/Limine_Bare_Bones
+  - title: Clang – Cross-compilation using Clang
+    url: https://clang.llvm.org/docs/CrossCompilation.html
+---
+
+<LearningObjectives title="In this step you will">
+- See what you are going to build over the whole guide.
+- Install every tool the guide uses, and check that each one works.
+- Create your project folder and download the Limine bootloader.
+</LearningObjectives>
+
+## What are we building?
+
+Over this guide you will write a small **kernel**: the core of an operating system, the program that runs directly on the hardware with nothing underneath it. It will be written in C, with a little assembly, and it will run on 64-bit x86 PCs (the kind of processor in most desktops and laptops).
+
+You will not need a spare computer. You will run your OS inside **QEMU**, a program that pretends to be a whole PC. If your kernel crashes, only the QEMU window is affected, and you can restart it in a second.
+
+Here is what happens every time you test your OS:
+
+<Diagram
+  caption="Your source code becomes a kernel file, which goes on a CD image together with the bootloader. QEMU boots that image like a real PC would."
+  chart={`flowchart LR
+  A["Your C and<br/>assembly files"] -->|"clang, nasm,<br/>ld.lld"| B["kernel<br/>(an ELF file)"]
+  B --> C["myos.iso<br/>(CD image)"]
+  L["Limine<br/>bootloader"] --> C
+  C -->|"qemu"| D["Virtual PC<br/>runs your OS"]`}
+/>
+
+By the end of step 6 your kernel will boot, print text on the screen and over a serial port, set up the CPU's own tables, and show a clear error screen when something goes wrong instead of silently rebooting.
+
+<LearnMore slugs={['getting-started', 'kernel-introduction']} title="New to this? Read these first" />
+
+## The tools
+
+| Tool | What it does for you |
+| --- | --- |
+| **clang** | The C compiler. It turns your `.c` files into machine code. Clang can produce code for a bare machine with no OS, which is exactly what a kernel needs. |
+| **ld.lld** | The linker. It joins all your compiled pieces into one kernel file and puts each part at the memory address you choose. |
+| **nasm** | The assembler. A few things a kernel does can only be written in assembly language, and nasm turns that into machine code. |
+| **make** | Runs the build. You type `make run` and it works out which files changed, rebuilds them and starts QEMU. |
+| **xorriso** | Creates the bootable CD image (an `.iso` file) that QEMU boots from. |
+| **qemu** | The emulator: a virtual PC that runs your OS. |
+| **git**, **curl** and a host C compiler | Used once, to download and build the Limine bootloader's install tool. |
+
+<Callout type="note" title="Why not the gcc that is already on my computer?">
+Your normal compiler is set up to build programs for *your* operating system. It assumes things that are not true inside a kernel, such as a C library being available. Clang can be told to build for "x86-64 with no operating system" with a single flag, which saves you building a special cross-compiler. The [cross-compiler lesson](/learn/cross-compiler) explains this in detail, including how to build a GCC cross-compiler if you prefer GCC.
+</Callout>
+
+## Install the tools
+
+Pick the commands for your system.
+
+**Ubuntu, Debian or Linux Mint**
+
+```bash
+sudo apt update
+sudo apt install build-essential clang lld nasm xorriso qemu-system-x86 git curl
+```
+
+**Fedora**
+
+```bash
+sudo dnf install gcc make clang lld nasm xorriso qemu-system-x86 git curl
+```
+
+**Arch Linux**
+
+```bash
+sudo pacman -S base-devel clang lld nasm xorriso qemu-desktop git curl
+```
+
+**macOS** (with [Homebrew](https://brew.sh) installed)
+
+```bash
+xcode-select --install
+brew install llvm lld nasm xorriso qemu
+```
+
+**Windows**: install WSL, the Windows Subsystem for Linux, which gives you an Ubuntu terminal inside Windows. Open PowerShell as administrator, run the command below, restart, then open "Ubuntu" from the Start menu and use the Ubuntu commands above. On Windows 11, QEMU windows open on your desktop as normal.
+
+```powershell
+wsl --install
+```
+
+<CodeInfo title="What these commands do">
+<What>
+They download and install each tool from your system's package manager: `apt` on Ubuntu and Debian, `dnf` on Fedora, `pacman` on Arch and `brew` on macOS. `build-essential`, `gcc` and `base-devel` give you an ordinary C compiler, which is only used to build Limine's small install tool for your own computer.
+</What>
+<Why>
+Package managers are the safest way to install tools: they pick versions that work with your system and keep them updated. The package names differ between systems, but they install the same programs.
+</Why>
+</CodeInfo>
+
+### Check that everything works
+
+Run each of these. Every one should print a version number. The exact numbers do not matter.
+
+```bash
+clang --version
+ld.lld --version
+nasm -v
+xorriso --version
+qemu-system-x86_64 --version
+make --version
+```
+
+If one prints "command not found", that tool did not install: run its install command again and read any error it prints.
+
+## Create the project
+
+Make a folder for your OS and go into it. Every command from now on runs inside this folder.
+
+```bash
+mkdir myos
+cd myos
+mkdir src
+```
+
+### Download the Limine bootloader
+
+When a PC starts, its firmware needs a **bootloader** to load your kernel into memory and start it. Writing a bootloader is a big project of its own, so this guide uses **Limine**, a modern bootloader that does that job well and hands your kernel useful information, such as where the screen's memory is.
+
+```bash
+curl -L https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz | tar -xz
+make -C limine-binary
+```
+
+<CodeInfo>
+<What>
+The first line downloads the latest Limine release and unpacks it into a folder called `limine-binary`. It contains the files that go on your boot image, such as `limine-bios.sys` and `BOOTX64.EFI`.
+
+The second line builds `limine-binary/limine`, a small tool that runs on *your* computer. You will use it to make the CD image bootable on PCs with an older BIOS.
+</What>
+<Why>
+`curl -L` follows the redirect from "latest" to the newest real release, and the `|` sends the download straight into `tar` so no leftover archive is saved. `make -C limine-binary` means "run make inside that folder"; Limine ships its tool as C source so it works on every system.
+</Why>
+</CodeInfo>
+
+### Download limine.h
+
+Your kernel talks to Limine through a set of C structures defined in one header file:
+
+```bash
+curl -L -o src/limine.h https://raw.githubusercontent.com/Limine-Bootloader/limine-protocol/trunk/include/limine.h
+```
+
+<CodeInfo>
+<What>
+Saves `limine.h` into your `src` folder. It defines the **requests** your kernel can make ("please give me a framebuffer", "please give me the memory map") and the **responses** Limine fills in.
+</What>
+<Why>
+The header is the official description of the Limine boot protocol, so using it instead of typing the structures yourself avoids mistakes. `-o` chooses where to save the file.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['boot-process', 'booting-with-limine']} />
+
+<Checkpoint>
+Run `ls` and `ls src`. You should see:
+
+```text
+limine-binary  src
+limine.h
+```
+
+and `limine-binary/limine` should exist. If it does, everything is ready for your first boot.
+</Checkpoint>
+
+## What have we learned?
+
+<Summary>
+- You will build a kernel in C for 64-bit x86, and test it in the QEMU emulator.
+- clang compiles, nasm assembles, ld.lld links, xorriso makes the boot image, make runs it all.
+- Limine is the bootloader: it loads your kernel and describes the machine to it.
+
+**Next:** [Step 2: Boot your kernel](/build/boot-your-kernel).
+</Summary>

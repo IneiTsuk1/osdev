@@ -60,9 +60,24 @@ No imports needed.
 | `<Diagram chart={`flowchart LR ...`} caption="..." />` | A Mermaid diagram |
 | `<Steps>` | Numbered process; each paragraph inside is one step |
 | `<LearningObjectives>`, `<PracticalExample title="...">`, `<Summary>` | Lesson structure blocks |
+| `<CodeInfo>` with `<What>` and `<Why>` inside | Build guide: the explanation panel directly under a code block (what the code is for, why it is written that way) |
+| `<LearnMore slugs={['gdt-and-tss']} title="..." />` | Build guide: cards linking to the lessons that explain an idea. Slugs are checked by `npm run validate` |
+| `<Checkpoint>` | Build guide: what the reader should see when the step works |
 | `<ComputingStack />`, `<FetchDecodeExecute />`, `<MemoryHierarchy />`, `<AddressTranslation />` | Interactive diagrams |
 
-Fenced code blocks are highlighted automatically; always give a language (`c`, `nasm`, `asm`, `bash`, `ld`).
+Fenced code blocks are highlighted automatically; always give a language (`c`, `nasm`, `asm`, `bash`, `makefile`, `text`). Add `title="src/main.c"` after the language to show a file name instead of the language.
+
+## Build guide steps
+
+Steps live in `src/content/build/` with `type: guide`, a `category` from `buildParts` in `src/config/curriculum.ts`, and `order` equal to the step number. Titles start with "Step N:". Each step:
+
+- opens with `<LearningObjectives title="In this step you will">`;
+- shows every file in full, or names exactly where a change goes, with the file name as the code block title;
+- follows every code block with a `<CodeInfo>` that has a `<What>` and a `<Why>`;
+- links each new idea back to its lesson with `<LearnMore>` or a plain link;
+- ends with a `<Checkpoint>` (the exact output to expect), an "If something goes wrong" callout and a `<Summary>`.
+
+All code in the guide must be built and booted before it is published. The same code is kept in `examples/build-your-own-os/step-N`; change both together.
 
 ## Writing style
 

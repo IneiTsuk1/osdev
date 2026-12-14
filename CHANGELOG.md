@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+Build your own OS.
+
+- New `/build` section: a beginner-friendly, step-by-step guide to writing a small x86-64 kernel with Limine, Clang and NASM, steps 1 to 6 (tools, first boot, serial output and kprintf, framebuffer text console, GDT and TSS, IDT and exception handlers)
+- Every code block is followed by an info panel explaining what it is for and why it is built that way, and every step links back to the lessons behind it
+- Finished, tested code for each step in `examples/build-your-own-os`
+- New MDX components: `CodeInfo`, `What`, `Why`, `LearnMore`, `Checkpoint`; code blocks can show a file name
+- Validation now also checks links and `LearnMore` slugs inside document bodies
+- Code is shown without programming ligatures, so `->` is not drawn as an arrow
+
 ## 0.2.0
 
 The full learning path.
