@@ -480,5 +480,7 @@ Add a file to `disk/` and run `make run` again: it appears in `ls`.
 - A directory is a file of 32-byte entries; paths are followed one name at a time from the root.
 - Your kernel reads a disk made by standard tools, so it is following the same rules as every other OS.
 
-**Part 5 complete.** Your kernel discovers its hardware, reads and writes a disk, and reads files and folders. Writing files means also updating the FAT and directory entries; the [file systems lesson](/learn/file-systems) explains how, and how a VFS lets one kernel use several file systems at once.
+**Part 5 complete.** Your kernel discovers its hardware, reads and writes a disk, and reads files and folders. Writing files means also updating the FAT and directory entries; the [file systems lesson](/learn/file-systems) explains how.
+
+**Next:** [Step 17: Create kernel threads](/build/create-kernel-threads).
 </Summary>

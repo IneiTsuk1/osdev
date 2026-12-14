@@ -246,6 +246,21 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'ostep', parts: ['File System Implementation'] },
     { book: 'osc', parts: ['11.4 Allocation Methods'] },
   ],
+  'create-kernel-threads': [
+    { book: 'ostep', parts: ['The Abstraction: The Process', 'Mechanism: Limited Direct Execution', 'Concurrency: An Introduction'] },
+    { book: 'osc', parts: ['3.1 Process Concept', '4.1 Overview'] },
+    { book: 'stallings', parts: ['3.2 Process States', '4.1 Processes and Threads'] },
+  ],
+  'schedule-threads-with-the-timer': [
+    { book: 'ostep', parts: ['Scheduling: Introduction'] },
+    { book: 'osc', parts: ['5.3 Scheduling Algorithms'] },
+    { book: 'stallings', parts: ['9.2 Scheduling Algorithms'] },
+  ],
+  'sleep-wait-and-lock': [
+    { book: 'ostep', parts: ['Concurrency: An Introduction', 'Locks', 'Condition Variables'] },
+    { book: 'osc', parts: ['6.2 The Critical-Section Problem', '6.5 Semaphores'] },
+    { book: 'stallings', parts: ['5.1 Principles of Concurrency', '5.2 Mutual Exclusion: Hardware Support'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+Build your own OS, part 6: Run many tasks.
+
+- Step 17 adds kernel threads with their own stacks, a `switch_context` routine in assembly, cooperative `thread_yield` and a `ps` command
+- Step 18 makes the scheduler preemptive: round robin with 50 ms time slices from the timer interrupt, switching after the EOI, CPU time per thread, and a `spawn` command that runs a slow job in the background
+- Step 19 adds sleeping and blocked states, a keyboard that blocks the shell instead of spinning, an idle thread that frees finished threads, spinlocks for the heap and `kprintf`, and a `race` demo that loses updates without a lock
+- Step 16 explains the `heap.h` include needed for `kfree` in its own code block
+
 ## 0.6.0
 
 Build your own OS, part 5: Store data.

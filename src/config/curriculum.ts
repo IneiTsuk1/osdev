@@ -127,4 +127,10 @@ export const buildParts: BuildPart[] = [
     summary: 'Find devices on the PCI bus, read and write a disk, and read files from a FAT32 file system.',
     result: 'Your kernel lists folders and prints files from a real disk.',
   },
+  {
+    id: 'tasks',
+    title: 'Run many tasks',
+    summary: 'Kernel threads, a round-robin scheduler driven by the timer, sleeping, blocking and locks.',
+    result: 'Your kernel runs background jobs while the shell stays responsive.',
+  },
 ]

@@ -20,6 +20,9 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-14` | Step 14: Find devices on the PCI bus |
 | `step-15` | Step 15: Read and write the disk |
 | `step-16` | Step 16: Read files from a FAT32 disk (`disk/` holds the files put on it) |
+| `step-17` | Step 17: Create kernel threads |
+| `step-18` | Step 18: Schedule threads with the timer |
+| `step-19` | Step 19: Sleep, wait and lock |
 
 Step 1 only installs tools, so it has no folder.
 
@@ -38,7 +41,7 @@ make run
 ```
 
 From step 15 on, `make run` also creates `disk.img`, the virtual hard disk.
-Step 16 needs `mkfs.fat` and `mcopy` for that (`sudo apt install dosfstools mtools`).
+Step 16 onwards needs `mkfs.fat` and `mcopy` for that (`sudo apt install dosfstools mtools`).
 
 Every step was built with Clang 18, ld.lld and NASM, and booted in QEMU with
 both BIOS (SeaBIOS) and UEFI (OVMF) firmware.
