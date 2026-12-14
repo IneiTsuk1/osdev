@@ -1,0 +1,174 @@
+---
+title: Introduction to kernels
+description: What a kernel is responsible for, the main ways to design one, and what your kernel's first code looks like.
+type: tutorial
+difficulty: intermediate
+category: kernel-fundamentals
+order: 1
+estimatedTime: 15
+architecture: generic
+prerequisites:
+  - boot-process
+related:
+  - cpu-fundamentals
+  - multiboot2
+sources:
+  - title: OSDev Wiki – Kernel
+    url: https://wiki.osdev.org/Kernel
+  - title: OSDev Wiki – Monolithic Kernel
+    url: https://wiki.osdev.org/Monolithic_Kernel
+  - title: OSDev Wiki – Microkernel
+    url: https://wiki.osdev.org/Microkernel
+  - title: OSDev Wiki – Serial Ports
+    url: https://wiki.osdev.org/Serial_Ports
+---
+
+<LearningObjectives>
+- List the main responsibilities of a kernel.
+- Compare monolithic kernels, microkernels and hybrids.
+- Explain what "freestanding" means and why your kernel cannot use the normal C library.
+- Read a minimal kernel entry point that prints to the serial port.
+</LearningObjectives>
+
+## What is a kernel?
+
+The <Term id="kernel">kernel</Term> is the one program on the computer that runs in the CPU's most privileged mode. Every other program runs in <Term id="user-mode">user mode</Term> and has to ask the kernel for help through <Term id="system-call">system calls</Term>.
+
+A useful way to see it: the kernel is a referee and a translator. As a **referee**, it decides who gets the CPU, who owns which memory and who may use which file. As a **translator**, it turns simple requests ("read 100 bytes from this file") into the exact steps a particular piece of hardware needs.
+
+## What does a kernel do?
+
+<Diagram
+  caption="The main parts of a typical kernel, between programs above and hardware below."
+  chart={`flowchart TB
+  subgraph U["User mode"]
+    P1["Program"]
+    P2["Program"]
+  end
+  SC["System call interface"]
+  subgraph K["Kernel mode"]
+    SCH["Scheduler<br/>who runs next"]
+    MM["Memory manager<br/>who owns which memory"]
+    VFS["File systems<br/>names to disk blocks"]
+    DRV["Device drivers<br/>talk to hardware"]
+    IRQ["Interrupt handling"]
+  end
+  HW["Hardware: CPU, RAM, disks, devices"]
+  P1 --> SC
+  P2 --> SC
+  SC --> SCH
+  SC --> MM
+  SC --> VFS
+  VFS --> DRV
+  DRV --> HW
+  HW -- interrupts --> IRQ
+  IRQ --> SCH`}
+/>
+
+<Terminology ids={['scheduler', 'device-driver', 'system-call', 'interrupt']} />
+
+The memory manager hands out physical memory and builds each program's page tables. The scheduler decides which task runs on each CPU and for how long. Drivers hide the details of each device. File systems turn names like `/home/notes.txt` into blocks on a disk. Interrupt handling ties it all together: the timer interrupt lets the scheduler take the CPU back, and device interrupts tell drivers that work is done.
+
+## How are kernels designed?
+
+The big design question is **how much code runs in kernel mode**. Code in kernel mode is fast to call, but a bug there can crash everything.
+
+| Design | What runs in kernel mode | Strengths | Trade-offs | Examples |
+| --- | --- | --- | --- | --- |
+| Monolithic | Everything: scheduler, memory, drivers, file systems | Simple to start; fast, direct calls | A driver bug can crash the whole system | Linux, the BSDs |
+| Microkernel | Only the minimum: scheduling, memory, message passing | Drivers and services run as isolated programs; easier to restart and secure | Messages between services add overhead and design work | seL4, MINIX 3, QNX |
+| Hybrid | A small core plus selected services for speed | A compromise between the two | Boundaries are a judgement call | Windows NT, XNU (macOS) |
+
+<Callout type="tip" title="Which should you build?">
+Most hobby kernels start monolithic because it is the shortest path to something that works. You can move pieces out to user mode later. The lessons on this path work for either design.
+</Callout>
+
+## A freestanding environment
+
+Your kernel runs with nothing underneath it, which C calls a <Term id="freestanding">freestanding</Term> environment. That changes a lot:
+
+- **No C library.** There is no `printf`, `malloc` or `fopen`: those are implemented on top of an operating system's system calls, and you are the operating system. You write your own versions as you need them.
+- **Only a few headers.** Headers that just define types and macros, like `stdint.h`, `stddef.h`, `stdbool.h` and `stdarg.h`, still work.
+- **No automatic start-up code.** Nobody sets up a stack or calls `main`. Your assembly entry point does it.
+- **Compiler flags matter.** You build with a cross-compiler and flags such as `-ffreestanding` and `-nostdlib`. On x86-64 kernels you also pass `-mno-red-zone`, because interrupts would otherwise overwrite the area below the stack pointer that the normal ABI lets functions use.
+
+## Practical example
+
+<PracticalExample title="A first kernel that says hello over the serial port (x86-64)">
+The serial port is the most useful debugging tool you have. QEMU can show its output in your terminal with `-serial stdio`, and it keeps working even when the screen does not.
+
+On a PC the first serial port, COM1, lives at I/O port `0x3F8`. Before sending a byte, you wait until the port's **line status register** (port `0x3FD`) says the transmit buffer is empty (bit 5).
+
+```c
+#include <stdint.h>
+
+/* Port I/O needs special x86 instructions, so wrap them in tiny helpers. */
+static inline void outb(uint16_t port, uint8_t value) {
+    __asm__ volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint8_t inb(uint16_t port) {
+    uint8_t value;
+    __asm__ volatile ("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+#define COM1 0x3F8
+
+static void serial_putc(char c) {
+    while ((inb(COM1 + 5) & 0x20) == 0) {
+        /* wait until the transmit buffer is empty */
+    }
+    outb(COM1, (uint8_t)c);
+}
+
+static void serial_puts(const char *s) {
+    while (*s) serial_putc(*s++);
+}
+
+/* Called by the assembly entry point once a stack is ready. */
+void kmain(void) {
+    serial_puts("Hello from my kernel!\n");
+    for (;;) {
+        __asm__ volatile ("hlt"); /* nothing left to do: sleep */
+    }
+}
+```
+
+Three things to notice:
+
+1. `kmain` never returns. There is nothing to return to, so it halts forever.
+2. `volatile` stops the compiler from removing or reordering the port accesses, which it cannot see have side effects.
+3. This works in QEMU straight away. On real hardware you would first program the port's speed and settings; the Serial Ports source below shows how.
+</PracticalExample>
+
+### What comes next
+
+Once you can print, the usual order of work is:
+
+<Steps>
+**Set up the CPU's descriptor tables** so it knows your code and data segments (on x86) and where your interrupt handlers are.
+
+**Handle exceptions**, so a bug prints a helpful message instead of rebooting the machine.
+
+**Take control of memory**: read the memory map, track free frames, build your own page tables.
+
+**Add a timer and the keyboard**, using interrupts.
+</Steps>
+
+These are the next stages of the learning path.
+
+<Callout type="remember">
+The kernel is the only code that runs fully privileged. It referees access to the CPU, memory and devices, and it starts with nothing: no library, no stack, no help.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The kernel schedules tasks, manages memory, drives devices and answers system calls.
+- Monolithic kernels put everything in kernel mode; microkernels keep only the minimum there.
+- Kernels are freestanding: no C library, careful compiler flags, your own start-up code.
+- The serial port is the simplest, most reliable way to get output early.
+
+**Next:** kernel fundamentals continues with descriptor tables and interrupts. Meanwhile, the [Multiboot2 reference](/reference/multiboot2) shows how to make a kernel GRUB can boot.
+</Summary>

@@ -1,0 +1,124 @@
+---
+title: The boot process
+description: What happens between pressing the power button and your kernel's first instruction, on BIOS, UEFI and other platforms.
+type: tutorial
+difficulty: intermediate
+category: boot-process
+order: 1
+estimatedTime: 15
+architecture: generic
+prerequisites:
+  - memory-fundamentals
+related:
+  - multiboot2
+  - kernel-introduction
+sources:
+  - title: OSDev Wiki – Boot Sequence
+    url: https://wiki.osdev.org/Boot_Sequence
+  - title: OSDev Wiki – UEFI
+    url: https://wiki.osdev.org/UEFI
+  - title: OSDev Wiki – Bootloader
+    url: https://wiki.osdev.org/Bootloader
+  - title: Limine boot protocol specification
+    url: https://github.com/limine-bootloader/limine-protocol
+---
+
+<LearningObjectives>
+- Describe the hand-offs from firmware to bootloader to kernel.
+- Explain the difference between legacy BIOS boot and UEFI boot.
+- List what a bootloader gives your kernel, and what it leaves for you to do.
+</LearningObjectives>
+
+## What is booting?
+
+When the power comes on, RAM is empty. There is no operating system, no file system and no program loaded. Booting is the chain of small steps that gets from that blank state to your kernel running. It is often compared to pulling yourself up by your own bootstraps, which is where the name comes from.
+
+The chain works like a relay race. Each runner does a little setup, finds the next runner, hands over and steps aside:
+
+<Steps>
+**The CPU starts.** It begins running code at a fixed address, wired to the motherboard's <Term id="firmware">firmware</Term> chip.
+
+**The firmware prepares the machine.** It tests and initialises the hardware (RAM, buses, basic devices), then looks for something bootable.
+
+**The bootloader loads your kernel.** It reads the kernel file from disk into memory, gathers information about the machine, puts the CPU in the mode the kernel expects and jumps to the kernel's entry point.
+
+**Your kernel takes over.** From here on, everything is your code.
+</Steps>
+
+## How does it work on a PC?
+
+PCs have two kinds of firmware. Most modern PCs use UEFI, but emulators and many tutorials still support the older BIOS path, so it helps to know both.
+
+<Diagram
+  caption="The boot sequence on a PC, for legacy BIOS (top path) and UEFI (bottom path)."
+  chart={`sequenceDiagram
+  participant CPU
+  participant FW as Firmware
+  participant BL as Bootloader
+  participant K as Your kernel
+  CPU->>FW: power on, run firmware
+  FW->>FW: test and initialise hardware
+  alt Legacy BIOS
+    FW->>BL: load first disk sector (512 bytes) at 0x7C00, 16-bit mode
+  else UEFI
+    FW->>BL: load BOOTX64.EFI from the EFI system partition, 64-bit mode
+  end
+  BL->>BL: read kernel file, collect memory map
+  BL->>K: jump to kernel entry point with boot information
+  K->>K: set up stack, then everything else`}
+/>
+
+### Legacy BIOS
+
+The <Term id="bios">BIOS</Term> loads the first 512-byte sector of the boot disk to address `0x7C00` and jumps to it, with the CPU in 16-bit **real mode**, the mode of the original 1978 8086. The sector must end with the bytes `0x55 0xAA`. 512 bytes is far too small for a real bootloader, so it loads more code from disk, switches the CPU to 32-bit or 64-bit mode and continues from there.
+
+### UEFI
+
+<Term id="uefi">UEFI</Term> is much richer. It understands partition tables and FAT file systems. It looks for a special FAT partition, the **EFI system partition**, and runs a program from it, by default `\EFI\BOOT\BOOTX64.EFI` on x86-64. On x86-64 that program starts in 64-bit mode with paging already on. UEFI also offers services such as reading files and drawing to the screen, which the bootloader uses and then turns off (by calling `ExitBootServices`) before handing over to the kernel.
+
+### Other architectures
+
+ARM64 and RISC-V boards often use UEFI too, or U-Boot. On RISC-V, a small firmware layer called OpenSBI usually stays resident in the most privileged mode (M-mode) and the kernel runs one level below it, in S-mode. These platforms usually describe their hardware with a **device tree**, a data structure the kernel reads to learn which devices exist and where.
+
+## What does the bootloader give you?
+
+You could write your own bootloader, and it is a great learning project, but it is a detour from building a kernel. Most hobby kernels use an existing <Term id="bootloader">bootloader</Term> such as **GRUB** (with the <Term id="multiboot">Multiboot2</Term> standard) or **Limine** (with the Limine boot protocol, which supports x86-64, ARM64 and RISC-V).
+
+| You get from the bootloader | Still your job |
+| --- | --- |
+| Your kernel file loaded into memory | Setting up your own descriptor tables and interrupt handlers |
+| The CPU in a known mode | Taking over memory management and page tables |
+| A <Term id="memory-map">memory map</Term> of usable RAM | Drivers for every device you need |
+| Often a framebuffer for drawing pixels | Everything after the first instruction |
+| Modules, such as an initial ramdisk, if you ask | |
+
+The exact state of the CPU at entry (which mode, whether there is a stack, how memory is mapped) is set by the **boot protocol**. Always read the protocol's specification. For example, Multiboot2 enters your kernel in 32-bit protected mode without a usable stack, while Limine enters in 64-bit mode with paging on and a stack ready.
+
+<PracticalExample title="How does GRUB know your file is a kernel?">
+A Multiboot2 kernel contains a small **header** near the start of the file: a magic number, the architecture, the header's length and a checksum, followed by optional requests. GRUB scans the first 32 KiB of the file for the magic number `0xE85250D6`. If the checksum adds up, it knows how to load you.
+
+When your kernel starts, the register `EAX` holds `0x36D76289` to prove a Multiboot2 loader started it, and `EBX` holds the address of a structure describing the machine.
+
+The [Multiboot2 reference](/reference/multiboot2) has the exact layout and a working header.
+</PracticalExample>
+
+<Callout type="warning" title="Common first-boot problems">
+- **"No multiboot header found"**: the header is missing, misaligned, or beyond the first 32 KiB. Check your linker script places it first.
+- **QEMU reboots in a loop**: the CPU hit a fault it could not handle (a triple fault). Run QEMU with `-no-reboot -d int` to see the last exceptions.
+- **Nothing on screen**: in UEFI and Limine setups there is no text mode. Write to the framebuffer or the serial port instead.
+</Callout>
+
+<Callout type="remember">
+Booting is a relay: firmware, then bootloader, then kernel. Your kernel's entry state is defined by the boot protocol, so read its specification.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Firmware runs first, initialises the hardware and starts a bootloader.
+- Legacy BIOS loads one 512-byte sector in 16-bit mode; UEFI runs a program from a FAT partition in 64-bit mode.
+- Bootloaders like GRUB and Limine load your kernel and pass a memory map and other information.
+- Your kernel's starting conditions come from the boot protocol.
+
+**Next:** [Introduction to kernels](/learn/kernel-introduction): what your kernel does once it is running.
+</Summary>

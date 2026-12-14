@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="./icons/logo.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OSDev Learn</title>
+    <meta name="description" content="A learning and reference platform for operating system development, from first principles to advanced kernel engineering." />
+    <meta name="claude:search" content="A documentation-style learning platform for operating system development. Readers follow a structured path of lessons from computer basics to booting and kernels, and look up technical reference pages, with search, a glossary, diagrams and code examples. Dark and light developer-docs design with a left sidebar and an on-this-page panel." />
+    <script>
+      // Apply the saved theme before first paint to avoid a flash of the wrong theme.
+      try {
+        var c = JSON.parse(localStorage.getItem('osdev:theme') || '"system"');
+        var dark = c === 'dark' || (c === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+      } catch (e) { document.documentElement.dataset.theme = 'dark'; }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

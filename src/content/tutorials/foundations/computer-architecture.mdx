@@ -1,0 +1,125 @@
+---
+title: Computer architecture
+description: The main parts of a computer, how they are connected, and the three ways a CPU talks to devices.
+type: tutorial
+difficulty: beginner
+category: foundations
+order: 2
+estimatedTime: 12
+architecture: generic
+prerequisites:
+  - getting-started
+related:
+  - cpu-fundamentals
+  - memory-fundamentals
+sources:
+  - title: OSDev Wiki – Memory Map (x86)
+    url: https://wiki.osdev.org/Memory_Map_(x86)
+  - title: OSDev Wiki – I/O Ports
+    url: https://wiki.osdev.org/I/O_Ports
+  - title: OSDev Wiki – Interrupts
+    url: https://wiki.osdev.org/Interrupts
+---
+
+<LearningObjectives>
+- Name the main parts of a computer and what each one does.
+- Explain what a bus is and why addresses matter.
+- Describe three ways the CPU and devices communicate: memory-mapped I/O, interrupts and DMA.
+</LearningObjectives>
+
+## What is computer architecture?
+
+Computer architecture is the plan of a computer: which parts it has, what each part is responsible for, and how they pass information to each other. Your kernel is the program that has to manage all of these parts, so you need a clear picture of them first.
+
+Think of a computer as a small office:
+
+- The **CPU** is the worker. It follows instructions one after another, very fast.
+- **RAM** is the desk. Whatever the worker is using right now has to be on the desk.
+- **Storage** (SSD or hard disk) is the filing cabinet. Big and permanent, but slow to fetch from.
+- **Devices** (keyboard, screen, network card, timer) are colleagues who hand over work or wait for results.
+- The **buses** are the corridors everything travels through.
+
+## How do the parts fit together?
+
+<Diagram
+  caption="A simplified computer. The CPU reaches RAM and devices through buses; devices can interrupt the CPU and copy data with DMA."
+  chart={`flowchart LR
+  CPU["CPU<br/>runs instructions"]
+  RAM["RAM<br/>working memory"]
+  BUS(("buses"))
+  SSD["Storage<br/>SSD / disk"]
+  NIC["Network card"]
+  KBD["Keyboard"]
+  GPU["Display"]
+  CPU <--> BUS
+  BUS <--> RAM
+  BUS <--> SSD
+  BUS <--> NIC
+  BUS <--> KBD
+  BUS <--> GPU
+  KBD -. interrupt .-> CPU
+  SSD -. DMA .-> RAM`}
+/>
+
+### Buses and addresses
+
+A <Term id="bus">bus</Term> is a shared path for data, plus rules for using it. When the CPU wants a value, it puts an <Term id="address">address</Term> on the bus and asks "what is stored here?". Whatever owns that address answers.
+
+The surprising part for beginners: **not every address leads to RAM.** The set of all addresses the CPU can use is called the physical address space, and pieces of it are handed to different owners:
+
+| Address range (example) | Who answers |
+| --- | --- |
+| Most of it | RAM |
+| A window near the top | The graphics card's memory and registers |
+| Small windows elsewhere | Other devices' control registers |
+| Some ranges | Nothing at all, or firmware |
+
+Which ranges belong to whom depends on the machine. Finding out is one of your kernel's first jobs, and the bootloader helps by handing over a <Term id="memory-map">memory map</Term>.
+
+## How does the CPU talk to devices?
+
+There are three main techniques. Every modern machine uses all three.
+
+### 1. Memory-mapped I/O
+
+With <Term id="mmio">memory-mapped I/O</Term>, a device's control registers appear at ordinary addresses. Writing to one of those addresses does not store a value in RAM; it sends a command to the device. This is the main method on ARM, RISC-V and modern x86 hardware.
+
+x86 also has an older second address space just for devices, called <Term id="port-io">port I/O</Term>, reached with the special `in` and `out` instructions. You will meet it for legacy devices such as the serial port and the PS/2 keyboard.
+
+### 2. Interrupts
+
+Devices are slow compared with the CPU. Instead of the CPU asking the keyboard "any keys yet?" millions of times a second (called **polling**), the keyboard raises an <Term id="interrupt">interrupt</Term>: an electrical signal that makes the CPU pause, run a small handler function from your kernel, then carry on exactly where it was.
+
+<Callout type="note">
+Interrupts are also how the CPU reports its own problems, like dividing by zero or touching memory it should not. Those are called exceptions, and handling them is one of your first kernel milestones.
+</Callout>
+
+### 3. Direct memory access (DMA)
+
+Copying a 4 MB file from disk one byte at a time through the CPU would waste millions of instructions. With <Term id="dma">DMA</Term>, the kernel tells the disk controller "put these sectors at this RAM address", and the controller copies the data itself. When it is done, it raises an interrupt.
+
+<PracticalExample title="What happens when you press a key">
+1. You press **A**. The keyboard controller notices and stores a code for the key.
+2. The controller raises an interrupt.
+3. The CPU finishes its current instruction, saves where it was, and jumps to your kernel's keyboard handler.
+4. The handler reads the key code from the controller's register (on a PC, I/O port `0x60`).
+5. The handler tells the interrupt controller it is done, and the CPU returns to whatever it was doing.
+6. Later, the kernel hands the character to whichever program is waiting for input.
+
+Every one of those steps is code you will write.
+</PracticalExample>
+
+<Callout type="remember">
+The CPU only ever reads and writes addresses. Whether an address reaches RAM or a device depends on how the machine is wired, and your kernel must find out.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A computer is a CPU, memory, storage and devices, connected by buses.
+- Every access goes to an address; some addresses belong to devices, not RAM.
+- The CPU controls devices through memory-mapped I/O (and port I/O on x86).
+- Devices get the CPU's attention with interrupts, and move bulk data with DMA.
+
+**Next:** [CPU fundamentals](/learn/cpu-fundamentals), a closer look at the worker itself.
+</Summary>

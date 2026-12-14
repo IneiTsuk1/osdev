@@ -1,0 +1,61 @@
+/* Design tokens. Every colour in the app comes from these variables.
+   See docs/DESIGN_SYSTEM.md before adding new ones. */
+:root {
+  --bg: #ffffff;
+  --surface: #f6f7f9;
+  --surface-2: #eef0f4;
+  --line: #e3e6ec;
+  --fg: #0f1729;
+  --muted: #586174;
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --accent-soft: color-mix(in srgb, #2563eb 10%, transparent);
+  --note: #2563eb;
+  --tip: #0f8a5f;
+  --warn: #b45309;
+  --danger: #c8312b;
+  --beginner: #0f8a5f;
+  --intermediate: #2563eb;
+  --advanced: #9333ea;
+  --expert: #c8312b;
+  color-scheme: light;
+}
+
+[data-theme='dark'] {
+  --bg: #0d0f14;
+  --surface: #151820;
+  --surface-2: #1c2029;
+  --line: #262b36;
+  --fg: #e7eaf0;
+  --muted: #98a2b3;
+  --accent: #60a5fa;
+  --accent-fg: #0d0f14;
+  --accent-soft: color-mix(in srgb, #60a5fa 14%, transparent);
+  --note: #60a5fa;
+  --tip: #4ade80;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --beginner: #4ade80;
+  --intermediate: #60a5fa;
+  --advanced: #c084fc;
+  --expert: #f87171;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-line: var(--line);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-note: var(--note);
+  --color-tip: var(--tip);
+  --color-warn: var(--warn);
+  --color-danger: var(--danger);
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', monospace;
+}

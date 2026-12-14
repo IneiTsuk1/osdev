@@ -1,0 +1,111 @@
+---
+title: CPU fundamentals
+description: What a CPU is, how it runs instructions one cycle at a time, and why it has privilege levels.
+type: tutorial
+difficulty: beginner
+category: foundations
+order: 3
+estimatedTime: 12
+architecture: generic
+prerequisites:
+  - computer-architecture
+related:
+  - memory-fundamentals
+  - kernel-introduction
+sources:
+  - title: OSDev Wiki – CPU Registers x86-64
+    url: https://wiki.osdev.org/CPU_Registers_x86-64
+  - title: OSDev Wiki – Security (rings)
+    url: https://wiki.osdev.org/Security
+  - title: Intel 64 and IA-32 Architectures Software Developer Manuals
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+---
+
+<LearningObjectives>
+- Explain what a CPU does and what registers are.
+- Walk through the fetch-decode-execute cycle.
+- Explain why CPUs have privilege levels, and why that matters to a kernel.
+</LearningObjectives>
+
+## What is a CPU?
+
+A CPU is the part of the computer that runs instructions. An instruction is a tiny, exact command such as "add these two numbers" or "copy this value to memory". A program is just a long list of them, stored in memory as numbers.
+
+The CPU does not understand programs. It does not know it is running a web browser or a kernel. It reads the next instruction, does exactly what it says, and moves on, billions of times per second. Everything clever about a computer comes from the order of those instructions.
+
+Which instructions exist, and how they are encoded as numbers, is defined by the CPU's <Term id="isa">instruction set architecture</Term> (ISA). x86-64, ARM64 and RISC-V are different ISAs. A program built for one cannot run on another, which is why kernels have architecture-specific parts.
+
+## How does it work?
+
+Inside, a CPU has three parts you need to know:
+
+<Terminology ids={['register', 'alu', 'control-unit', 'instruction-pointer']} />
+
+Every CPU repeats the same three steps forever, called the <Term id="fetch-decode-execute">fetch-decode-execute cycle</Term>:
+
+<Steps>
+**Fetch.** Read the instruction stored at the address in the instruction pointer, then move the instruction pointer on to the next one.
+
+**Decode.** The control unit works out what the instruction means and which parts of the CPU it needs.
+
+**Execute.** Do it: the ALU calculates, a register is updated, or a value moves to or from memory.
+</Steps>
+
+Step through it yourself. This is a made-up CPU with only two registers, running a five-instruction program:
+
+<FetchDecodeExecute />
+
+Real CPUs work on many instructions at once (pipelining), guess which way branches will go and run instructions out of order. But they are carefully built so that the result is the same as if they followed this simple cycle one instruction at a time. That simple model is the one you program against.
+
+### Jumps change the instruction pointer
+
+Normally the instruction pointer just moves to the next instruction. A **jump** (or branch) instruction sets it to a different address instead. That is how loops, `if` statements and function calls work. When an interrupt arrives, the CPU does something similar: it saves the instruction pointer and jumps to your handler.
+
+## Privilege levels
+
+If every program could run every instruction, any bug could switch off interrupts, rewrite another program's memory or wipe the disk. So CPUs have <Term id="privilege-level">privilege levels</Term>:
+
+- <Term id="kernel-mode">Kernel mode</Term>: everything is allowed. Your kernel runs here.
+- <Term id="user-mode">User mode</Term>: dangerous instructions and protected memory are off-limits. Applications run here.
+
+If user code tries something it is not allowed to do, the CPU stops it and raises an exception, which your kernel handles. To ask for something privileged, a program makes a <Term id="system-call">system call</Term>: a controlled jump into the kernel at an entry point the kernel chose.
+
+| Architecture | Kernel runs in | Programs run in |
+| --- | --- | --- |
+| x86-64 | Ring 0 | Ring 3 |
+| ARM64 | EL1 (exception level 1) | EL0 |
+| RISC-V | S-mode (supervisor) | U-mode (user) |
+
+The names differ, but the idea is identical everywhere.
+
+<PracticalExample title="One instruction, three architectures">
+Here is "add the value in one register to another" on three real ISAs. Same idea, different spelling and encoding:
+
+```asm
+; x86-64 (Intel syntax): rax = rax + rbx
+add rax, rbx
+
+// ARM64: x0 = x0 + x1
+add x0, x0, x1
+
+# RISC-V: a0 = a0 + a1
+add a0, a0, a1
+```
+
+Each line is turned by an assembler into a few bytes of machine code. The CPU fetches those bytes, decodes them and does the addition, exactly as in the model above.
+</PracticalExample>
+
+<Callout type="remember">
+The CPU executes instructions. It does not independently understand the programs it executes.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A CPU repeats fetch, decode, execute, guided by the instruction pointer.
+- Registers hold the values it is working on; the ALU does the arithmetic; the control unit directs everything.
+- Each family of CPUs has its own instruction set architecture.
+- Privilege levels keep programs from damaging the system; the kernel runs at the highest level.
+
+**Next:** [Memory fundamentals](/learn/memory-fundamentals): where instructions and data actually live.
+</Summary>

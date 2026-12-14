@@ -1,0 +1,40 @@
+/* Article typography, tuned for long reading: ~68 characters a line,
+   generous line height, clear heading rhythm. */
+.article {
+  font-size: 1.0625rem;
+  line-height: 1.75;
+  color: var(--fg);
+  max-width: 72ch;
+}
+.article > * + * { margin-top: 1.1em; }
+.article h2 {
+  font-size: 1.6rem; line-height: 1.25; font-weight: 650; letter-spacing: -0.015em;
+  margin-top: 2.4em; padding-top: 0.2em; scroll-margin-top: 88px;
+}
+.article h3 {
+  font-size: 1.2rem; line-height: 1.35; font-weight: 620; margin-top: 1.8em; scroll-margin-top: 88px;
+}
+.article h2 + *, .article h3 + * { margin-top: 0.6em; }
+.article a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.article a:hover { text-decoration-thickness: 2px; }
+.article strong { font-weight: 650; }
+.article ul, .article ol { padding-left: 1.4em; }
+.article ul { list-style: disc; }
+.article ol { list-style: decimal; }
+.article li + li { margin-top: 0.35em; }
+.article li::marker { color: var(--muted); }
+.article :not(pre) > code {
+  font-family: var(--font-mono); font-size: 0.88em;
+  background: var(--surface-2); border: 1px solid var(--line);
+  padding: 0.1em 0.35em; border-radius: 5px;
+}
+.article table, .article-table { width: 100%; border-collapse: collapse; font-size: 0.95em; }
+.article th, .article-table th { text-align: left; font-weight: 600; color: var(--muted); }
+.article th, .article td, .article-table th, .article-table td { padding: 0.55em 0.75em; border-bottom: 1px solid var(--line); vertical-align: top; }
+.article blockquote { border-left: 3px solid var(--line); padding-left: 1em; color: var(--muted); }
+.article hr { border: 0; border-top: 1px solid var(--line); margin: 2.5em 0; }
+
+/* Shiki dual-theme output: colours switch with the site theme. */
+.shiki, .shiki span { color: var(--shiki-light); }
+[data-theme='dark'] .shiki, [data-theme='dark'] .shiki span { color: var(--shiki-dark); }
+.shiki { background: transparent !important; }

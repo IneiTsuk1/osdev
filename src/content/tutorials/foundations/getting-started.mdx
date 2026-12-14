@@ -1,0 +1,109 @@
+---
+title: Getting started
+description: What an operating system is, what you will build on this path, and what you need before you begin.
+type: tutorial
+difficulty: beginner
+category: foundations
+order: 1
+estimatedTime: 8
+architecture: generic
+prerequisites: []
+related:
+  - computer-architecture
+  - kernel-introduction
+sources:
+  - title: OSDev Wiki – Getting Started
+    url: https://wiki.osdev.org/Getting_Started
+  - title: OSDev Wiki – Required Knowledge
+    url: https://wiki.osdev.org/Required_Knowledge
+---
+
+<LearningObjectives>
+- Say in one sentence what an operating system does.
+- Describe the milestones of a hobby OS project.
+- Check that you have the skills and tools to start.
+</LearningObjectives>
+
+## What is an operating system?
+
+When you write an ordinary program, a lot is done for you. You ask for memory and it appears. You open a file by name. You print text and it shows up on screen. You never think about which part of the chip runs your code, or how many other programs are running at the same time.
+
+All of that is the work of the <Term id="operating-system">operating system</Term>. It is the software that sits between the hardware and every other program, and it has two big jobs:
+
+1. **Make the hardware easy to use.** Programs say "read this file", not "send these 12 bytes to the disk controller on port 0x1F7".
+2. **Share the hardware fairly and safely.** Many programs run at once, and none of them may crash the machine or read another's memory.
+
+The core of an operating system is the <Term id="kernel">kernel</Term>. It runs with full control of the machine. Everything else, from the shell to the web browser, runs as an ordinary program that has to ask the kernel for help.
+
+<ComputingStack />
+
+## What will you build?
+
+Building an OS means doing those jobs yourself, with nothing underneath you but the hardware. That sounds enormous, so this path breaks it into milestones. Each one gives you something you can run and see.
+
+<Steps>
+**Boot.** Get your own code loaded and running on a bare machine, and print a message.
+
+**Handle the CPU's complaints.** Catch errors like divide-by-zero and print what happened instead of rebooting.
+
+**Manage memory.** Track which memory is free and give each program its own private view of it.
+
+**Talk to devices.** Read the keyboard, count time with a timer, read a disk.
+
+**Run programs.** Switch between several tasks, let them make system calls, and keep them from breaking each other.
+
+**Grow.** File systems, a shell, multiple CPU cores, networking, graphics: whatever interests you.
+</Steps>
+
+You do not need to reach the end to have learned a lot. Most people say they understood computers properly for the first time somewhere around the memory stage.
+
+## What you need before you start
+
+<Terminology ids={['qemu', 'cross-compiler', 'freestanding']} />
+
+**Skills**
+
+- **C, confidently.** Pointers, structs, arrays, bit operations like `&`, `|` and `<<`. Kernels are mostly C (or Rust, C++ or Zig), and there is no debugger-friendly runtime to catch your mistakes.
+- **Hexadecimal and binary.** You will read addresses like `0xB8000` all the time. The [Memory fundamentals](/learn/memory-fundamentals) lesson revises this.
+- **A terminal and a build tool** such as Make.
+- **Some assembly helps** but is not required. You will learn the little you need as you go.
+
+**Tools**
+
+- A Linux, macOS or Windows (with WSL) computer.
+- **QEMU**, to run your OS in a window. A crash costs seconds, not a reboot.
+- A **cross-compiler**: a compiler that builds code for a bare machine instead of for your own operating system. The development environment stage walks through it.
+- **GDB**, to pause your kernel and look inside it.
+
+<Callout type="tip" title="Work in an emulator first">
+Real hardware is slower to test, harder to debug and can behave differently from machine to machine. Use QEMU until things work, then try a real PC or a Raspberry Pi as a treat.
+</Callout>
+
+## How this site works
+
+There are two kinds of page:
+
+| | Lessons | Reference |
+| --- | --- | --- |
+| Answers | Why does it work this way? | Exactly how is it laid out? |
+| Style | Plain language, diagrams, examples | Tables, bit layouts, specifications |
+| Read | In order, from the learning path | When you need a detail |
+
+Lessons link to reference pages when you need the exact details, and reference pages link back to the lesson that explains the idea. Underlined words like <Term id="kernel">kernel</Term> show a definition when you hover or focus them, and lead to the [glossary](/glossary).
+
+Many ideas, like interrupts and paging, exist on every processor. When a page is specific to one architecture, such as x86-64, ARM64 or RISC-V, its header says so.
+
+<Callout type="remember">
+An operating system makes hardware easy to use and shares it safely. Its privileged core is the kernel, and that is what you will build first.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- An operating system hides hardware details and shares the machine safely between programs.
+- The kernel is the privileged core; everything else runs as ordinary programs.
+- You will build an OS in milestones: boot, handle errors, manage memory, drive devices, run programs.
+- You need solid C, comfort with hex, QEMU and a cross-compiler.
+
+**Next:** [Computer architecture](/learn/computer-architecture), a tour of the hardware your kernel will control.
+</Summary>

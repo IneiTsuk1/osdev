@@ -1,0 +1,88 @@
+// Plain data with relative imports only: the build-time content plugin reads it too.
+import type { Difficulty } from '../types/content.ts'
+
+export interface Stage {
+  id: string
+  title: string
+  difficulty: Difficulty
+  summary: string
+  /** A concrete thing the reader can build or do after finishing the stage. */
+  milestone: string
+}
+
+/** The learning path, in order. A lesson's `category` must be one of these ids. */
+export const stages: Stage[] = [
+  {
+    id: 'foundations',
+    title: 'Foundations',
+    difficulty: 'beginner',
+    summary: 'What an operating system is, and how the CPU, memory and devices fit together.',
+    milestone: 'Explain what happens, part by part, when a computer runs a program.',
+  },
+  {
+    id: 'development-environment',
+    title: 'Development environment',
+    difficulty: 'beginner',
+    summary: 'C and assembly for kernels, cross-compilers, linkers, emulators and debuggers.',
+    milestone: 'Build a freestanding program and step through it in QEMU with GDB.',
+  },
+  {
+    id: 'boot-process',
+    title: 'Boot process',
+    difficulty: 'intermediate',
+    summary: 'Firmware, bootloaders, kernel entry and linker scripts.',
+    milestone: 'Boot your own kernel and print a message.',
+  },
+  {
+    id: 'kernel-fundamentals',
+    title: 'Kernel fundamentals',
+    difficulty: 'intermediate',
+    summary: 'Kernel design, interrupts, exceptions, descriptor tables and basic output.',
+    milestone: 'Catch a CPU exception and print what went wrong instead of rebooting.',
+  },
+  {
+    id: 'memory-management',
+    title: 'Memory management',
+    difficulty: 'intermediate',
+    summary: 'Physical memory, virtual memory, paging, allocation and address translation.',
+    milestone: 'Map pages on demand and allocate memory with your own kmalloc.',
+  },
+  {
+    id: 'hardware-interaction',
+    title: 'Hardware interaction',
+    difficulty: 'advanced',
+    summary: 'Device drivers, PCI, timers, storage, keyboard and talking to hardware.',
+    milestone: 'Read a key press and a disk sector with your own drivers.',
+  },
+  {
+    id: 'os-features',
+    title: 'Operating system features',
+    difficulty: 'advanced',
+    summary: 'Processes, threads, scheduling, file systems, system calls and user space.',
+    milestone: 'Run two user programs at once that make system calls.',
+  },
+  {
+    id: 'advanced-systems',
+    title: 'Advanced systems',
+    difficulty: 'expert',
+    summary: 'Multicore, security, networking, graphics and performance.',
+    milestone: 'Bring up a second CPU core and schedule work on it.',
+  },
+]
+
+export interface ReferenceCategory {
+  id: string
+  title: string
+  summary: string
+}
+
+/** Reference library sections. A reference document's `category` must be one of these ids. */
+export const referenceCategories: ReferenceCategory[] = [
+  { id: 'cpu', title: 'CPU', summary: 'Registers, modes, privilege levels and instructions.' },
+  { id: 'assembly', title: 'Assembly', summary: 'Syntax, calling conventions and inline assembly.' },
+  { id: 'bootloaders', title: 'Bootloaders', summary: 'Boot protocols, headers and the state they leave the machine in.' },
+  { id: 'interrupts', title: 'Interrupts', summary: 'Descriptor tables, controllers and exception numbers.' },
+  { id: 'memory', title: 'Memory', summary: 'Paging structures, address translation and memory maps.' },
+  { id: 'filesystems', title: 'File systems', summary: 'On-disk formats and the virtual file system layer.' },
+  { id: 'drivers', title: 'Drivers', summary: 'Device registers, buses and protocols.' },
+]

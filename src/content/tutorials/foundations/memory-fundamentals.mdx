@@ -1,0 +1,139 @@
+---
+title: Memory fundamentals
+description: Bytes, addresses and hexadecimal, the memory hierarchy, the stack and the heap, and a first look at virtual memory.
+type: tutorial
+difficulty: beginner
+category: foundations
+order: 4
+estimatedTime: 15
+architecture: generic
+prerequisites:
+  - cpu-fundamentals
+related:
+  - x86-64-paging
+  - boot-process
+sources:
+  - title: OSDev Wiki – Memory Management
+    url: https://wiki.osdev.org/Memory_management
+  - title: OSDev Wiki – Paging
+    url: https://wiki.osdev.org/Paging
+---
+
+<LearningObjectives>
+- Read memory addresses in hexadecimal and work out sizes like 4 KiB.
+- Explain why computers have several kinds of memory.
+- Describe the stack, the heap, and endianness.
+- Explain, in one paragraph, what virtual memory is for.
+</LearningObjectives>
+
+## What is memory?
+
+To a CPU, memory is one enormous row of numbered boxes. Each box holds one **byte** (8 bits, a number from 0 to 255), and each box's number is its <Term id="address">address</Term>. That is the whole model. Variables, arrays, strings, programs and the kernel itself are all just bytes at some addresses.
+
+### Reading addresses: hexadecimal
+
+Addresses get big, so OS developers write them in **hexadecimal** (base 16). The digits run 0–9 then A–F, and the prefix `0x` marks a hex number. Each hex digit is exactly 4 bits, which makes hex easy to line up with binary:
+
+| Hex | Binary | Decimal |
+| --- | --- | --- |
+| `0x0F` | `0000 1111` | 15 |
+| `0x10` | `0001 0000` | 16 |
+| `0xFF` | `1111 1111` | 255 |
+| `0x1000` | `0001 0000 0000 0000` | 4096 |
+
+Sizes use powers of two: 1 **KiB** is 1024 bytes, 1 **MiB** is 1024 KiB, 1 **GiB** is 1024 MiB. You will see `0x1000` (4 KiB) constantly, because it is the usual page size.
+
+## Why are there different kinds of memory?
+
+Fast memory is expensive and has to sit physically close to the CPU, so there is never much of it. Cheap memory is slow. Computers combine several kinds into a **hierarchy**:
+
+<MemoryHierarchy />
+
+- **Registers** are inside the CPU itself.
+- <Term id="cache">Caches</Term> (L1, L2, L3) keep copies of recently used data. They work automatically; your kernel mostly just needs to know they exist.
+- <Term id="ram">RAM</Term> is the main working memory. Everything a running program uses must be in RAM.
+- **Storage** keeps data when the power is off, but the CPU cannot run code directly from it. Data must be copied into RAM first.
+
+<Callout type="note">
+Reading from RAM takes around a hundred times longer than reading from L1 cache. That is why code that touches memory in order, rather than jumping around, is so much faster.
+</Callout>
+
+## Important terminology
+
+### The stack
+
+The <Term id="stack">stack</Term> is a region of memory used for function calls. When a function is called, the return address and its local variables are pushed onto the stack; when it returns, they are popped off. A register called the **stack pointer** tracks the top.
+
+On x86-64, ARM64 and RISC-V the stack conventionally **grows downwards**, towards lower addresses. One of the very first things your kernel's start-up code does is point the stack pointer at some memory it reserved, because C code cannot run without a stack.
+
+### The heap
+
+The <Term id="heap">heap</Term> is memory handed out on request, in any size, and given back later: what `malloc` and `free` manage in a normal program. Your kernel has no `malloc` to begin with. You will write your own once you can manage pages.
+
+### Endianness
+
+A 32-bit number takes 4 bytes. Which byte goes first? That is <Term id="endianness">endianness</Term>.
+
+<PracticalExample title="Storing 0x12345678 at address 0x1000">
+| Address | Little-endian (x86-64, usually ARM64 and RISC-V) | Big-endian (some network formats) |
+| --- | --- | --- |
+| `0x1000` | `0x78` | `0x12` |
+| `0x1001` | `0x56` | `0x34` |
+| `0x1002` | `0x34` | `0x56` |
+| `0x1003` | `0x12` | `0x78` |
+
+Little-endian stores the lowest byte first. It looks backwards when you dump memory byte by byte, but the CPU handles it for you whenever you read the whole number.
+</PracticalExample>
+
+### Alignment
+
+Values are usually **aligned**: a 4-byte number at an address divisible by 4, an 8-byte number at an address divisible by 8. Hardware structures such as page tables must be aligned, often to 4 KiB, or the CPU will misread them.
+
+## How does virtual memory work?
+
+So far an address has meant a real location: a <Term id="physical-address">physical address</Term>. Modern operating systems add a layer of indirection.
+
+With <Term id="virtual-memory">virtual memory</Term>, every address a program uses is a <Term id="virtual-address">virtual address</Term>. Before memory is touched, the <Term id="mmu">MMU</Term> in the CPU translates it to a physical address, using tables the kernel prepares.
+
+<Diagram
+  caption="Two programs use the same virtual address, but the MMU maps each to different physical memory."
+  chart={`flowchart LR
+  subgraph A["Program A"]
+    A1["virtual 0x400000"]
+  end
+  subgraph B["Program B"]
+    B1["virtual 0x400000"]
+  end
+  MMU{{"MMU + page tables"}}
+  subgraph RAM["Physical RAM"]
+    P1["0x0123A000"]
+    P2["0x07F00000"]
+  end
+  A1 --> MMU --> P1
+  B1 --> MMU --> P2`}
+/>
+
+This one trick gives you:
+
+- **Isolation.** Each program has its own map, so it simply cannot name another program's memory.
+- **Simplicity.** Every program can be built to run at the same addresses.
+- **Protection.** Each mapping says whether it is readable, writable, executable, and whether user mode may touch it.
+- **Flexibility.** Memory can be mapped on demand, shared, or swapped to disk.
+
+Memory is managed in fixed-size blocks: a virtual <Term id="page">page</Term> maps to a physical <Term id="frame">frame</Term>, usually 4 KiB each. The Memory management stage covers how to build those tables; the [x86-64 paging reference](/reference/x86-64-paging) shows the exact format.
+
+<Callout type="remember">
+Memory is a numbered row of bytes. With paging on, the numbers your code uses are virtual, and the kernel decides where they really point.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Memory is bytes at addresses, written in hex. `0x1000` is 4 KiB.
+- Registers, caches, RAM and storage trade speed for size.
+- The stack holds function calls and grows down; the heap hands out memory on request.
+- x86-64 is little-endian; hardware structures need correct alignment.
+- Virtual memory gives every program its own translated view of memory.
+
+**Next:** [The boot process](/learn/boot-process): how your kernel gets into memory in the first place.
+</Summary>
