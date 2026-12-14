@@ -1,0 +1,171 @@
+---
+title: Processes and threads
+description: What a process and a thread are, what the kernel stores about each, and how a context switch moves the CPU from one thread to another.
+type: tutorial
+difficulty: advanced
+category: os-features
+order: 1
+estimatedTime: 22
+architecture: x86-64
+prerequisites:
+  - kernel-heap
+  - timers
+related:
+  - scheduling
+  - user-mode-and-system-calls
+sources:
+  - title: OSDev Wiki – Processes and Threads
+    url: https://wiki.osdev.org/Processes_and_Threads
+  - title: OSDev Wiki – Context Switching
+    url: https://wiki.osdev.org/Context_Switching
+  - title: OSDev Wiki – Kernel Multitasking
+    url: https://wiki.osdev.org/Kernel_Multitasking
+---
+
+<LearningObjectives>
+- Explain the difference between a process and a thread.
+- List what the kernel must store to pause and resume a thread.
+- Write a context switch and start a brand-new thread.
+</LearningObjectives>
+
+## What are processes and threads?
+
+A <Term id="process">process</Term> is a running program together with everything it owns: its address space (its page tables), its open files, its permissions. A <Term id="thread">thread</Term> is one line of execution inside a process: a position in the code, a set of register values and a stack.
+
+| | Process | Thread |
+| --- | --- | --- |
+| Represents | A program and its resources | One flow of execution |
+| Owns | Address space, open files, user ID | Registers, stack, scheduling state |
+| Sharing | Isolated from other processes | Shares memory with threads of the same process |
+
+A process starts with one thread and may create more. The kernel itself can also run **kernel threads**, which have no user part at all, for background jobs.
+
+On one core only one thread runs at a time. The illusion of many programs running together comes from the kernel switching between threads many times a second.
+
+## What does the kernel store?
+
+Everything needed to stop a thread and resume it later as if nothing happened:
+
+```c
+enum thread_state { READY, RUNNING, BLOCKED, DEAD };
+
+struct process {
+    int pid;
+    uint64_t *pml4;                /* address space */
+    struct file *files[64];        /* open files (later) */
+    struct process *parent;
+};
+
+struct thread {
+    int tid;
+    struct process *proc;
+    enum thread_state state;
+    uint64_t saved_rsp;            /* kernel stack pointer while not running */
+    void *kernel_stack;            /* base of this thread's kernel stack */
+    struct thread *next;           /* link in the scheduler's queue */
+};
+```
+
+Notice what is *not* in the thread structure: the registers. In the design below they are pushed onto the thread's own kernel stack when it stops, and only the stack pointer is kept. This is compact and simple.
+
+<Callout type="note" title="Every thread needs its own kernel stack">
+When a thread enters the kernel (through a system call or interrupt), the kernel runs on that thread's kernel stack. If two threads shared one, a switch would destroy the other's saved state. Allocate 16 KiB or so per thread, and update the TSS's RSP0 to the current thread's stack top on every switch, so interrupts from user mode land on the right one.
+</Callout>
+
+## The context switch
+
+A <Term id="context-switch">context switch</Term> saves the current thread's state and loads another's. Thanks to the calling convention, a switch function called from C only needs to save the **callee-saved** registers: the compiler already assumes the others may change across any function call.
+
+```nasm
+; void switch_to(uint64_t *old_rsp, uint64_t new_rsp)
+;   rdi = where to store the current stack pointer
+;   rsi = the stack pointer to switch to
+global switch_to
+switch_to:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rdi], rsp        ; save the old thread's stack pointer
+    mov rsp, rsi          ; now we are on the new thread's stack
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret                   ; "returns" into the new thread
+```
+
+The trick is the final `ret`. It pops a return address from the *new* stack, so execution continues wherever the new thread was when it last called `switch_to`. From each thread's point of view, `switch_to` is just a function that takes a while to return.
+
+```c
+void schedule_to(struct thread *next) {
+    struct thread *prev = current;
+    current = next;
+    tss.rsp[0] = (uint64_t)next->kernel_stack + KSTACK_SIZE;
+    if (next->proc->pml4 != prev->proc->pml4)
+        switch_address_space(next->proc->pml4);
+    switch_to(&prev->saved_rsp, next->saved_rsp);
+}
+```
+
+## Starting a brand-new thread
+
+A new thread has never called `switch_to`, so there is nothing to return to. You fake it: build its stack by hand so it looks exactly like a thread that was switched out, with the "return address" pointing at its entry function.
+
+```c
+struct thread *thread_create(struct process *p, void (*entry)(void)) {
+    struct thread *t = kmalloc(sizeof *t);
+    t->proc = p;
+    t->kernel_stack = kmalloc(KSTACK_SIZE);
+    uint64_t *sp = (uint64_t *)((uint8_t *)t->kernel_stack + KSTACK_SIZE);
+
+    /* The stack top is 16-byte aligned. After switch_to's ret, rsp points at
+       the thread_exit slot, so entry() starts with rsp = top - 8: exactly the
+       alignment a normal call would give it. */
+    *--sp = (uint64_t)thread_exit;   /* if entry() ever returns, it lands here */
+    *--sp = (uint64_t)entry;         /* switch_to's ret jumps here */
+    for (int i = 0; i < 6; i++) *--sp = 0;   /* rbp, rbx, r12..r15 */
+
+    t->saved_rsp = (uint64_t)sp;
+    t->state = READY;
+    scheduler_add(t);
+    return t;
+}
+```
+
+<PracticalExample title="Two kernel threads taking turns">
+```c
+void thread_a(void) { for (;;) { kputchar('A'); yield(); } }
+void thread_b(void) { for (;;) { kputchar('B'); yield(); } }
+
+/* in kmain, after the heap works: */
+thread_create(kernel_process, thread_a);
+thread_create(kernel_process, thread_b);
+yield();   /* hand the CPU to the scheduler */
+```
+
+`yield()` picks the next ready thread and calls `schedule_to`. The output is `ABABABAB...`. This is **cooperative** multitasking: threads give up the CPU voluntarily. The [scheduling lesson](/learn/scheduling) makes it **preemptive**, using the timer.
+</PracticalExample>
+
+<Callout type="warning" title="Interrupts during a switch">
+If a timer interrupt arrives halfway through `schedule_to`, the scheduler can be entered again while its data is inconsistent. On a single core, disable interrupts (`cli`) around scheduler code and restore them after. Multi-core kernels need locks as well; see the [multiprocessing lesson](/learn/multiprocessing).
+</Callout>
+
+<Callout type="remember">
+A process owns resources; a thread runs code. A context switch pushes the callee-saved registers, swaps stack pointers and returns into the other thread. A new thread gets a hand-built stack that looks like it was switched out.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Processes hold an address space and resources; threads hold execution state.
+- Each thread needs its own kernel stack; the TSS's RSP0 must follow the current thread.
+- `switch_to` saves callee-saved registers and the stack pointer, then loads another thread's.
+- New threads start from a stack built to look like a paused thread.
+
+**Next:** [Scheduling](/learn/scheduling).
+</Summary>

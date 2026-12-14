@@ -1,0 +1,185 @@
+---
+title: File systems
+description: Turn numbered disk blocks into named files and folders, with a virtual file system layer, file descriptors, and a first look at tar, FAT and ext2.
+type: tutorial
+difficulty: advanced
+category: os-features
+order: 5
+estimatedTime: 25
+architecture: generic
+prerequisites:
+  - storage
+  - user-mode-and-system-calls
+related:
+  - loading-programs
+  - storage
+sources:
+  - title: OSDev Wiki – VFS
+    url: https://wiki.osdev.org/VFS
+  - title: OSDev Wiki – USTAR
+    url: https://wiki.osdev.org/USTAR
+  - title: OSDev Wiki – FAT
+    url: https://wiki.osdev.org/FAT
+  - title: OSDev Wiki – Ext2
+    url: https://wiki.osdev.org/Ext2
+---
+
+<LearningObjectives>
+- Explain what a file system does, and what the VFS layer adds.
+- Implement file descriptors and the `open`, `read`, `write`, `close` system calls.
+- Read files from a tar archive used as an initial ramdisk.
+- Describe how FAT and ext2 lay out data on disk.
+</LearningObjectives>
+
+## What is a file system?
+
+A disk is just numbered blocks. A **file system** is a set of rules for storing named files and folders in those blocks: which blocks belong to which file, what each file is called, how big it is, who may read it. Different file systems (FAT, ext2, NTFS, APFS) follow different rules, but they all answer the same questions.
+
+## The virtual file system
+
+Your kernel will eventually support more than one file system, and some "files" that are not on any disk at all, like a terminal or `/dev/null`. The <Term id="vfs">virtual file system</Term> (VFS) is a common interface that hides those differences. Programs and the rest of the kernel only ever talk to the VFS.
+
+<Diagram
+  caption="System calls go through the VFS, which forwards each operation to the right file system driver."
+  chart={`flowchart TB
+  APP["Program: read(fd, buf, 100)"] --> SC["System call"]
+  SC --> FD["File descriptor table<br/>fd 3 -> open file"]
+  FD --> VFS["VFS: vnode operations"]
+  VFS --> T["tar initrd<br/>mounted at /"]
+  VFS --> F["FAT driver<br/>mounted at /boot"]
+  VFS --> D["devices<br/>mounted at /dev"]
+  F --> BD["Block device layer"]`}
+/>
+
+The central object is the **vnode** (or inode): the kernel's in-memory record of one file or directory, with a table of operations supplied by its file system:
+
+```c
+struct vnode;
+
+struct vnode_ops {
+    int64_t (*read)(struct vnode *, uint64_t offset, void *buf, uint64_t len);
+    int64_t (*write)(struct vnode *, uint64_t offset, const void *buf, uint64_t len);
+    struct vnode *(*lookup)(struct vnode *dir, const char *name);
+    int (*readdir)(struct vnode *dir, uint64_t index, char *name_out);
+};
+
+struct vnode {
+    enum { VFILE, VDIR, VDEVICE } type;
+    uint64_t size;
+    const struct vnode_ops *ops;
+    void *fs_data;               /* the file system's own information */
+};
+```
+
+### Path lookup and mounting
+
+To open `/home/notes.txt`, the VFS starts at the root vnode, calls `lookup(root, "home")`, then `lookup(home, "notes.txt")`. A **mount point** is a directory where the lookup jumps into another file system's root instead, so `/boot` can be a FAT partition while `/` is something else.
+
+## File descriptors
+
+A program refers to an open file by a small number, its **file descriptor**. Each process has a table that maps those numbers to **open file** records, which remember the vnode and the current position:
+
+```c
+struct open_file {
+    struct vnode *node;
+    uint64_t offset;
+    int flags;                  /* read, write, append */
+};
+
+int64_t sys_read(int fd, void *user_buf, uint64_t len) {
+    struct open_file *f = fd_get(current->proc, fd);
+    if (!f) return -9;                                   /* EBADF */
+    if (!user_range_ok(user_buf, len)) return -14;       /* EFAULT */
+    int64_t n = f->node->ops->read(f->node, f->offset, kbuf_for(user_buf, len), len);
+    if (n > 0) f->offset += n;
+    return n;
+}
+```
+
+By convention, descriptors 0, 1 and 2 are standard input, output and error. Point them at your terminal device and `hello.c`'s `write(1, ...)` from the previous lessons goes through the VFS.
+
+## A first file system: tar
+
+The easiest real file system to support is a **tar archive** loaded into memory by the bootloader, used as an **initial ramdisk**. No disk driver needed, and you can build it on your development machine with `tar --format=ustar -cf initrd.tar -C root .`
+
+A USTAR archive is a sequence of 512-byte headers, each followed by the file's data rounded up to 512 bytes:
+
+| Header offset | Field |
+| --- | --- |
+| 0 | File name (100 bytes) |
+| 124 | Size, as an octal number in ASCII (12 bytes) |
+| 156 | Type: `'0'` file, `'5'` directory |
+| 257 | Magic: `"ustar"` |
+| 345 | Name prefix, for long paths (155 bytes) |
+
+```c
+static uint64_t octal(const char *s, int n) {
+    uint64_t v = 0;
+    while (n-- && *s >= '0' && *s <= '7') v = v * 8 + (uint64_t)(*s++ - '0');
+    return v;
+}
+
+/* Returns a pointer to the file's data, or NULL. */
+const void *tar_find(const uint8_t *archive, uint64_t archive_size,
+                     const char *path, uint64_t *size_out) {
+    uint64_t pos = 0;
+    while (pos + 512 <= archive_size) {
+        const char *h = (const char *)archive + pos;
+        if (h[0] == 0) break;                                /* end of archive */
+        uint64_t size = octal(h + 124, 12);
+        if (memcmp(h + 257, "ustar", 5) == 0 && strcmp(h, path) == 0) {
+            *size_out = size;
+            return h + 512;
+        }
+        pos += 512 + ((size + 511) & ~511ull);
+    }
+    return NULL;
+}
+```
+
+Paths in the archive look like `./bin/init` or `bin/init`, depending on how it was created: normalise them once when you build the vnode tree.
+
+## Real disk formats
+
+| | FAT (FAT32) | ext2 |
+| --- | --- | --- |
+| Where you meet it | USB sticks, SD cards, the UEFI system partition | Classic Linux disks; ancestor of ext3 and ext4 |
+| Layout | Boot sector with parameters, then the **file allocation table**, then data clusters | **Superblock** at byte 1024, then block groups, each with bitmaps and an inode table |
+| How a file's blocks are found | Follow a chain through the FAT: each entry names the next cluster | The file's inode lists its blocks: 12 direct pointers, then single, double and triple indirect blocks |
+| Metadata | Name, size, dates and first cluster in 32-byte directory entries; long names stored in extra entries | Owner, permissions, timestamps and link count in the inode; directories map names to inode numbers |
+| Good first project because | Simple, and every OS can read and write it to check your work | Closer to Unix semantics: permissions, hard links |
+
+<Callout type="tip" title="A sensible order">
+Start with a tar initrd to load programs, add a device file for the terminal, then write a FAT32 driver (read-only first) on top of your block device layer. Write support comes last: a bug there destroys data, so test on disk images, never on a real disk you care about.
+</Callout>
+
+<PracticalExample title="ls for your shell">
+With a VFS and a tar file system mounted at `/`, listing a directory is a loop:
+
+```c
+void ls(const char *path) {
+    struct vnode *dir = vfs_lookup(path);
+    if (!dir || dir->type != VDIR) { kprintf("not a directory\n"); return; }
+    char name[256];
+    for (uint64_t i = 0; dir->ops->readdir(dir, i, name) == 0; i++)
+        kprintf("%s\n", name);
+}
+```
+
+The shell from the [keyboard lesson](/learn/keyboard) can now list files, print them with `cat`, and, with the [program loader](/learn/loading-programs), run them.
+</PracticalExample>
+
+<Callout type="remember">
+A file system maps names to disk blocks. The VFS gives every file system the same interface; file descriptors give every process a simple handle; a tar initrd is the quickest way to have files at all.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The VFS hides file system differences behind vnodes and operation tables.
+- Path lookup walks one component at a time; mount points switch file systems.
+- File descriptors index a per-process table of open files with their own offsets.
+- Tar is easy to parse; FAT and ext2 are the classic next steps for real disks.
+
+**Milestone:** run two user programs at once that make system calls. **Next stage:** [Multiprocessing](/learn/multiprocessing).
+</Summary>

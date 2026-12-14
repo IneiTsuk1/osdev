@@ -1,0 +1,166 @@
+---
+title: Loading programs
+description: Read an ELF executable, map its segments into a new address space, set up a stack, and start it running.
+type: tutorial
+difficulty: advanced
+category: os-features
+order: 4
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - user-mode-and-system-calls
+related:
+  - file-systems
+  - linkers-and-linker-scripts
+sources:
+  - title: OSDev Wiki – ELF
+    url: https://wiki.osdev.org/ELF
+  - title: OSDev Wiki – ELF Tutorial
+    url: https://wiki.osdev.org/ELF_Tutorial
+  - title: System V ABI – AMD64 supplement (process initialisation)
+    url: https://gitlab.com/x86-psABIs/x86-64-ABI
+---
+
+<LearningObjectives>
+- Read an ELF header and its program headers.
+- Load each loadable segment with the right permissions.
+- Build a starting stack with `argc` and `argv`.
+- Get a first program into memory before you have a disk driver.
+</LearningObjectives>
+
+## What does loading a program mean?
+
+A compiled program is a file: machine code, constant data and a description of where everything should go. **Loading** it means creating a new process whose address space looks exactly the way the file describes, then starting a thread at the program's entry point.
+
+Programs for hobby kernels, like the kernel itself, are almost always in <Term id="elf">ELF</Term> format. You already know the important idea from the [linker lesson](/learn/linkers-and-linker-scripts): loaders ignore sections and follow **program headers**.
+
+## The ELF header
+
+The file starts with a 64-byte header:
+
+| Offset | Field | Check |
+| --- | --- | --- |
+| `0x00` | Magic | `0x7F 'E' 'L' 'F'` |
+| `0x04` | Class | `2` = 64-bit |
+| `0x05` | Data | `1` = little-endian |
+| `0x10` | `e_type` | `2` = executable (`ET_EXEC`); `3` = position-independent (`ET_DYN`) |
+| `0x12` | `e_machine` | `0x3E` = x86-64 |
+| `0x18` | `e_entry` | Virtual address of the first instruction |
+| `0x20` | `e_phoff` | File offset of the program header table |
+| `0x36` | `e_phentsize` | Size of one program header (56) |
+| `0x38` | `e_phnum` | Number of program headers |
+
+Check every one of these before trusting the rest of the file. A loader is an attack surface: a corrupt file must be rejected, not crash the kernel.
+
+## Program headers
+
+Each program header with type `PT_LOAD` (1) says "map this part of the file here":
+
+| Field | Meaning |
+| --- | --- |
+| `p_offset` | Where the bytes start in the file |
+| `p_vaddr` | Virtual address to load them at |
+| `p_filesz` | How many bytes come from the file |
+| `p_memsz` | How much memory the segment occupies. If larger than `p_filesz`, the rest is zero-filled: that is `.bss` |
+| `p_flags` | Permissions: 4 = read, 2 = write, 1 = execute |
+
+## Loading step by step
+
+<Steps>
+**Create an address space** for the new process, sharing the kernel's upper half, as in the [virtual memory lesson](/learn/virtual-memory-manager).
+
+**For each `PT_LOAD` segment**: check `p_vaddr + p_memsz` stays in the user half; allocate and map enough frames to cover it, with `PTE_USER`, plus `PTE_WRITE` only if the segment is writable and `PTE_NX` unless it is executable.
+
+**Copy `p_filesz` bytes** from the file into the segment, and zero the remaining `p_memsz - p_filesz` bytes.
+
+**Map a user stack**, for example 64 KiB ending at `0x00007FFFFFFFF000`, and leave the page below it unmapped as a guard, so a stack overflow faults instead of silently overwriting other memory.
+
+**Create a thread** that enters user mode at `e_entry` with the stack you built.
+</Steps>
+
+```c
+#define PT_LOAD 1
+
+int elf_load(struct process *p, const uint8_t *file, size_t size, uint64_t *entry) {
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)file;
+    if (size < sizeof *eh || memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0
+        || eh->e_ident[4] != 2 || eh->e_machine != 0x3E || eh->e_type != 2)
+        return -1;                                         /* not ours */
+
+    for (int i = 0; i < eh->e_phnum; i++) {
+        const Elf64_Phdr *ph = (const Elf64_Phdr *)(file + eh->e_phoff + i * eh->e_phentsize);
+        if (ph->p_type != PT_LOAD) continue;
+        if (ph->p_offset + ph->p_filesz > size || ph->p_filesz > ph->p_memsz
+            || ph->p_vaddr + ph->p_memsz >= 0x0000800000000000) return -1;
+
+        uint64_t flags = PTE_USER | (ph->p_flags & 2 ? PTE_WRITE : 0) | (ph->p_flags & 1 ? 0 : PTE_NX);
+        uint64_t start = ph->p_vaddr & ~0xFFFull, end = ph->p_vaddr + ph->p_memsz;
+        for (uint64_t va = start; va < end; va += 4096) {
+            uint64_t frame = alloc_frame();
+            memset(phys_to_virt(frame), 0, 4096);
+            map_page(p->pml4, va, frame, flags);
+            /* Copy the part of the file that falls into this page. */
+            copy_into_page(phys_to_virt(frame), va, ph, file);
+        }
+    }
+    *entry = eh->e_entry;
+    return 0;
+}
+```
+
+`Elf64_Ehdr` and `Elf64_Phdr` are the standard structure definitions from the ELF specification; copy them into a header of your own. `copy_into_page` works out which bytes of `[p_vaddr, p_vaddr + p_filesz)` overlap the page at `va` and copies just those. (A simpler version maps everything writable first, copies with ordinary `memcpy` through the new address space, then fixes permissions.)
+
+## The starting stack
+
+On Linux and other System V systems, a program starts with its arguments on the stack, so `_start` can find them:
+
+```text
+higher addresses
+    strings ("hello\0", "--verbose\0")
+    padding to 16 bytes
+    auxiliary vector (pairs ending in 0, 0)
+    NULL
+    envp pointers ...
+    NULL
+    argv[argc-1] ... argv[0] pointers
+    argc                      <- rsp at entry, 16-byte aligned
+lower addresses
+```
+
+If you plan to port existing C libraries later, follow this layout from the start. If not, any convention you document will do; even "no arguments" is fine for a first program.
+
+## Getting the first program in
+
+You may not have a disk driver or file system yet. Limine can load extra files for you as **modules**: list them in `limine.conf`, add a module request to the kernel, and the response gives each file's address and size in memory.
+
+```text
+/My OS
+    protocol: limine
+    path: boot():/boot/kernel
+    module_path: boot():/boot/init
+```
+
+Build `init` with your cross-compiler using `-static -nostdlib`, and a linker script that puts it at a user address, for example `0x400000`. Your kernel's first process loads it straight from the module, with no disk involved.
+
+<PracticalExample title="Your first init process">
+1. Build `hello.c` from the [system calls lesson](/learn/user-mode-and-system-calls) as a static ELF at `0x400000`.
+2. Add it as a module, and request modules in the kernel.
+3. In `kmain`, after everything is set up: create a process, `elf_load` the module, create a user thread at the entry point, and start the scheduler.
+
+When `Hello from ring 3!` appears, your kernel loaded and ran a separately compiled program, in its own address space, at its own privilege level. That is the core of an operating system.
+</PracticalExample>
+
+<Callout type="remember">
+Loading an ELF program means validating the header, mapping each `PT_LOAD` segment with its permissions, zero-filling the `.bss` part, mapping a stack, and entering user mode at `e_entry`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Loaders follow program headers, not sections.
+- Each `PT_LOAD` segment maps `p_memsz` bytes at `p_vaddr`, copying `p_filesz` from the file and zeroing the rest.
+- Validate every field: a loader must survive hostile files.
+- Limine modules let you load your first program before you have a disk driver.
+
+**Next:** [File systems](/learn/file-systems).
+</Summary>

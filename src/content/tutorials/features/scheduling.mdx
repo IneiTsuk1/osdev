@@ -1,0 +1,164 @@
+---
+title: Scheduling
+description: Decide which thread runs next, take the CPU back with timer interrupts, and put waiting threads to sleep instead of letting them spin.
+type: tutorial
+difficulty: advanced
+category: os-features
+order: 2
+estimatedTime: 18
+architecture: generic
+prerequisites:
+  - processes-and-threads
+related:
+  - timers
+  - multiprocessing
+sources:
+  - title: OSDev Wiki – Scheduling Algorithms
+    url: https://wiki.osdev.org/Scheduling_Algorithms
+  - title: Operating Systems – Three Easy Pieces, chapters 7 to 9 (scheduling)
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/
+---
+
+<LearningObjectives>
+- Explain the scheduler's job and the difference between cooperative and preemptive scheduling.
+- Write a round-robin scheduler driven by the timer.
+- Block and wake threads that are waiting for something.
+- Compare common scheduling policies.
+</LearningObjectives>
+
+## What does the scheduler do?
+
+The <Term id="scheduler">scheduler</Term> answers one question, over and over: *which thread should run next on this CPU, and for how long?* Its goals pull against each other:
+
+- **Responsiveness**: a key press should get a reaction quickly.
+- **Throughput**: get as much total work done as possible.
+- **Fairness**: no thread waits forever.
+- **Efficiency**: deciding should cost almost nothing.
+
+## Cooperative or preemptive?
+
+In **cooperative** scheduling, threads call `yield()` when they are willing to stop. It is simple and was used by early Windows and classic Mac OS, but one thread stuck in a loop freezes everything.
+
+In **preemptive** scheduling, the timer interrupt lets the kernel take the CPU back. Each thread gets a **time slice** (a few milliseconds). When it runs out, the timer handler switches to another thread, whether or not the current one agrees.
+
+## Thread states
+
+<Diagram
+  caption="A thread's life. Only ready threads are candidates for the CPU."
+  chart={`stateDiagram-v2
+  [*] --> Ready: created
+  Ready --> Running: scheduler picks it
+  Running --> Ready: time slice used up, or yield()
+  Running --> Blocked: waits for input, disk, sleep
+  Blocked --> Ready: event happens (woken)
+  Running --> Dead: exits
+  Dead --> [*]: resources freed`}
+/>
+
+The important rule: **blocked threads are not in the run queue.** A thread waiting for a key press must not be picked, or it would just check, find nothing, and waste its slice.
+
+## Round robin
+
+The classic first scheduler. Ready threads wait in a queue; the scheduler takes the one at the front, runs it for one slice, then puts it at the back.
+
+```c
+static struct thread *run_head, *run_tail;   /* queue of READY threads */
+
+void scheduler_add(struct thread *t) {
+    t->state = READY;
+    t->next = NULL;
+    if (run_tail) run_tail->next = t; else run_head = t;
+    run_tail = t;
+}
+
+static struct thread *pick_next(void) {
+    struct thread *t = run_head;
+    if (t) { run_head = t->next; if (!run_head) run_tail = NULL; }
+    return t;
+}
+
+/* Called with interrupts disabled. */
+void schedule(void) {
+    if (current->state == RUNNING) scheduler_add(current);   /* back of the queue */
+    struct thread *next = pick_next();
+    if (!next) next = idle_thread;        /* always have something to run */
+    next->state = RUNNING;
+    if (next != current) schedule_to(next);
+}
+```
+
+The **idle thread** runs when nothing else can. It just loops on `hlt`, so the CPU sleeps until the next interrupt.
+
+## Preemption from the timer
+
+```c
+#define SLICE_TICKS 5        /* 5 ticks of 10 ms = 50 ms */
+static int slice_left = SLICE_TICKS;
+
+void timer_handler(struct interrupt_frame *f) {
+    (void)f;
+    ticks++;
+    wake_sleepers(ticks);    /* move threads whose sleep ended back to READY */
+    lapic_eoi();             /* acknowledge before possibly switching away */
+    if (--slice_left <= 0) {
+        slice_left = SLICE_TICKS;
+        schedule();
+    }
+}
+```
+
+This works because the interrupted thread's full register state was already saved by the interrupt stub on its kernel stack. When `schedule()` switches away and, much later, switches back, the handler simply returns and the stub's `iretq` resumes the thread exactly where it was interrupted.
+
+## Blocking and waking
+
+When a thread must wait, it takes itself off the CPU:
+
+```c
+void block_on(struct wait_queue *q) {      /* interrupts disabled */
+    current->state = BLOCKED;
+    wait_queue_add(q, current);
+    schedule();                             /* not re-queued: it is BLOCKED */
+}
+
+void wake_all(struct wait_queue *q) {
+    struct thread *t;
+    while ((t = wait_queue_pop(q))) scheduler_add(t);
+}
+```
+
+The keyboard handler from the [keyboard lesson](/learn/keyboard) can now call `wake_all(&keyboard_waiters)` after buffering a character, and a shell blocked in `read` wakes up instantly instead of polling.
+
+## Other policies
+
+| Policy | Idea | Trade-off |
+| --- | --- | --- |
+| Round robin | Equal slices in turn | Simple and fair, but ignores priority |
+| Priority levels | Always run the highest-priority ready thread | Low priorities can starve; add aging |
+| Multilevel feedback queue | Threads that use their whole slice drop in priority; threads that block early stay high | Favours interactive programs; used in many classic Unix systems |
+| Fair-share / virtual runtime | Run the thread that has had the least CPU time, weighted by priority | Linux's CFS and EEVDF schedulers work this way |
+
+<PracticalExample title="Seeing preemption work">
+Replace the `yield()` calls in the two test threads from the previous lesson with busy loops:
+
+```c
+void thread_a(void) { for (;;) { kputchar('A'); for (volatile int i = 0; i < 1000000; i++); } }
+void thread_b(void) { for (;;) { kputchar('B'); for (volatile int i = 0; i < 1000000; i++); } }
+```
+
+Neither thread ever gives up the CPU, yet the output still alternates in runs: `AAAAAABBBBBBAAAAAA...`. Each run is one 50 ms time slice. That is preemption.
+</PracticalExample>
+
+<Callout type="remember">
+The scheduler picks the next ready thread. The timer makes it preemptive, blocked threads stay off the run queue until woken, and an idle thread runs when nothing else can.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Cooperative scheduling relies on `yield()`; preemptive scheduling uses the timer.
+- Threads move between ready, running, blocked and dead.
+- Round robin rotates a queue of ready threads, one time slice each.
+- Wait queues let threads sleep until an event wakes them.
+
+**Next:** [User mode and system calls](/learn/user-mode-and-system-calls).
+</Summary>

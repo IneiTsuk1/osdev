@@ -1,0 +1,166 @@
+---
+title: The keyboard
+description: Read key presses from the PS/2 controller, turn scan codes into characters, and pass them to the rest of the kernel.
+type: tutorial
+difficulty: advanced
+category: hardware-interaction
+order: 3
+estimatedTime: 15
+architecture: x86-64
+prerequisites:
+  - interrupt-controllers
+related:
+  - timers
+  - basic-output
+sources:
+  - title: OSDev Wiki – PS/2 Keyboard
+    url: https://wiki.osdev.org/PS/2_Keyboard
+  - title: OSDev Wiki – I8042 PS/2 Controller
+    url: https://wiki.osdev.org/I8042_PS/2_Controller
+---
+
+<LearningObjectives>
+- Describe the path from a key press to your interrupt handler.
+- Read scan codes and tell presses from releases.
+- Track modifier keys and translate scan codes to characters.
+- Buffer input safely between an interrupt handler and the rest of the kernel.
+</LearningObjectives>
+
+## How does a key press reach the kernel?
+
+PCs (and QEMU) still have a **PS/2 controller**, the i8042. The keyboard sends it a code for each key event; the controller stores the byte, and raises IRQ 1. Your handler reads the byte from I/O port `0x60`.
+
+| Port | Read | Write |
+| --- | --- | --- |
+| `0x60` | Data: the next byte from the keyboard | Data to the keyboard |
+| `0x64` | Status (bit 0 set: a byte is waiting in `0x60`) | Commands to the controller |
+
+<Callout type="note" title="USB keyboards">
+Most real keyboards today are USB. Firmware usually emulates a PS/2 keyboard for them at boot ("legacy USB support"), so this code often works on real hardware too. A proper USB keyboard driver needs a USB host controller driver (xHCI) first, which is a much bigger project.
+</Callout>
+
+## Scan codes
+
+The keyboard does not send letters. It sends a **scan code** identifying the physical key, both when it goes down (**make code**) and when it comes up (**break code**). By default the controller translates everything into the old **scan code set 1**, where:
+
+- A press is one byte, such as `0x1E` for the key labelled A.
+- A release is the same byte with the top bit set: `0x9E`.
+- Newer keys (arrows, right Ctrl, and so on) are prefixed with `0xE0`.
+
+| Key | Press | Release |
+| --- | --- | --- |
+| A | `0x1E` | `0x9E` |
+| Enter | `0x1C` | `0x9C` |
+| Left Shift | `0x2A` | `0xAA` |
+| Space | `0x39` | `0xB9` |
+| Up arrow | `0xE0 0x48` | `0xE0 0xC8` |
+
+Scan codes say *which key*, not *which letter*: on a French keyboard the same key is labelled Q. Translating to letters is a separate step, using a **keyboard layout** table.
+
+## The handler
+
+```c
+static const char keymap[128] = {
+    0, 27, '1','2','3','4','5','6','7','8','9','0','-','=','\b',
+    '\t','q','w','e','r','t','y','u','i','o','p','[',']','\n',
+    0, 'a','s','d','f','g','h','j','k','l',';','\'','`',
+    0, '\\','z','x','c','v','b','n','m',',','.','/', 0,
+    '*', 0, ' ',
+};
+static const char keymap_shift[128] = {
+    0, 27, '!','@','#','$','%','^','&','*','(',')','_','+','\b',
+    '\t','Q','W','E','R','T','Y','U','I','O','P','{','}','\n',
+    0, 'A','S','D','F','G','H','J','K','L',':','"','~',
+    0, '|','Z','X','C','V','B','N','M','<','>','?', 0,
+    '*', 0, ' ',
+};
+
+static bool shift, extended;
+
+void keyboard_handler(struct interrupt_frame *f) {
+    (void)f;
+    uint8_t sc = inb(0x60);
+
+    if (sc == 0xE0) {                       /* next byte is an extended key */
+        extended = true;
+    } else {
+        bool released = sc & 0x80;
+        uint8_t key = sc & 0x7F;
+        if (!extended && (key == 0x2A || key == 0x36)) {
+            shift = !released;              /* left or right Shift */
+        } else if (!released && !extended) {
+            char c = (shift ? keymap_shift : keymap)[key];
+            if (c) input_push(c);
+        }
+        extended = false;
+    }
+    lapic_eoi();
+}
+```
+
+The table covers a US layout. Keys it does not list map to 0 and are ignored, which is fine for a first shell.
+
+## Passing input on: a ring buffer
+
+The handler runs at interrupt time, and must be quick. It should not draw on screen or wait for anything. It just stores the character in a **ring buffer**, and the rest of the kernel reads from there when it is ready:
+
+```c
+#define BUF 256
+static volatile char buf[BUF];
+static volatile uint32_t head, tail;    /* head: next write, tail: next read */
+
+void input_push(char c) {                /* called from the interrupt handler */
+    uint32_t next = (head + 1) % BUF;
+    if (next != tail) { buf[head] = c; head = next; }   /* drop the key if full */
+}
+
+int input_pop(void) {                    /* called by the kernel; -1 if empty */
+    if (tail == head) return -1;
+    char c = buf[tail];
+    tail = (tail + 1) % BUF;
+    return c;
+}
+```
+
+With one writer (the interrupt handler) and one reader on a single core, this needs no locks: each side only moves its own index.
+
+<PracticalExample title="A tiny command line">
+```c
+void shell(void) {
+    char line[128];
+    size_t len = 0;
+    kprintf("> ");
+    for (;;) {
+        int c = input_pop();
+        if (c < 0) { __asm__ volatile ("hlt"); continue; }  /* wait for a key */
+        if (c == '\n') {
+            line[len] = 0;
+            kprintf("\nyou typed: %s\n> ", line);
+            len = 0;
+        } else if (c == '\b') {
+            if (len) { len--; kprintf("\b \b"); }
+        } else if (len < sizeof line - 1) {
+            line[len++] = (char)c;
+            kputchar((char)c);
+        }
+    }
+}
+```
+
+This is the first moment your kernel feels interactive. Each command you add here later becomes a test harness for the rest of the system.
+</PracticalExample>
+
+<Callout type="remember">
+The keyboard sends scan codes for key presses and releases through port `0x60` on IRQ 1. Translate them with a layout table, and let the handler do nothing more than buffer the result.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The PS/2 controller raises IRQ 1; read the scan code from port `0x60`.
+- In scan code set 1, releases have the top bit set and extended keys start with `0xE0`.
+- Track modifier keys yourself and translate with a layout table.
+- A ring buffer hands characters from the interrupt handler to the rest of the kernel.
+
+**Next:** [PCI](/learn/pci).
+</Summary>

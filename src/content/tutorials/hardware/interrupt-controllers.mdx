@@ -1,0 +1,180 @@
+---
+title: Interrupt controllers
+description: How device interrupts reach the CPU on a PC, from the legacy PIC to the local APIC and I/O APIC, and how to find them with ACPI.
+type: tutorial
+difficulty: advanced
+category: hardware-interaction
+order: 1
+estimatedTime: 25
+architecture: x86-64
+prerequisites:
+  - interrupts-and-exceptions
+  - virtual-memory-manager
+related:
+  - timers
+  - keyboard
+sources:
+  - title: OSDev Wiki – 8259 PIC
+    url: https://wiki.osdev.org/8259_PIC
+  - title: OSDev Wiki – APIC
+    url: https://wiki.osdev.org/APIC
+  - title: OSDev Wiki – IOAPIC
+    url: https://wiki.osdev.org/IOAPIC
+  - title: OSDev Wiki – MADT
+    url: https://wiki.osdev.org/MADT
+  - title: Intel SDM Volume 3A – Advanced Programmable Interrupt Controller
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+---
+
+<LearningObjectives>
+- Explain what an interrupt controller does between devices and the CPU.
+- Disable the legacy PIC safely.
+- Enable the local APIC and acknowledge interrupts with an end-of-interrupt.
+- Route a device's interrupt through the I/O APIC, using the ACPI MADT.
+</LearningObjectives>
+
+## What is an interrupt controller?
+
+A PC has many devices that can raise interrupts, but a CPU core has essentially one "interrupt" input. An <Term id="interrupt-controller">interrupt controller</Term> sits between them. It collects requests from devices, decides which CPU should handle each one, turns it into a vector number, and waits for that CPU to say it has finished (an **end of interrupt**, or EOI) before sending more of the same kind.
+
+<Diagram
+  caption="On a modern PC, device interrupts go through the I/O APIC to each core's local APIC, which delivers them to the CPU."
+  chart={`flowchart LR
+  KBD["Keyboard<br/>IRQ 1"] --> IOA["I/O APIC<br/>redirection table"]
+  RTC["RTC<br/>IRQ 8"] --> IOA
+  PCI["PCI devices<br/>(or MSI directly)"] --> IOA
+  IOA -- "vector + target CPU" --> L0["Local APIC<br/>CPU 0"]
+  IOA --> L1["Local APIC<br/>CPU 1"]
+  L0 --> C0["Core 0"]
+  L1 --> C1["Core 1"]
+  T0["LAPIC timer"] --> L0`}
+/>
+
+## The legacy PIC
+
+The original PC used the **8259 PIC**: two chained chips handling 15 interrupt lines, IRQ 0 to 15. Every PC still emulates it. You need to know two things about it:
+
+- By default it sends IRQs 0 to 7 to vectors 8 to 15, which collide with CPU exceptions. A timer tick would look like a double fault.
+- On a modern machine you should **disable it** and use the APIC instead. Limine already masks every PIC line, but a careful kernel remaps it away from the exceptions first, so any stray interrupt lands somewhere harmless.
+
+```c
+void pic_disable(void) {
+    outb(0x20, 0x11); outb(0xA0, 0x11);   /* start initialisation */
+    outb(0x21, 0x20); outb(0xA1, 0x28);   /* move vectors to 32..47 */
+    outb(0x21, 0x04); outb(0xA1, 0x02);   /* tell them how they are chained */
+    outb(0x21, 0x01); outb(0xA1, 0x01);   /* 8086 mode */
+    outb(0x21, 0xFF); outb(0xA1, 0xFF);   /* mask every line */
+}
+```
+
+If you want to start with the PIC instead, unmask the lines you need, and send EOI with `outb(0x20, 0x20)` (plus `outb(0xA0, 0x20)` for IRQ 8 to 15) at the end of each handler.
+
+## The local APIC
+
+Every CPU core has its own **local APIC** (LAPIC). It receives interrupts for that core, has a built-in timer, and sends messages to other cores.
+
+Its registers are memory-mapped: a 4 KiB block whose physical address is in the `IA32_APIC_BASE` model-specific register (MSR `0x1B`), normally `0xFEE00000`. Map that page into your address space with caching disabled (`PCD`), because device registers must never be cached.
+
+| Offset | Register | Use |
+| --- | --- | --- |
+| `0x020` | ID | This core's APIC ID |
+| `0x0B0` | EOI | Write 0 to signal end of interrupt |
+| `0x0F0` | Spurious interrupt vector | Bit 8 enables the APIC; low byte is the spurious vector |
+| `0x300`, `0x310` | Interrupt command | Send interrupts to other cores |
+| `0x320` | LVT timer | Timer vector and mode |
+| `0x380`, `0x390`, `0x3E0` | Timer counts and divider | See the [timers lesson](/learn/timers) |
+
+```c
+static volatile uint32_t *lapic;   /* virtual address of the mapped LAPIC page */
+
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static void lapic_write(uint32_t reg, uint32_t value) { lapic[reg / 4] = value; }
+
+void lapic_init(void) {
+    uint64_t phys = rdmsr(0x1B) & 0xFFFFFFFFFF000ull;
+    lapic = map_mmio(phys, 4096);                 /* uncached mapping via your VMM */
+    lapic_write(0x0F0, 0x100 | 0xFF);             /* enable, spurious vector 0xFF */
+}
+
+void lapic_eoi(void) { lapic_write(0x0B0, 0); }
+```
+
+Install a handler for the spurious vector that simply returns *without* sending EOI. Spurious interrupts are rare, harmless leftovers.
+
+## The I/O APIC
+
+The **I/O APIC** receives interrupt lines from devices and forwards each one, as a vector, to a chosen CPU. It has a **redirection table** with one 64-bit entry per input line:
+
+| Bits | Field |
+| --- | --- |
+| 0–7 | Vector to deliver |
+| 8–10 | Delivery mode (000 = fixed) |
+| 11 | Destination mode (0 = physical APIC ID) |
+| 13 | Polarity (0 = active high, 1 = active low) |
+| 15 | Trigger mode (0 = edge, 1 = level) |
+| 16 | Mask (1 = disabled) |
+| 56–63 | Destination APIC ID |
+
+It has only two registers: write a register number to `IOREGSEL` (offset `0x00`), then read or write its value through `IOWIN` (offset `0x10`). Redirection entry *n* is registers `0x10 + 2n` (low half) and `0x11 + 2n` (high half).
+
+```c
+static volatile uint32_t *ioapic;
+
+static void ioapic_write(uint32_t reg, uint32_t value) {
+    ioapic[0] = reg;          /* IOREGSEL */
+    ioapic[4] = value;        /* IOWIN, at byte offset 0x10 */
+}
+
+void ioapic_route(uint8_t gsi, uint8_t vector, uint8_t apic_id, uint32_t flags) {
+    ioapic_write(0x10 + 2 * gsi, vector | flags);       /* unmasked */
+    ioapic_write(0x11 + 2 * gsi, (uint32_t)apic_id << 24);
+}
+```
+
+(This assumes one I/O APIC whose inputs start at 0; larger machines have several, each covering a range of inputs.)
+
+## Finding everything with ACPI
+
+How do you know where the I/O APIC is, and which input the keyboard is wired to? The firmware describes the machine in <Term id="acpi">ACPI</Term> tables. Limine's RSDP request gives you the root pointer; from there the XSDT (or RSDT) lists every table. The one you need is the **MADT** (signature `APIC`). Its entries include:
+
+- **Local APIC** entries: one per CPU core, with its APIC ID.
+- **I/O APIC** entries: its physical address and the first input (**global system interrupt**, GSI) it handles.
+- **Interrupt source overrides**: "legacy IRQ *x* is actually wired to GSI *y*, with this polarity and trigger". The classic example: the PIT's IRQ 0 is usually wired to GSI 2.
+
+<Callout type="warning">
+Always apply the interrupt source overrides. Assuming IRQ *n* equals GSI *n* works for the keyboard in QEMU and fails on real hardware, or for the timer everywhere.
+</Callout>
+
+<PracticalExample title="Enabling the keyboard interrupt">
+1. Disable the PIC and enable the local APIC.
+2. Parse the MADT: note the I/O APIC address and any override for IRQ 1 (usually there is none, so GSI 1).
+3. Route GSI 1 to vector 33 on the current CPU: `ioapic_route(1, 33, lapic_id(), 0)` (edge-triggered, active high, the ISA defaults).
+4. Install a handler for vector 33 that reads the key (see the [keyboard lesson](/learn/keyboard)) and then calls `lapic_eoi()`.
+5. Enable interrupts with `sti`.
+
+Press a key in the QEMU window: your handler runs.
+</PracticalExample>
+
+<Callout type="note" title="MSI">
+PCI Express devices usually skip the I/O APIC entirely with **message-signalled interrupts** (MSI or MSI-X): the device writes a vector straight to a local APIC address. You will use it with modern storage and network cards.
+</Callout>
+
+<Callout type="remember">
+Devices raise interrupts, the I/O APIC turns each into a vector for a chosen CPU, and the local APIC delivers it. Every handler must end with an EOI, or that interrupt never fires again.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The legacy 8259 PIC collides with exceptions by default; remap and mask it.
+- Each core's local APIC is memory-mapped, enabled through the spurious vector register, and acknowledged by writing its EOI register.
+- The I/O APIC's redirection table routes each input line to a vector and a CPU.
+- The ACPI MADT lists cores, I/O APICs and the overrides that map legacy IRQs to inputs.
+
+**Next:** [Timers](/learn/timers).
+</Summary>

@@ -1,0 +1,145 @@
+---
+title: Storage
+description: How disks are addressed in blocks, how to read a sector with the simplest ATA interface, and how AHCI, NVMe and virtio-blk work.
+type: tutorial
+difficulty: advanced
+category: hardware-interaction
+order: 5
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - pci
+related:
+  - file-systems
+  - pci
+sources:
+  - title: OSDev Wiki – ATA PIO Mode
+    url: https://wiki.osdev.org/ATA_PIO_Mode
+  - title: OSDev Wiki – AHCI
+    url: https://wiki.osdev.org/AHCI
+  - title: OSDev Wiki – NVMe
+    url: https://wiki.osdev.org/NVMe
+  - title: OASIS – Virtual I/O Device (VIRTIO) specification
+    url: https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html
+---
+
+<LearningObjectives>
+- Explain blocks, sectors and logical block addressing.
+- Read a sector with ATA PIO.
+- Describe how AHCI and NVMe use command queues and DMA.
+- Design a block device layer that file systems can use.
+</LearningObjectives>
+
+## How is a disk addressed?
+
+To a kernel, a disk is a long row of fixed-size **blocks**, numbered from 0. You cannot read one byte; you read or write whole blocks. The hardware's block is a **sector**, traditionally 512 bytes (many modern drives use 4096 internally). The block number is its **logical block address** (LBA). So "read LBA 2048" means "read the 2049th sector".
+
+Everything else, partitions, file systems and files, is built in software on top of that.
+
+## The simplest interface: ATA PIO
+
+**ATA PIO** is the oldest disk interface still emulated: the CPU writes the request to a few I/O ports and copies each 16-bit word of data itself. It is slow and does not work on modern NVMe-only machines, but it is easy, so it is a good way to see your first sector. Use QEMU's older PC machine (`-M pc`), which has an IDE controller, with `-hda disk.img`.
+
+| Port (primary bus) | Use |
+| --- | --- |
+| `0x1F0` | Data (16 bits at a time) |
+| `0x1F2` | Sector count |
+| `0x1F3`–`0x1F5` | LBA bits 0–23 |
+| `0x1F6` | Drive select and LBA bits 24–27 |
+| `0x1F7` | Command (write) / status (read): bit 7 busy, bit 3 data ready, bit 0 error |
+
+```c
+/* Read one 512-byte sector with 28-bit LBA from the primary master drive. */
+bool ata_read(uint32_t lba, uint16_t *out) {
+    while (inb(0x1F7) & 0x80) {}                 /* wait until not busy */
+    outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F));    /* master, LBA mode */
+    outb(0x1F2, 1);                              /* one sector */
+    outb(0x1F3, lba & 0xFF);
+    outb(0x1F4, (lba >> 8) & 0xFF);
+    outb(0x1F5, (lba >> 16) & 0xFF);
+    outb(0x1F7, 0x20);                           /* READ SECTORS */
+
+    uint8_t status;
+    while ((status = inb(0x1F7)) & 0x80) {}      /* busy */
+    if (status & 0x01) return false;             /* error */
+    while (!(inb(0x1F7) & 0x08)) {}              /* wait for data ready */
+    for (int i = 0; i < 256; i++) out[i] = inw(0x1F0);
+    return true;
+}
+```
+
+Read LBA 0 of a partitioned disk and check bytes 510 and 511: `0x55 0xAA` is the boot signature, your first proof that disk I/O works.
+
+## Modern interfaces: queues and DMA
+
+PIO wastes the CPU on copying. Modern controllers instead use <Term id="dma">DMA</Term> and **command queues**:
+
+<Steps>
+**The kernel writes a command into memory**: "read 8 sectors from LBA 1000 into physical address X".
+
+**It tells the controller** there is a new command, by writing to a register (a "doorbell").
+
+**The controller does the transfer by itself**, straight into RAM.
+
+**It raises an interrupt** when it finishes, and the kernel checks the result.
+</Steps>
+
+The CPU is free to run other tasks during the transfer, and many requests can be outstanding at once.
+
+| Interface | Found in | How it works |
+| --- | --- | --- |
+| **AHCI** | SATA controllers | Registers at PCI BAR5. Each port has a command list of up to 32 slots; each command points to a table with a command FIS and a list of memory regions for DMA |
+| **NVMe** | NVMe SSDs | Pairs of submission and completion queues in memory, up to 65,535 of them, with up to 65,536 entries each, and a doorbell register per queue. An admin queue sets up the I/O queues |
+| **virtio-blk** | Virtual machines (QEMU with `-drive if=virtio`) | A small standard interface designed for VMs, using shared rings of descriptors. The easiest DMA-based driver to write |
+
+<Callout type="tip" title="Which driver to write first">
+In QEMU, **virtio-blk** is the simplest real driver, and AHCI is the best next step for real PCs with SATA. NVMe is the long-term target, since most new machines boot from it. All three use DMA, so they need physical addresses: use frames from your PMM, which you already know the physical address of.
+</Callout>
+
+## A block device layer
+
+File systems should not care which driver is underneath. Give every disk the same small interface:
+
+```c
+struct block_device {
+    const char *name;            /* "ahci0", "nvme0n1" */
+    uint32_t block_size;         /* usually 512 */
+    uint64_t block_count;
+    int (*read)(struct block_device *, uint64_t lba, uint32_t count, void *buf);
+    int (*write)(struct block_device *, uint64_t lba, uint32_t count, const void *buf);
+    void *driver_data;
+};
+```
+
+Two common additions on top:
+
+- **Partitions.** Read the partition table (the GPT header at LBA 1 on modern disks, or the old MBR table at LBA 0), and register each partition as its own block device that adds an offset to every LBA.
+- **A block cache.** Keep recently used blocks in memory. File systems read the same metadata blocks over and over, so a cache makes everything much faster.
+
+<PracticalExample title="Checking for a GPT disk">
+A GPT disk has a header at LBA 1 that begins with the 8 bytes `EFI PART`:
+
+```c
+uint8_t sector[512];
+disk->read(disk, 1, 1, sector);
+if (memcmp(sector, "EFI PART", 8) == 0)
+    kprintf("%s: GPT partition table\n", disk->name);
+```
+
+From there, the header gives the location of the partition entry array, and each entry gives a partition's type, first LBA and last LBA.
+</PracticalExample>
+
+<Callout type="remember">
+A disk is an array of numbered blocks. PIO copies data through the CPU; AHCI, NVMe and virtio use command queues and DMA. Hide every driver behind one block device interface.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Disks are read and written in blocks addressed by LBA.
+- ATA PIO reads a sector through a few I/O ports: simple but slow and legacy.
+- AHCI, NVMe and virtio-blk queue commands in memory and move data with DMA.
+- A block device interface, with partitions and a cache, separates file systems from drivers.
+
+**Milestone:** read a key press and a disk sector with your own drivers. **Next stage:** [Processes and threads](/learn/processes-and-threads).
+</Summary>

@@ -1,0 +1,162 @@
+---
+title: PCI
+description: Discover the devices in a machine by walking the PCI bus, read their configuration space, and find their registers through BARs.
+type: tutorial
+difficulty: advanced
+category: hardware-interaction
+order: 4
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - interrupt-controllers
+related:
+  - storage
+  - networking
+sources:
+  - title: OSDev Wiki – PCI
+    url: https://wiki.osdev.org/PCI
+  - title: OSDev Wiki – PCI Express
+    url: https://wiki.osdev.org/PCI_Express
+  - title: PCI ID Repository
+    url: https://pci-ids.ucw.cz/
+---
+
+<LearningObjectives>
+- Explain what PCI is and why drivers start by scanning it.
+- Read a device's configuration space with port I/O and with ECAM.
+- Identify devices by vendor, device and class code.
+- Find a device's registers through its BARs and enable it.
+</LearningObjectives>
+
+## What is PCI?
+
+**PCI** (and its modern form, PCI Express) is how nearly every significant device in a PC is attached: storage controllers, network cards, graphics, USB controllers. For a kernel, the key feature is that PCI devices **describe themselves**. Each one has a small block of standard registers, its **configuration space**, that says what it is and where its control registers live. So a kernel can discover the hardware instead of being told about it.
+
+Each device is addressed by three numbers: **bus** (0 to 255), **device** (0 to 31) and **function** (0 to 7). One physical card can have several functions, such as a chip with both audio and video.
+
+## Reading configuration space
+
+### The legacy way: ports 0xCF8 and 0xCFC
+
+Write an address to port `0xCF8`, then read 32 bits from port `0xCFC`:
+
+```c
+uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t offset) {
+    uint32_t address = (1u << 31)                 /* enable bit */
+                     | ((uint32_t)bus << 16)
+                     | ((uint32_t)dev << 11)
+                     | ((uint32_t)fn << 8)
+                     | (offset & 0xFC);           /* 4-byte aligned */
+    outl(0xCF8, address);
+    return inl(0xCFC);
+}
+```
+
+This reaches the first 256 bytes of each device's configuration space, which is all you need to get started.
+
+### The modern way: ECAM
+
+PCI Express maps every device's configuration space (4096 bytes each) into physical memory, a scheme called **ECAM**. The ACPI **MCFG** table gives the base address. Device (bus, dev, fn) is at:
+
+```text
+base + (bus << 20) + (dev << 15) + (fn << 12) + offset
+```
+
+Map that region uncached and read it like ordinary memory. ECAM is required for the extended configuration space beyond 256 bytes, and is the only method on non-x86 platforms.
+
+## The configuration header
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `0x00` | 2 | Vendor ID (`0xFFFF` means "no device here") |
+| `0x02` | 2 | Device ID |
+| `0x04` | 2 | Command: bit 0 I/O space, bit 1 memory space, bit 2 bus master (allows DMA) |
+| `0x06` | 2 | Status |
+| `0x09` | 1 | Programming interface |
+| `0x0A` | 1 | Subclass |
+| `0x0B` | 1 | Class |
+| `0x0E` | 1 | Header type (bit 7: device has multiple functions) |
+| `0x10`–`0x24` | 4 each | BAR0 to BAR5 |
+| `0x3C` | 1 | Legacy interrupt line |
+
+The class, subclass and programming interface tell you what kind of device it is, independent of who made it:
+
+| Class / subclass / prog IF | Device |
+| --- | --- |
+| `01 / 06 / 01` | SATA controller (AHCI) |
+| `01 / 08 / 02` | NVMe storage controller |
+| `02 / 00` | Ethernet controller |
+| `03 / 00` | VGA-compatible display |
+| `0C / 03 / 30` | USB 3 controller (xHCI) |
+
+## Scanning the bus
+
+```c
+void pci_scan(void) {
+    for (int bus = 0; bus < 256; bus++)
+    for (int dev = 0; dev < 32; dev++)
+    for (int fn = 0; fn < 8; fn++) {
+        uint32_t id = pci_read32(bus, dev, fn, 0x00);
+        if ((id & 0xFFFF) == 0xFFFF) {
+            if (fn == 0) break;          /* no device in this slot at all */
+            continue;
+        }
+        uint32_t cls = pci_read32(bus, dev, fn, 0x08);
+        kprintf("%x:%x.%x  vendor %x device %x  class %x/%x/%x\n",
+                bus, dev, fn, id & 0xFFFF, id >> 16,
+                cls >> 24, (cls >> 16) & 0xFF, (cls >> 8) & 0xFF);
+        if (fn == 0 && !(pci_read32(bus, dev, 0, 0x0C) & (0x80 << 16)))
+            break;                        /* not multi-function: skip fn 1..7 */
+    }
+}
+```
+
+This brute-force scan checks every possible address. A smarter scan follows PCI-to-PCI bridges to find which buses exist, but on most machines the brute-force version finishes in milliseconds.
+
+## BARs: where the device's registers are
+
+A **base address register** (BAR) says where a device's own registers are mapped:
+
+- **Bit 0 = 1**: an I/O port range. The port base is the value with the low 2 bits cleared.
+- **Bit 0 = 0**: a memory range (MMIO). Bits 1–2 give the type: `00` is a 32-bit address, `10` is a 64-bit address that also uses the next BAR for the upper half. The base is the value with the low 4 bits cleared.
+
+To find a BAR's **size**, write all 1s to it, read it back, clear the low type bits, invert and add 1. Then write back the original value.
+
+```c
+uint64_t bar_size(uint8_t b, uint8_t d, uint8_t f, uint8_t off) {
+    uint32_t orig = pci_read32(b, d, f, off);
+    pci_write32(b, d, f, off, 0xFFFFFFFF);
+    uint32_t mask = pci_read32(b, d, f, off) & ~0xFu;   /* memory BAR */
+    pci_write32(b, d, f, off, orig);
+    return (uint64_t)(~mask) + 1;     /* 32-bit BARs only, for simplicity */
+}
+```
+
+Disable the device's memory decoding (command register bit 1) while probing, so it does not respond at the temporary all-1s address.
+
+<PracticalExample title="Finding the disk controller in QEMU">
+Run QEMU with `-M q35` and scan. You will see something like:
+
+```text
+0:0.0  vendor 8086 device 29c0  class 6/0/0     host bridge
+0:1.0  vendor 1234 device 1111  class 3/0/0     display
+0:1f.2 vendor 8086 device 2922  class 1/6/1     SATA (AHCI)
+```
+
+Vendor `8086` is Intel, and `1/6/1` is an AHCI SATA controller. Its BAR5 holds the AHCI registers. To use it: map BAR5 uncached, set the command register's memory space and bus master bits, and continue in the [storage lesson](/learn/storage). The PCI ID Repository turns vendor and device numbers into names.
+</PracticalExample>
+
+<Callout type="remember">
+PCI devices describe themselves. Scan bus, device and function; identify each by class code; find its registers through its BARs; enable memory space and bus mastering before using it.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Devices are addressed by bus, device and function, and each has a configuration space.
+- Read it with ports `0xCF8`/`0xCFC`, or with ECAM memory found through the ACPI MCFG table.
+- Vendor ID `0xFFFF` means no device; class, subclass and programming interface say what a device is.
+- BARs give each device's I/O or memory registers; size them by writing all 1s.
+
+**Next:** [Storage](/learn/storage).
+</Summary>

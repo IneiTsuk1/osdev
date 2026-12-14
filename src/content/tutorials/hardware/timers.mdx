@@ -1,0 +1,152 @@
+---
+title: Timers
+description: Give your kernel a sense of time with the PIT, the local APIC timer and the TSC, and use timer interrupts to drive the scheduler.
+type: tutorial
+difficulty: advanced
+category: hardware-interaction
+order: 2
+estimatedTime: 20
+architecture: x86-64
+prerequisites:
+  - interrupt-controllers
+related:
+  - scheduling
+  - keyboard
+sources:
+  - title: OSDev Wiki – Programmable Interval Timer
+    url: https://wiki.osdev.org/Programmable_Interval_Timer
+  - title: OSDev Wiki – APIC Timer
+    url: https://wiki.osdev.org/APIC_Timer
+  - title: OSDev Wiki – Timer Interrupt Sources
+    url: https://wiki.osdev.org/Timer_Interrupt_Sources
+  - title: Intel SDM Volume 3A – APIC Timer and Time-Stamp Counter
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+---
+
+<LearningObjectives>
+- Explain the two jobs a timer does: measuring time and interrupting the CPU.
+- Program the PIT for a fixed tick rate.
+- Calibrate and run the local APIC timer.
+- Choose a timer source for a new kernel.
+</LearningObjectives>
+
+## Why does a kernel need timers?
+
+A kernel uses timers for two different jobs:
+
+1. **Interrupting.** A timer interrupt is how the kernel takes the CPU back from a program that never gives it up. Without it there is no preemptive multitasking.
+2. **Measuring.** Sleeping for 10 ms, timing out a disk request, showing the time of day.
+
+A PC has several timers. They differ in precision, cost to read, and whether every core has its own.
+
+| Timer | What it is | Good for |
+| --- | --- | --- |
+| **PIT** | The original PC timer chip, fixed input clock of about 1.193182 MHz | Simple ticks; calibrating other timers |
+| **Local APIC timer** | One per core, built into the local APIC; its speed varies by machine | Per-core scheduler ticks |
+| **TSC** | A 64-bit counter in each core, read with `rdtsc` | Very cheap, precise time measurement |
+| **HPET** | A memory-mapped high-precision timer found through ACPI | Accurate reference time and calibration |
+| **RTC/CMOS** | Battery-backed clock | The date and time at boot |
+
+## The PIT
+
+The PIT counts down from a value you choose, at 1,193,182 ticks per second, and raises IRQ 0 each time it reaches zero. To get a given frequency, divide:
+
+```c
+#define PIT_HZ 1193182
+
+void pit_set_frequency(uint32_t hz) {
+    uint16_t divisor = (uint16_t)(PIT_HZ / hz);   /* 100 Hz -> 11931 */
+    outb(0x43, 0x36);            /* channel 0, low then high byte, mode 3, binary */
+    outb(0x40, divisor & 0xFF);
+    outb(0x40, divisor >> 8);
+}
+```
+
+Route its interrupt through the I/O APIC (remember: IRQ 0 is usually GSI 2, per the MADT override) and count ticks in the handler:
+
+```c
+static volatile uint64_t ticks;
+
+void timer_handler(struct interrupt_frame *f) {
+    (void)f;
+    ticks++;
+    lapic_eoi();
+}
+```
+
+At 100 Hz, `ticks` advances once every 10 ms. That is enough to build `sleep` and a first scheduler.
+
+## The local APIC timer
+
+The PIT is shared by the whole machine. With several cores, each one needs its own tick, which is what the local APIC timer provides. Its registers live in the local APIC page:
+
+| Offset | Register |
+| --- | --- |
+| `0x320` | LVT timer: vector (bits 0–7), mask (bit 16), mode (bits 17–18: 00 one-shot, 01 periodic, 10 TSC-deadline) |
+| `0x380` | Initial count: writing it starts the countdown |
+| `0x390` | Current count (read only) |
+| `0x3E0` | Divide configuration: `0x3` divides the input clock by 16 |
+
+The catch: its input frequency differs between machines, so you must **calibrate** it against a timer whose speed you know.
+
+<Steps>
+**Set the divider** to 16 and the initial count to `0xFFFFFFFF`, with the timer masked.
+
+**Wait a known time**, such as 10 ms, using the PIT (or the HPET).
+
+**Read the current count.** `0xFFFFFFFF - current` is how many APIC timer ticks happen in 10 ms.
+
+**Start periodic mode** with that count as the initial count, and your vector unmasked.
+</Steps>
+
+```c
+void lapic_timer_start(uint8_t vector, uint32_t ticks_per_10ms) {
+    lapic_write(0x3E0, 0x3);                       /* divide by 16 */
+    lapic_write(0x320, vector | (1u << 17));       /* periodic mode, unmasked */
+    lapic_write(0x380, ticks_per_10ms);            /* start: fires every 10 ms */
+}
+```
+
+## The TSC
+
+The time-stamp counter counts up continuously, and reading it with `rdtsc` takes only a few cycles. Modern CPUs have an **invariant TSC** (CPUID leaf `0x80000007`, EDX bit 8) that ticks at a constant rate regardless of power saving, which makes it the best clock for measuring short intervals. You still need its frequency: calibrate it like the APIC timer, or use Limine's TSC frequency request where available.
+
+```c
+static inline uint64_t rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+```
+
+<PracticalExample title="A sleep function">
+```c
+void sleep_ms(uint64_t ms) {
+    uint64_t end = ticks + (ms + 9) / 10;   /* 100 Hz: one tick per 10 ms */
+    while (ticks < end) {
+        __asm__ volatile ("hlt");          /* sleep until the next interrupt */
+    }
+}
+```
+
+`hlt` stops the core until the next interrupt arrives, so waiting uses almost no power. `ticks` must be `volatile`: the compiler cannot see the interrupt handler changing it. Once you have a scheduler, sleeping tasks are put on a wait list instead, so the core can run something else.
+</PracticalExample>
+
+<Callout type="tip" title="Which timer should you start with?">
+Use the PIT for your first ticks: it needs no calibration. Then calibrate the local APIC timer from it, and use the APIC timer for scheduling and the TSC for timestamps. Keep the PIT only for calibration.
+</Callout>
+
+<Callout type="remember">
+Timers interrupt the CPU and measure time. The PIT has a known frequency; the local APIC timer is per-core but must be calibrated; the TSC is the cheapest clock to read.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Preemptive multitasking depends on a timer interrupt.
+- The PIT divides a 1.193182 MHz clock; a divisor of 11931 gives about 100 Hz.
+- The local APIC timer is per core and must be calibrated against a known timer.
+- The invariant TSC is ideal for measuring time; `hlt` makes waiting cheap.
+
+**Next:** [The keyboard](/learn/keyboard).
+</Summary>

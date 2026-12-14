@@ -1,0 +1,204 @@
+---
+title: User mode and system calls
+description: Run code in ring 3 where it cannot harm the kernel, and give it a safe, fast way to ask the kernel for help.
+type: tutorial
+difficulty: advanced
+category: os-features
+order: 3
+estimatedTime: 25
+architecture: x86-64
+prerequisites:
+  - scheduling
+  - gdt-and-tss
+related:
+  - loading-programs
+  - security
+sources:
+  - title: Intel SDM Volume 2 – SYSCALL and SYSRET instructions
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Getting to Ring 3
+    url: https://wiki.osdev.org/Getting_to_Ring_3
+  - title: OSDev Wiki – SYSENTER / SYSCALL
+    url: https://wiki.osdev.org/SYSENTER
+  - title: OSDev Wiki – System Calls
+    url: https://wiki.osdev.org/System_Calls
+---
+
+<LearningObjectives>
+- Enter user mode for the first time with `iretq`.
+- Set up the `syscall` instruction and write its entry point.
+- Define a system call convention and a dispatch table.
+- Handle pointers from user programs safely.
+</LearningObjectives>
+
+## Why user mode?
+
+So far every line of code has run in ring 0, the CPU's <Term id="kernel-mode">kernel mode</Term>, where anything is allowed. Programs must not run that way: one bug or one malicious program could take over the machine. In ring 3, <Term id="user-mode">user mode</Term>:
+
+- Privileged instructions (`cli`, `hlt`, writing `CR3`, port I/O by default) raise a general protection fault.
+- Pages without the user bit in their page table entries cannot be touched.
+- The only ways into the kernel are interrupts, exceptions, and the entry points the kernel chose.
+
+A <Term id="system-call">system call</Term> is that chosen entry point: the program asks, the kernel checks the request, does the work, and returns.
+
+## Entering user mode for the first time
+
+The CPU only lowers privilege when *returning*. So to start a program you fake a return from an interrupt: push the frame `iretq` expects, describing where user code should start, then execute `iretq`.
+
+```c
+/* GDT from the GDT lesson: user data 0x18, user code 0x20; | 3 sets RPL 3. */
+#define USER_DS (0x18 | 3)
+#define USER_CS (0x20 | 3)
+
+noreturn void enter_user_mode(uint64_t entry, uint64_t user_stack_top) {
+    __asm__ volatile (
+        "pushq %0\n"         /* SS */
+        "pushq %1\n"         /* RSP */
+        "pushq $0x202\n"     /* RFLAGS: interrupts enabled (bit 9) */
+        "pushq %2\n"         /* CS */
+        "pushq %3\n"         /* RIP */
+        "iretq\n"
+        : : "i"(USER_DS), "r"(user_stack_top), "i"(USER_CS), "r"(entry) : "memory");
+    __builtin_unreachable();
+}
+```
+
+Before calling it, the program's code and stack must be mapped with `PTE_USER` (at every level), and the TSS's `RSP0` must point to this thread's kernel stack, so the first interrupt from user mode has somewhere safe to land.
+
+## The syscall instruction
+
+You could use a software interrupt (`int 0x80` with an IDT gate marked DPL 3) for system calls. It works, and is a fine first step. x86-64 also has a dedicated, much faster pair of instructions: `syscall` to enter the kernel and `sysretq` to return. They are configured through model-specific registers (MSRs):
+
+| MSR | Number | Set to |
+| --- | --- | --- |
+| `IA32_EFER` | `0xC0000080` | Set bit 0 (SCE) to enable `syscall` |
+| `IA32_STAR` | `0xC0000081` | Bits 32–47: kernel CS (`0x08`; kernel SS is CS + 8). Bits 48–63: user base (`0x10`; user SS = base + 8, user CS = base + 16) |
+| `IA32_LSTAR` | `0xC0000082` | Address of your system call entry point |
+| `IA32_FMASK` | `0xC0000084` | RFLAGS bits to clear on entry: at least IF (`0x200`) and DF (`0x400`) |
+
+```c
+static inline void wrmsr(uint32_t msr, uint64_t v) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)));
+}
+
+void syscall_init(void) {
+    wrmsr(0xC0000080, rdmsr(0xC0000080) | 1);
+    wrmsr(0xC0000081, (0x10ull << 48) | (0x08ull << 32));
+    wrmsr(0xC0000082, (uint64_t)syscall_entry);
+    wrmsr(0xC0000084, 0x200 | 0x400 | 0x100 | 0x40000);   /* IF, DF, TF, AC */
+}
+```
+
+With the user base `0x10`, `sysretq` loads SS = `0x18 | 3` and CS = `0x20 | 3`: user data, then user code. That is why the GDT lesson put them in that order.
+
+### What syscall does, and does not do
+
+`syscall` saves the user's `RIP` in `RCX` and `RFLAGS` in `R11`, loads the kernel CS and SS, clears the FMASK bits, and jumps to LSTAR. It does **not** switch stacks: `RSP` still points at the user's stack, which you must not trust. The entry stub has to switch to the kernel stack itself, using per-CPU data reached through the `GS` base and the `swapgs` instruction:
+
+```nasm
+; Per-CPU data, pointed to by the kernel GS base:
+;   gs:0  scratch slot for the user RSP
+;   gs:8  this thread's kernel stack top
+global syscall_entry
+syscall_entry:
+    swapgs                      ; GS base := kernel per-CPU data
+    mov [gs:0], rsp             ; save the user stack pointer
+    mov rsp, [gs:8]             ; switch to the kernel stack
+    push qword [gs:0]           ; keep the user RSP on the kernel stack
+    push rcx                    ; user RIP
+    push r11                    ; user RFLAGS
+    ; ... save rdi, rsi, rdx, r8, r9, r10 (an even number of pushes keeps
+    ;     the stack 16-byte aligned at the call below) ...
+    push rax                    ; 7th C argument, on the stack: the call number
+    mov rcx, r10                ; 4th argument: user passes it in r10 (rcx is taken)
+    call syscall_dispatch       ; arguments in rdi, rsi, rdx, rcx, r8, r9
+    add rsp, 8                  ; drop the number; the result is in rax
+    ; ... restore rdi, rsi, rdx, r8, r9, r10 ...
+    pop r11
+    pop rcx
+    pop rsp                     ; back to the user stack
+    swapgs                      ; GS base := user value
+    o64 sysret                  ; return to ring 3 (sysretq)
+```
+
+The elided lines are plain pushes and pops. Save every register the user expects back (everything except `rax`, `rcx` and `r11`), and keep interrupts off until you are on the kernel stack, which FMASK guarantees by clearing IF on entry. With one CPU, `gs:8` is simply the current thread's kernel stack top, updated on every context switch.
+
+## A system call convention
+
+Decide, and document, how programs pass a request. Following Linux's x86-64 convention is a good idea, because it is well known:
+
+| Register | Holds |
+| --- | --- |
+| `rax` | System call number; on return, the result (negative means an error) |
+| `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` | Arguments 1 to 6 |
+| `rcx`, `r11` | Destroyed by `syscall` itself |
+
+The kernel side is a table indexed by number:
+
+```c
+typedef int64_t (*syscall_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+static syscall_fn table[] = {
+    [0] = sys_read,
+    [1] = sys_write,
+    [60] = sys_exit,
+};
+
+int64_t syscall_dispatch(uint64_t a1, uint64_t a2, uint64_t a3,
+                         uint64_t a4, uint64_t a5, uint64_t a6, uint64_t number) {
+    if (number >= sizeof table / sizeof *table || !table[number]) return -38;  /* ENOSYS */
+    return table[number](a1, a2, a3, a4, a5, a6);
+}
+```
+
+## Never trust a pointer from user space
+
+`write(fd, buffer, length)` hands the kernel an address. A malicious program can pass a kernel address and trick the kernel into reading its own secrets, or an unmapped address to crash it. Before using any user pointer:
+
+<Steps>
+**Check the range is in the user half**: `buffer + length` must not overflow and must stay below `0x0000800000000000`.
+
+**Check it is mapped with user permission**, or be ready to handle the page fault it causes during the copy.
+
+**Copy it into kernel memory** (`copy_from_user`) and work on the copy, so the program cannot change it while the kernel is checking it.
+</Steps>
+
+<Callout type="tip" title="SMEP and SMAP">
+Modern CPUs can enforce some of this. **SMEP** (CR4 bit 20) stops the kernel from executing user pages; **SMAP** (CR4 bit 21) stops it from reading or writing them except inside explicit `stac` ... `clac` windows. Turn both on once your user-copy functions are in place: they turn whole classes of bugs into immediate, visible faults.
+</Callout>
+
+<PracticalExample title="Hello from user mode">
+A user program needs no C library to make a system call:
+
+```c
+/* user/hello.c — built with -ffreestanding -nostdlib -static */
+static long sys(long n, long a, long b, long c) {
+    long ret;
+    __asm__ volatile ("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c)
+                      : "rcx", "r11", "memory");
+    return ret;
+}
+
+void _start(void) {
+    sys(1, 1, (long)"Hello from ring 3!\n", 19);   /* write(1, msg, 19) */
+    sys(60, 0, 0, 0);                              /* exit(0) */
+}
+```
+
+Map it, enter user mode at `_start`, and your kernel's `sys_write` prints the message. Then test the protection: a user program that executes `cli` should be stopped by a general protection fault, and your kernel should kill *that program*, not panic.
+</PracticalExample>
+
+<Callout type="remember">
+User code runs in ring 3 and enters the kernel only through system calls, interrupts and exceptions. `syscall` is fast but does not switch stacks, and every pointer from user space must be checked and copied.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The CPU lowers privilege by returning: build an `iretq` frame with user CS, SS, RIP and RSP.
+- `syscall` and `sysretq` are configured with the EFER, STAR, LSTAR and FMASK MSRs.
+- The entry stub must `swapgs` and switch to the kernel stack before anything else.
+- Use a clear register convention and a dispatch table; validate and copy every user pointer.
+
+**Next:** [Loading programs](/learn/loading-programs).
+</Summary>
