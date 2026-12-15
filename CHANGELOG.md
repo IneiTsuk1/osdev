@@ -23,7 +23,7 @@ Build your own OS: Extra 2, a Unix-style shell, and Extra 3, bigger tools.
 - Step 34 opens file descriptors 0, 1 and 2 for user programs: their output goes through pipes and redirects, they read piped input or typed lines until Ctrl+D, exit codes reach `$?` (130 for Ctrl+C, 139 for a crash), and a `getenv` system call gives them the exported variables. New programs `upper` and `printenv`; `cat` reads standard input
 - Step 35 adds `edit`, a full-screen text editor with keys like nano (save, quit with a question, cut and paste lines, find, Page Up and Page Down, sideways scrolling), and console functions to draw anywhere on the screen
 - Step 36 adds symbolic links (fast and slow, as in ext2) and hard links, path resolution that follows links with a limit of 8, `ln`, `ln -s` and `readlink`, and `ls -l` arrows. `rm -r` and `find` do not follow links
-- Step 37 adds `tar -cf`, `-tf` and `-xf` with `v`, in the ustar format, checked against GNU tar in both directions, refusing names with `..`
+- Step 37 adds `tar -cf`, `-tf` and `-xf` with `v`, in the ustar format, checked against GNU tar in both directions, refusing names with `..` and anything that would be written through a symbolic link, and reading GNU long names (`L` and `K` entries)
 - Book pointers for the new steps on the Resources page
 
 ## 0.10.0

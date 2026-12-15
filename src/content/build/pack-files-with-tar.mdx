@@ -26,6 +26,8 @@ sources:
 - Pack a directory tree with `tar -cf`, keeping directories and symbolic links as what they are.
 - List an archive with `tar -tf` and `tar -tvf`, and unpack it with `tar -xf`.
 - Refuse unsafe names such as `../evil.txt`, so an archive cannot write outside where you unpack it.
+- Refuse to write **through** a symbolic link, so an archive cannot make `x -> /bin` and then replace `x/cat`.
+- Read GNU tar's long names, which come in extra `././@LongLink` entries.
 - Check our archives with `tar` on Linux, and unpack an archive made on Linux.
 </LearningObjectives>
 
@@ -78,9 +80,27 @@ An archive is data from someone else, and its names can say anything. If `tar -x
 - stores names without a leading `/` when packing (`tar -cf x.tar /docs` stores `docs/`), as GNU tar does;
 - refuses, when unpacking, any name that starts with `/` or has a `..` part.
 
-<Callout type="warning" title="Links can be used the same way">
-A careful unpacker also checks that no entry is written **through** a symbolic link that came earlier in the same archive (an archive could make `x -> /bin`, then write `x/cat`). Real tar programs check this. Ours does not, which is fine for a teaching kernel, and makes a good exercise.
-</Callout>
+Names are not the only trick. An archive can first make a symbolic link, then write a file **through** it:
+
+```text
+x -> /bin          a symbolic link: allowed, it is just a name
+x/cat              a file inside "x"... which is really /bin/cat
+```
+
+Neither name has a `..` or a leading `/`, yet unpacking would replace `/bin/cat`. So, before writing an entry, our `tar` looks at every directory on the way to it, below where you are unpacking, and refuses if one of them is a symbolic link. bsdtar does the same by default; GNU tar instead holds back links until the rest of the archive is unpacked. And if the entry's own name is an old link, the link is removed first rather than followed, so `x` followed by a file called `x` replaces the link instead of writing into `/bin`.
+
+## GNU tar's long names
+
+The ustar header has room for a 155-byte prefix and a 100-byte name, and the link target gets only 100 bytes. GNU tar's own format, which it writes unless you ask for `--format=ustar`, solves this differently: before an entry whose name is too long, it adds an extra entry called `././@LongLink` with type `L`, whose **data** is the full name, ending in `'\0'`. Type `K` does the same for a long link target. Its headers say `ustar` followed by two spaces, where ustar has `ustar` and `'\0'`.
+
+```text
+header  "././@LongLink"   type L, size 107
+data    "d/a-very-long-directory-name-.../and-a-file-name-...-one-hundred.txt\0"
+header  "d/a-very-long-directory-name-.../and-a-file-name-th"   type 0  (cut at 100)
+data    the file's text
+```
+
+So the unpacker remembers the name from the `L` (or the target from the `K`) and uses it for the very next entry, in place of the cut-off one in its header.
 
 ## The tar command: src/tar.c
 
@@ -374,27 +394,51 @@ static void make_parents(const char *path) {
     }
 }
 
-static void extract_entry(const struct tar_header *h, const char *name,
+/* Does any directory on the way to `path` (a full path) lie under `base`
+   and turn out to be a symbolic link? An archive could make "x -> /bin"
+   and then hold "x/cat": writing that would go through the link and
+   replace /bin/cat. So, like bsdtar, we never unpack through a link. */
+static bool through_link(const char *base, const char *path) {
+    char partial[PATH_MAX];
+    size_t start = strlen(base);                 /* only check below where we unpack */
+    if (start == 1) start = 0;                   /* base "/": check from the start */
+    for (size_t i = start + 1; path[i]; i++) {
+        if (path[i] != '/') continue;
+        memcpy(partial, path, i);
+        partial[i] = '\0';
+        struct vfs_node node;
+        if (vfs_find_link(partial, &node) && vfs_is_link(&node)) return true;
+    }
+    return false;
+}
+
+static void extract_entry(char type, const char *name, const char *target,
                           const uint8_t *data, uint64_t size) {
-    char path[PATH_MAX];
-    if (!shell_path(name, path)) return;
+    char base[PATH_MAX], path[PATH_MAX];
+    if (!shell_path(".", base) || !shell_path(name, path)) return;
+    if (through_link(base, path)) {
+        shell_error("tar: skipping %s (it would be written through a symbolic link)\n", name);
+        return;
+    }
     make_parents(path);
     struct vfs_node node;
-    if (h->type == '5') {
-        if (!vfs_find(path, &node) && !vfs_create(path, true, &node)) {
+    bool exists = vfs_find_link(path, &node);
+    /* An old link with this name is replaced, never followed. */
+    if (exists && vfs_is_link(&node)) {
+        vfs_remove(path);
+        exists = false;
+    }
+    if (type == '5') {
+        if (!exists && !vfs_create(path, true, &node)) {
             shell_error("tar: could not make %s\n", name);
         }
-    } else if (h->type == '2') {
-        char target[101];
-        size_t n = 0;
-        while (n < 100 && h->linkname[n]) { target[n] = h->linkname[n]; n++; }
-        target[n] = '\0';
-        if (vfs_find_link(path, &node)) vfs_remove(path);   /* replace an old one */
+    } else if (type == '2') {
+        if (exists) vfs_remove(path);
         if (!vfs_symlink(target, path)) shell_error("tar: could not make the link %s\n", name);
-    } else if (h->type == '0' || h->type == '\0') {
+    } else if (type == '0' || type == '\0') {
         shell_write_file(name, (const char *)data, size, false);
     } else {
-        shell_error("tar: skipping %s (type %c is not supported)\n", name, h->type);
+        shell_error("tar: skipping %s (type %c is not supported)\n", name, type);
     }
 }
 
@@ -418,6 +462,9 @@ static void read_archive(const char *archive_name, bool extract, bool verbose) {
         kfree(data);
         return;
     }
+    static char long_name[PATH_MAX], long_link[PATH_MAX];
+    long_name[0] = long_link[0] = '\0';
+    bool skip_next = false;
     uint64_t offset = 0;
     while (offset + BLOCK <= file.size) {
         const struct tar_header *h = (const struct tar_header *)(data + offset);
@@ -433,8 +480,40 @@ static void read_archive(const char *archive_name, bool extract, bool verbose) {
             shell_error("tar: %s ends too soon\n", archive_name);
             break;
         }
-        char name[PATH_MAX];
-        entry_name(h, name, sizeof(name));
+        const uint8_t *entry_data = data + offset + BLOCK;
+        offset += BLOCK + data_blocks * BLOCK;
+
+        /* GNU tar's own format: a name or link target longer than 100
+           bytes comes first, as the data of an entry of type 'L' (name)
+           or 'K' (link target) called "././@LongLink". It belongs to the
+           entry that follows. */
+        if (h->type == 'L' || h->type == 'K') {
+            char *into = h->type == 'L' ? long_name : long_link;
+            if (size == 0 || size > PATH_MAX) {
+                shell_error("tar: a name in %s is too long for this kernel\n", archive_name);
+                into[0] = '\0';
+                skip_next = true;
+                continue;
+            }
+            memcpy(into, entry_data, size);
+            into[size - 1] = '\0';                  /* the data ends with '\0' */
+            continue;
+        }
+        if (skip_next) {                             /* its long name did not fit */
+            skip_next = false;
+            long_name[0] = long_link[0] = '\0';
+            continue;
+        }
+        char name[PATH_MAX], target[PATH_MAX];
+        if (long_name[0]) memcpy(name, long_name, sizeof(name));
+        else entry_name(h, name, sizeof(name));
+        if (long_link[0]) {
+            memcpy(target, long_link, sizeof(target));
+        } else {
+            memcpy(target, h->linkname, 100);        /* may fill all 100 bytes */
+            target[100] = '\0';
+        }
+        long_name[0] = long_link[0] = '\0';
 
         if (!extract || verbose) {
             if (!extract && verbose) {           /* tar -tvf: like ls -l */
@@ -444,22 +523,16 @@ static void read_archive(const char *archive_name, bool extract, bool verbose) {
                 unix_to_date(get_octal(h->mtime, sizeof(h->mtime)), &t);
                 kprintf("%s %8lu %d-%02d-%02d %02d:%02d %s", mode, size,
                         t.year, t.month, t.day, t.hour, t.minute, name);
-                if (h->type == '2') {
-                    char target[101];               /* linkname may fill all 100 bytes */
-                    memcpy(target, h->linkname, 100);
-                    target[100] = '\0';
-                    kprintf(" -> %s", target);
-                }
+                if (h->type == '2') kprintf(" -> %s", target);
                 kprintf("\n");
             } else {
                 kprintf("%s\n", name);
             }
         }
         if (extract) {
-            if (safe_name(name)) extract_entry(h, name, data + offset + BLOCK, size);
+            if (safe_name(name)) extract_entry(h->type, name, target, entry_data, size);
             else shell_error("tar: skipping %s (outside this directory)\n", name);
         }
-        offset += BLOCK + data_blocks * BLOCK;
     }
     kfree(data);
 }
@@ -530,7 +603,8 @@ const struct command tar_commands[] = {
 - **Reading an archive.** `read_archive` loads the file, checks it is whole blocks and at least 1024 bytes, then walks the headers. Each must have the `ustar` magic and the right checksum. An empty name means the zero blocks at the end.
 - **`entry_name`** joins `prefix` and `name`, which need not end in `'\0'` when they are full.
 - **Listing.** `-t` prints names; `-tv` prints mode, size, date and name, like `ls -l`.
-- **Unpacking.** `safe_name` refuses absolute names and `..`. `extract_entry` makes missing parent directories with `make_parents`, then makes a directory, a link, or a file. Other types, such as device files, are skipped with a message.
+- **Long names.** In `read_archive`, an entry of type `L` or `K` is not shown or unpacked: its data is copied into `long_name` or `long_link`, which the next entry uses in place of its own `name` or `linkname`, and then both are cleared. A name longer than our `PATH_MAX` skips that next entry with a message.
+- **Unpacking.** `safe_name` refuses absolute names and `..`. `through_link` checks each directory on the way to the entry, below the directory you are unpacking in, with `vfs_find_link`, and refuses if any is a symbolic link. `extract_entry` removes an old link with the entry's own name, makes missing parent directories with `make_parents`, then makes a directory, a link, or a file. Other types, such as device files, are skipped with a message.
 - **`cmd_tar`** reads the letters of the first word: one of `c`, `t` or `x`, then `v` and `f` in any order. The `-` is optional, so `tar xf a.tar` works as it does on Linux.
 </What>
 <Why>
@@ -648,15 +722,41 @@ tar: skipping ../evil.txt (outside this directory)
 ls: no such file or directory: /evil.txt
 ```
 
-<Callout type="note" title="GNU tar's default format">
-Without `--format=ustar`, GNU tar writes its own "gnu" format, which marks headers with `ustar  ` (with two spaces) and stores long names in extra entries of type `L`. Our `tar` checks only the first five letters of the magic, so simple GNU archives still list and unpack. A name over 100 bytes would show up as a skipped `././@LongLink` entry, and the file after it would be unpacked with its name cut short.
-</Callout>
+A GNU-format archive with names over 100 bytes works too. Python's `tarfile` module makes one easily (with `format=tarfile.GNU_FORMAT`), or GNU tar with its default format. Here the file name is 106 bytes and the link target 112, so the archive holds an `L` and a `K` entry:
+
+```text
+root:/home> tar -tvf long.tar
+drwxr-xr-x        0 2026-12-15 04:25 d/
+drwxr-xr-x        0 2026-12-15 04:25 d/a-very-long-directory-name-for-testing-gnu-tar/
+-rw-r--r--       16 2026-12-15 04:25 d/a-very-long-directory-name-for-testing-gnu-tar/and-a-file-name-that-pushes-the-path-past-one-hundred.txt
+lrw-r--r--        0 2026-12-15 04:25 d/lnk -> /home/d/a-very-long-directory-name-for-testing-gnu-tar/and-a-file-name-that-pushes-the-path-past-one-hundred.txt
+root:/home> tar -xf long.tar; cat d/lnk
+long name works
+```
+
+And an archive that tries to write through a link of its own (`x -> /bin`, then `x/cat`) unpacks everything except that file:
+
+```text
+root:/home> tar -xvf slip.tar
+x
+x/cat
+tar: skipping x/cat (it would be written through a symbolic link)
+ok.txt
+root:/home> ls -l x ok.txt; ls -l /bin/cat
+-rw-r--r--  1        5 2026-12-15 04:25  ok.txt
+lrwxrwxrwx  1        4 2026-12-15 04:25  x -> /bin
+-rwxr-xr-x  1     8792 2026-12-15 04:24  /bin/cat
+```
+
+`/bin/cat` is still the real program, 8792 bytes.
 
 <Callout type="danger" title="If something goes wrong">
 - **Linux tar says "checksum error" or "This does not look like a tar archive"**: the checksum must be summed with the checksum field counted as eight spaces, and written as six octal digits, `'\0'` and a space. Changing `linkname` after the first sum means summing again, as `add_path` does.
 - **Linux tar shows wrong sizes or dates**: a number was written in decimal. Every numeric field is octal text.
 - **Unpacking gives files full of other files' text**: the data was not padded to whole blocks, so every header after it is read from the wrong place.
 - **`tar -tf` of an empty file says nothing**: check the "is it whole blocks, at least two" test at the start of `read_archive`.
+- **A long name unpacks as `././@LongLink`, or is cut at 100 characters**: the `L` entry must be read before anything is printed or unpacked, and its name used for the next entry only.
+- **`slip.tar` replaces `/bin/cat`**: `through_link` must use `vfs_find_link`; `vfs_find` follows the link and sees a directory.
 - **`tar -cf x.tar .` never finishes, or the archive contains itself**: `add_path` must skip the archive's own path.
 </Callout>
 
@@ -666,7 +766,8 @@ Without `--format=ustar`, GNU tar writes its own "gnu" format, which marks heade
 - A tar archive is a series of 512-byte blocks: for each file, a header and then its data padded to whole blocks, and two zero blocks at the end.
 - The header stores numbers as octal text, and a checksum that counts its own field as spaces.
 - Directories, files and symbolic links each have a type letter; links are stored as links, with their target.
-- An unpacker must treat names as untrusted: no absolute paths and no `..`.
+- An unpacker must treat names as untrusted: no absolute paths, no `..`, and nothing written through a symbolic link.
+- GNU tar stores names over 100 bytes in an extra `L` entry just before the file.
 - Using a standard format means other systems can read what your OS writes, and the other way round.
 
 **Extra 3 complete.** Your OS has a full-screen editor, symbolic and hard links, and an archiver that talks to Linux.

@@ -285,27 +285,51 @@ static void make_parents(const char *path) {
     }
 }
 
-static void extract_entry(const struct tar_header *h, const char *name,
+/* Does any directory on the way to `path` (a full path) lie under `base`
+   and turn out to be a symbolic link? An archive could make "x -> /bin"
+   and then hold "x/cat": writing that would go through the link and
+   replace /bin/cat. So, like bsdtar, we never unpack through a link. */
+static bool through_link(const char *base, const char *path) {
+    char partial[PATH_MAX];
+    size_t start = strlen(base);                 /* only check below where we unpack */
+    if (start == 1) start = 0;                   /* base "/": check from the start */
+    for (size_t i = start + 1; path[i]; i++) {
+        if (path[i] != '/') continue;
+        memcpy(partial, path, i);
+        partial[i] = '\0';
+        struct vfs_node node;
+        if (vfs_find_link(partial, &node) && vfs_is_link(&node)) return true;
+    }
+    return false;
+}
+
+static void extract_entry(char type, const char *name, const char *target,
                           const uint8_t *data, uint64_t size) {
-    char path[PATH_MAX];
-    if (!shell_path(name, path)) return;
+    char base[PATH_MAX], path[PATH_MAX];
+    if (!shell_path(".", base) || !shell_path(name, path)) return;
+    if (through_link(base, path)) {
+        shell_error("tar: skipping %s (it would be written through a symbolic link)\n", name);
+        return;
+    }
     make_parents(path);
     struct vfs_node node;
-    if (h->type == '5') {
-        if (!vfs_find(path, &node) && !vfs_create(path, true, &node)) {
+    bool exists = vfs_find_link(path, &node);
+    /* An old link with this name is replaced, never followed. */
+    if (exists && vfs_is_link(&node)) {
+        vfs_remove(path);
+        exists = false;
+    }
+    if (type == '5') {
+        if (!exists && !vfs_create(path, true, &node)) {
             shell_error("tar: could not make %s\n", name);
         }
-    } else if (h->type == '2') {
-        char target[101];
-        size_t n = 0;
-        while (n < 100 && h->linkname[n]) { target[n] = h->linkname[n]; n++; }
-        target[n] = '\0';
-        if (vfs_find_link(path, &node)) vfs_remove(path);   /* replace an old one */
+    } else if (type == '2') {
+        if (exists) vfs_remove(path);
         if (!vfs_symlink(target, path)) shell_error("tar: could not make the link %s\n", name);
-    } else if (h->type == '0' || h->type == '\0') {
+    } else if (type == '0' || type == '\0') {
         shell_write_file(name, (const char *)data, size, false);
     } else {
-        shell_error("tar: skipping %s (type %c is not supported)\n", name, h->type);
+        shell_error("tar: skipping %s (type %c is not supported)\n", name, type);
     }
 }
 
@@ -329,6 +353,9 @@ static void read_archive(const char *archive_name, bool extract, bool verbose) {
         kfree(data);
         return;
     }
+    static char long_name[PATH_MAX], long_link[PATH_MAX];
+    long_name[0] = long_link[0] = '\0';
+    bool skip_next = false;
     uint64_t offset = 0;
     while (offset + BLOCK <= file.size) {
         const struct tar_header *h = (const struct tar_header *)(data + offset);
@@ -344,8 +371,40 @@ static void read_archive(const char *archive_name, bool extract, bool verbose) {
             shell_error("tar: %s ends too soon\n", archive_name);
             break;
         }
-        char name[PATH_MAX];
-        entry_name(h, name, sizeof(name));
+        const uint8_t *entry_data = data + offset + BLOCK;
+        offset += BLOCK + data_blocks * BLOCK;
+
+        /* GNU tar's own format: a name or link target longer than 100
+           bytes comes first, as the data of an entry of type 'L' (name)
+           or 'K' (link target) called "././@LongLink". It belongs to the
+           entry that follows. */
+        if (h->type == 'L' || h->type == 'K') {
+            char *into = h->type == 'L' ? long_name : long_link;
+            if (size == 0 || size > PATH_MAX) {
+                shell_error("tar: a name in %s is too long for this kernel\n", archive_name);
+                into[0] = '\0';
+                skip_next = true;
+                continue;
+            }
+            memcpy(into, entry_data, size);
+            into[size - 1] = '\0';                  /* the data ends with '\0' */
+            continue;
+        }
+        if (skip_next) {                             /* its long name did not fit */
+            skip_next = false;
+            long_name[0] = long_link[0] = '\0';
+            continue;
+        }
+        char name[PATH_MAX], target[PATH_MAX];
+        if (long_name[0]) memcpy(name, long_name, sizeof(name));
+        else entry_name(h, name, sizeof(name));
+        if (long_link[0]) {
+            memcpy(target, long_link, sizeof(target));
+        } else {
+            memcpy(target, h->linkname, 100);        /* may fill all 100 bytes */
+            target[100] = '\0';
+        }
+        long_name[0] = long_link[0] = '\0';
 
         if (!extract || verbose) {
             if (!extract && verbose) {           /* tar -tvf: like ls -l */
@@ -355,22 +414,16 @@ static void read_archive(const char *archive_name, bool extract, bool verbose) {
                 unix_to_date(get_octal(h->mtime, sizeof(h->mtime)), &t);
                 kprintf("%s %8lu %d-%02d-%02d %02d:%02d %s", mode, size,
                         t.year, t.month, t.day, t.hour, t.minute, name);
-                if (h->type == '2') {
-                    char target[101];               /* linkname may fill all 100 bytes */
-                    memcpy(target, h->linkname, 100);
-                    target[100] = '\0';
-                    kprintf(" -> %s", target);
-                }
+                if (h->type == '2') kprintf(" -> %s", target);
                 kprintf("\n");
             } else {
                 kprintf("%s\n", name);
             }
         }
         if (extract) {
-            if (safe_name(name)) extract_entry(h, name, data + offset + BLOCK, size);
+            if (safe_name(name)) extract_entry(h->type, name, target, entry_data, size);
             else shell_error("tar: skipping %s (outside this directory)\n", name);
         }
-        offset += BLOCK + data_blocks * BLOCK;
     }
     kfree(data);
 }
