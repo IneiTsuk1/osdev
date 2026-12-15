@@ -553,8 +553,15 @@ static void cmd_find(int argc, char **argv) {
             o.empty = true;
         } else if (strcmp(argv[i], "-delete") == 0) {
             o.remove = true;
+        } else if (argv[i][0] != '-' && i == 1) {
+            start = argv[i];                     /* the directory comes first */
         } else if (argv[i][0] != '-') {
-            start = argv[i];
+            /* "find . -name file-09*" without quotes: the shell turned the
+               pattern into file-090.txt file-091.txt ..., so extra names
+               arrive here. Say so, instead of quietly finding nothing. */
+            shell_error("find: unexpected %s (put the pattern in quotes: -name \"*.txt\")\n",
+                        argv[i]);
+            return;
         } else {
             shell_usage(argv[0]);
             return;

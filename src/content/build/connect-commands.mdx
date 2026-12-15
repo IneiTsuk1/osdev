@@ -1828,8 +1828,15 @@ static void cmd_find(int argc, char **argv) {
             o.empty = true;
         } else if (strcmp(argv[i], "-delete") == 0) {
             o.remove = true;
+        } else if (argv[i][0] != '-' && i == 1) {
+            start = argv[i];                     /* the directory comes first */
         } else if (argv[i][0] != '-') {
-            start = argv[i];
+            /* "find . -name file-09*" without quotes: the shell turned the
+               pattern into file-090.txt file-091.txt ..., so extra names
+               arrive here. Say so, instead of quietly finding nothing. */
+            shell_error("find: unexpected %s (put the pattern in quotes: -name \"*.txt\")\n",
+                        argv[i]);
+            return;
         } else {
             shell_usage(argv[0]);
             return;
@@ -1865,6 +1872,7 @@ const struct command file_commands[] = {
 - `cmd_ls` lists the files it was given together, then each directory under a heading when there is more than one path. This is what `ls *.txt docs` needs.
 - `shell_write_file` makes the file if it does not exist, empties it unless appending, then writes the bytes.
 - `confirm` uses `shell_screen`, so `rm -i x > log.txt` still shows the question.
+- `cmd_find` takes the starting directory only as the first word. Any other plain word is an error that tells you to quote the pattern.
 </What>
 <Why>
 - **One name per line.** Columns are for people. For `ls | grep txt` and `ls | wc -l`, each name must be on its own line, with no `/` added. Real `ls` checks whether its output is a terminal and does the same.
@@ -2262,6 +2270,7 @@ This shell covers the everyday commands, but not everything a Unix terminal has.
 - **`ls | grep txt` finds nothing**: `ls` printed in columns, so each line held several names; check it uses `print_capturing()`.
 - **`cat > notes.txt` writes what you typed twice, or the hint ends up in the file**: the line editor must draw with `console_putc` directly (as in step 28), and the hint must go through `shell_screen`.
 - **`touch file-{1..3}.txt` makes one file called `file-{1..3}.txt`**: `expand_word` did not find the braces; check `read_number` moves the pointer past the digits.
+- **`find . -name file-09*` finds nothing**: without quotes, the shell expands `file-09*` into ten names before `find` runs, so `find` gets `-name file-090.txt file-091.txt ...`. Put the pattern in quotes; `find` now says so when it sees the extra names.
 - **`rm *` also deletes `.secret`**: names starting with `.` must only match patterns starting with `.`.
 - **`&&` always runs the second command**: `command_failed` must be cleared before each command and set by `shell_error` and `shell_usage`.
 </Callout>
