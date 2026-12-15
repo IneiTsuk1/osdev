@@ -1,0 +1,974 @@
+---
+title: "Step 24: Add a virtual file system"
+description: Put one set of file functions between your kernel and its file system drivers, so the shell and programs no longer care whether a file lives on FAT32, ext2 or anything else.
+type: guide
+difficulty: advanced
+category: file-systems
+order: 24
+estimatedTime: 40
+architecture: x86-64
+prerequisites:
+  - give-each-program-its-own-memory
+  - read-files-from-a-fat32-disk
+related:
+  - file-systems
+  - storage
+sources:
+  - title: OSDev Wiki – VFS
+    url: https://wiki.osdev.org/VFS
+  - title: The Linux kernel documentation – Overview of the Linux Virtual File System
+    url: https://docs.kernel.org/filesystems/vfs.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn what a **virtual file system** (VFS) is, and why every real kernel has one.
+- Describe a file system driver as a table of functions: `lookup`, `list` and `read`.
+- **Mount** a file system at a path, and find files through the mount table.
+- Move your FAT32 driver behind the new interface, without changing what the shell can do.
+</LearningObjectives>
+
+## One door for every file system
+
+Your shell calls `fat_find`, `fat_list` and `fat_read_file`. That works while FAT32 is the only file system, but this part of the guide adds a second one: **ext2**, the classic Linux file system. If the shell had to know both, every command would need an `if` for each kind of disk, and so would every system call you add later.
+
+The answer is a layer in between, the **virtual file system**. The shell (and, in step 27, user programs) only ever call `vfs_find`, `vfs_list` and `vfs_read`. Each file system driver promises to provide the same small set of functions, and the VFS calls the right driver's version.
+
+<Diagram
+  caption="The shell talks to the VFS. The VFS picks a driver from the mount table. The drivers talk to the disk."
+  chart={`flowchart TD
+  S["shell and programs"] --> V["VFS<br/>vfs_find, vfs_list, vfs_read"]
+  V --> F["FAT32 driver<br/>(this step)"]
+  V -.-> E["ext2 driver<br/>(step 25)"]
+  F --> A["ATA driver"]
+  E --> A`}
+/>
+
+Two ideas make it work:
+
+- **A table of functions.** C has no classes, but it has pointers to functions. A driver fills in a `struct vfs_ops` with pointers to its own `lookup`, `list` and `read`, and the VFS calls through those pointers. Linux does exactly this, with a much bigger table.
+- **Mounting.** Each file system is attached ("mounted") at a path. In this step FAT32 is mounted at `/`, so every path belongs to it. In step 25 ext2 takes `/`, and FAT32 moves to `/fat`.
+
+<LearnMore slugs={['file-systems', 'storage']} />
+
+## The interface: src/vfs.h
+
+```c title="src/vfs.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* The virtual file system (VFS): one set of functions for files, whatever
+   file system they are stored in. Each file system driver fills in a
+   struct vfs_ops, and is "mounted" at a path such as "/" or "/fat". */
+
+#define VFS_NAME_MAX 64
+
+struct vfs_ops;
+
+/* One file or directory. */
+struct vfs_node {
+    char name[VFS_NAME_MAX];
+    bool is_directory;
+    uint64_t size;                  /* in bytes; 0 for directories         */
+    uint64_t id;                    /* the driver's own number for it      */
+    const struct vfs_ops *ops;      /* the driver that knows how to use it */
+};
+
+/* Called once for each entry when listing a directory.
+   Return false to stop early. */
+typedef bool (*vfs_visit)(const struct vfs_node *entry, void *context);
+
+/* What every file system driver provides. */
+struct vfs_ops {
+    const char *type;                                   /* such as "fat32" */
+    /* The root directory of the file system. */
+    void (*root)(struct vfs_node *out);
+    /* Find `name` (`length` characters, not '\0'-terminated) in a directory. */
+    bool (*lookup)(const struct vfs_node *dir, const char *name, size_t length,
+                   struct vfs_node *out);
+    /* Call `visit` for each entry in a directory. */
+    void (*list)(const struct vfs_node *dir, vfs_visit visit, void *context);
+    /* Copy up to `length` bytes, starting `offset` bytes into the file.
+       Returns how many bytes were copied (0 at the end), or -1 on error. */
+    int64_t (*read)(const struct vfs_node *file, uint64_t offset,
+                    void *buffer, uint64_t length);
+};
+
+/* Make a file system appear at `path`. Returns false if the table is full. */
+bool vfs_mount(const char *path, const struct vfs_ops *ops);
+
+/* Print the mount table. */
+void vfs_list_mounts(void);
+
+/* Find a file or directory by its path, such as "/docs/notes.txt".
+   A path without a leading '/' is treated as if it had one. */
+bool vfs_find(const char *path, struct vfs_node *out);
+
+/* List the directory at `path`. False if there is no such directory. */
+bool vfs_list(const char *path, vfs_visit visit, void *context);
+
+/* Read part of a file: see struct vfs_ops. */
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length);
+
+/* Read a whole file into memory from kmalloc, with a '\0' after the last
+   byte. The caller kfrees it. NULL on error. */
+uint8_t *vfs_read_file(const struct vfs_node *file);
+```
+
+<CodeInfo>
+<What>
+- `struct vfs_node` describes one file or directory, whichever file system it is on: its name, whether it is a directory, its size, a number that only its driver understands (`id`), and a pointer to that driver's functions (`ops`).
+- `struct vfs_ops` is the promise every driver keeps: four functions, plus a name for the `mounts` command.
+- The `vfs_` functions at the bottom are all the rest of the kernel ever calls.
+</What>
+<Why>
+- **`id` is the driver's business.** For FAT32 it is the file's first cluster; for ext2 it will be an inode number. The VFS never looks inside it, it just hands it back to the driver.
+- **`ops` travels with the node.** Once you have found a file, reading it needs no more searching: `file->ops->read` goes straight to the right driver.
+- **Reading at an offset.** `read` takes an `offset` and a `length` instead of loading the whole file. Programs that read a big file a piece at a time need this (step 27), and `vfs_read_file` is easy to build on top of it.
+</Why>
+</CodeInfo>
+
+## Mounts and paths: src/vfs.c
+
+```c title="src/vfs.c"
+#include "vfs.h"
+#include "heap.h"
+#include "lock.h"
+#include "print.h"
+#include "string.h"
+
+#define MAX_MOUNTS 4
+#define MOUNT_PATH_MAX 32
+
+struct mount {
+    char path[MOUNT_PATH_MAX];      /* "/" or "/fat": no '/' at the end */
+    size_t length;
+    const struct vfs_ops *ops;
+};
+
+static struct mount mounts[MAX_MOUNTS];
+static int mount_count;
+
+/* One file system operation at a time: the drivers keep shared buffers,
+   and the shell and user programs can both use files. */
+static struct lock fs_lock;
+
+bool vfs_mount(const char *path, const struct vfs_ops *ops) {
+    size_t length = strlen(path);
+    if (mount_count == MAX_MOUNTS || path[0] != '/' || length >= MOUNT_PATH_MAX) return false;
+    struct mount *m = &mounts[mount_count++];
+    memcpy(m->path, path, length + 1);
+    m->length = length;
+    m->ops = ops;
+    return true;
+}
+
+void vfs_list_mounts(void) {
+    for (int i = 0; i < mount_count; i++) {
+        kprintf("  %s  (%s)\n", mounts[i].path, mounts[i].ops->type);
+    }
+}
+
+/* Which mount does `path` (starting with '/') belong to? The longest
+   match wins, so "/fat/x" goes to "/fat", not to "/". */
+static struct mount *mount_for(const char *path) {
+    struct mount *best = NULL;
+    for (int i = 0; i < mount_count; i++) {
+        struct mount *m = &mounts[i];
+        bool match;
+        if (m->length == 1) {
+            match = true;                               /* "/" holds everything */
+        } else {
+            match = strncmp(path, m->path, m->length) == 0 &&
+                    (path[m->length] == '\0' || path[m->length] == '/');
+        }
+        if (match && (best == NULL || m->length > best->length)) best = m;
+    }
+    return best;
+}
+
+static bool find_unlocked(const char *path, struct vfs_node *out) {
+    char full[256];
+    size_t length = strlen(path);
+    if (length + 2 > sizeof(full)) return false;
+    /* "docs/x" means "/docs/x". */
+    if (path[0] == '/') {
+        memcpy(full, path, length + 1);
+    } else {
+        full[0] = '/';
+        memcpy(full + 1, path, length + 1);
+    }
+
+    struct mount *m = mount_for(full);
+    if (m == NULL) return false;
+    m->ops->root(out);
+
+    /* Follow the rest of the path one name at a time. */
+    const char *p = full + (m->length == 1 ? 0 : m->length);
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        size_t name_length = 0;
+        while (p[name_length] != '\0' && p[name_length] != '/') name_length++;
+        if (!out->is_directory) return false;       /* "hello.txt/x" makes no sense */
+        struct vfs_node next;
+        if (!out->ops->lookup(out, p, name_length, &next)) return false;
+        *out = next;
+        p += name_length;
+    }
+    return true;
+}
+
+bool vfs_find(const char *path, struct vfs_node *out) {
+    lock_acquire(&fs_lock);
+    bool found = find_unlocked(path, out);
+    lock_release(&fs_lock);
+    return found;
+}
+
+bool vfs_list(const char *path, vfs_visit visit, void *context) {
+    lock_acquire(&fs_lock);
+    struct vfs_node dir;
+    bool ok = find_unlocked(path, &dir) && dir.is_directory;
+    if (ok) dir.ops->list(&dir, visit, context);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length) {
+    if (file->is_directory) return -1;
+    if (offset >= file->size) return 0;                   /* past the end */
+    if (length > file->size - offset) length = file->size - offset;
+    lock_acquire(&fs_lock);
+    int64_t result = file->ops->read(file, offset, buffer, length);
+    lock_release(&fs_lock);
+    return result;
+}
+
+uint8_t *vfs_read_file(const struct vfs_node *file) {
+    uint8_t *data = kmalloc(file->size + 1);
+    if (data == NULL) return NULL;
+    if (vfs_read(file, 0, data, file->size) != (int64_t)file->size) {
+        kfree(data);
+        return NULL;
+    }
+    data[file->size] = '\0';                              /* handy for text files */
+    return data;
+}
+```
+
+<CodeInfo>
+<What>
+- `vfs_mount` adds a row to the mount table: a path and a driver.
+- `mount_for` picks the mount a path belongs to. If several match, the longest wins, so `/fat/hello.txt` goes to the mount at `/fat` even though `/` matches too.
+- `find_unlocked` starts at that file system's root directory and calls the driver's `lookup` once for every name in the path.
+- `vfs_read` checks the offset and length against the file's size, then calls the driver's `read`. `vfs_read_file` uses it to read a whole file into memory, as `fat_read_file` did before.
+</What>
+<Why>
+- **The VFS does the work every driver would repeat.** Splitting paths at `/`, handling `docs/x` without a leading slash, and checking that you do not read past the end of a file all happen once, here. A driver only has to find one name in one directory.
+- **A lock around every operation.** Drivers keep buffers and cached sectors in static variables. In step 27 user programs open files through system calls while the shell may be using files too, so only one file system operation may run at a time. The spinlock from step 19 turns interrupts off, so nothing can switch threads in the middle.
+- **`find_unlocked` and `vfs_find`.** `vfs_list` needs to find a directory and list it while holding the lock once. Taking a spinlock twice from the same thread would wait forever, so the lookup is a separate function that expects the caller to hold the lock already.
+</Why>
+</CodeInfo>
+
+## FAT32 behind the interface: src/fat.h and src/fat.c
+
+The FAT32 driver keeps all of its disk-reading code. What changes is the outside: `fat_find`, `fat_list` and `fat_read_file` are gone, and in their place are the four functions of `struct vfs_ops`. Replace `fat.h`:
+
+```c title="src/fat.h"
+#pragma once
+#include <stdbool.h>
+#include "vfs.h"
+
+/* Read the boot sector and check that the disk holds a FAT32 file system. */
+bool fat_init(void);
+
+/* The FAT32 driver, ready to be mounted with vfs_mount. Read-only. */
+extern const struct vfs_ops fat_ops;
+```
+
+Then replace `fat.c`. Everything up to `format_name` is the same as in step 16. From `for_each_entry` down, the file is new or changed:
+
+```c title="src/fat.c"
+#include "fat.h"
+#include "ata.h"
+#include "heap.h"
+#include "print.h"
+#include "string.h"
+
+/* Where things are on the disk, worked out from the boot sector. */
+static uint32_t sectors_per_cluster;
+static uint32_t fat_start;          /* first sector of the first FAT        */
+static uint32_t data_start;         /* first sector of cluster 2            */
+static uint32_t root_cluster;       /* first cluster of the root directory  */
+static uint32_t cluster_bytes;
+
+#define END_OF_CHAIN   0x0FFFFFF8   /* FAT values from here up mean "last cluster" */
+#define ATTR_DIRECTORY 0x10
+#define ATTR_VOLUME_ID 0x08
+#define ATTR_LONG_NAME 0x0F         /* a piece of a long file name: skip it */
+
+/* A directory entry exactly as it is stored on the disk: 32 bytes. */
+struct __attribute__((packed)) dir_entry {
+    char name[8];                   /* padded with spaces          */
+    char ext[3];
+    uint8_t attributes;
+    uint8_t lowercase;              /* bit 3: name, bit 4: extension */
+    uint8_t created[7];
+    uint16_t cluster_high;
+    uint8_t modified[4];
+    uint16_t cluster_low;
+    uint32_t size;
+};
+_Static_assert(sizeof(struct dir_entry) == 32, "directory entries are 32 bytes");
+
+static uint16_t read16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t read32(const uint8_t *p) { return read16(p) | ((uint32_t)read16(p + 2) << 16); }
+
+bool fat_init(void) {
+    uint8_t boot[SECTOR_SIZE];
+    if (!ata_read(0, 1, boot)) return false;
+
+    if (boot[510] != 0x55 || boot[511] != 0xAA || memcmp(boot + 82, "FAT32   ", 8) != 0) {
+        kprintf("FAT: the disk does not hold a FAT32 file system\n");
+        return false;
+    }
+    if (read16(boot + 11) != SECTOR_SIZE) {
+        kprintf("FAT: only 512-byte sectors are supported\n");
+        return false;
+    }
+    sectors_per_cluster = boot[13];
+    uint32_t reserved   = read16(boot + 14);
+    uint32_t fat_count  = boot[16];
+    uint32_t fat_size   = read32(boot + 36);
+    root_cluster        = read32(boot + 44);
+
+    fat_start     = reserved;
+    data_start    = reserved + fat_count * fat_size;
+    cluster_bytes = sectors_per_cluster * SECTOR_SIZE;
+    char label[12];                               /* bytes 71-81: the volume label */
+    memcpy(label, boot + 71, 11);
+    label[11] = '\0';
+    for (int i = 10; i >= 0 && label[i] == ' '; i--) label[i] = '\0';
+    kprintf("FAT: volume %s, %u-byte clusters\n", label, cluster_bytes);
+    return true;
+}
+
+static uint32_t cluster_to_sector(uint32_t cluster) {
+    return data_start + (cluster - 2) * sectors_per_cluster;
+}
+
+/* Look up the cluster that follows `cluster` in the file allocation table. */
+static uint32_t next_cluster(uint32_t cluster) {
+    static uint8_t sector[SECTOR_SIZE];
+    static uint32_t cached = 0xFFFFFFFF;          /* which FAT sector is in `sector` */
+    uint32_t offset = cluster * 4;                /* 4 bytes per FAT32 entry */
+    uint32_t lba = fat_start + offset / SECTOR_SIZE;
+    if (lba != cached) {
+        if (!ata_read(lba, 1, sector)) return END_OF_CHAIN;
+        cached = lba;
+    }
+    return read32(sector + offset % SECTOR_SIZE) & 0x0FFFFFFF;   /* top 4 bits are reserved */
+}
+
+/* Turn "HELLO   " + "TXT" into "HELLO.TXT", honouring the lowercase flags. */
+static void format_name(const struct dir_entry *e, char *out) {
+    int n = 0;
+    for (int i = 0; i < 8 && e->name[i] != ' '; i++) {
+        char c = e->name[i];
+        out[n++] = (e->lowercase & 0x08 && c >= 'A' && c <= 'Z') ? c + 32 : c;
+    }
+    if (e->ext[0] != ' ') {
+        out[n++] = '.';
+        for (int i = 0; i < 3 && e->ext[i] != ' '; i++) {
+            char c = e->ext[i];
+            out[n++] = (e->lowercase & 0x10 && c >= 'A' && c <= 'Z') ? c + 32 : c;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* Call `visit` for every file and directory in the directory starting at `cluster`.
+   Stops early if `visit` returns false. */
+static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
+    uint8_t *buffer = kmalloc(cluster_bytes);
+    if (buffer == NULL) return;
+
+    while (cluster >= 2 && cluster < END_OF_CHAIN) {
+        if (!ata_read(cluster_to_sector(cluster), sectors_per_cluster, buffer)) break;
+        struct dir_entry *entries = (struct dir_entry *)buffer;
+        for (uint32_t i = 0; i < cluster_bytes / sizeof(struct dir_entry); i++) {
+            struct dir_entry *e = &entries[i];
+            if (e->name[0] == 0x00) { kfree(buffer); return; }      /* no more entries */
+            if ((uint8_t)e->name[0] == 0xE5) continue;              /* deleted          */
+            if (e->attributes == ATTR_LONG_NAME) continue;          /* long-name piece  */
+            if (e->attributes & ATTR_VOLUME_ID) continue;           /* the disk's label */
+            if (e->name[0] == '.') continue;                        /* "." and ".."     */
+
+            struct vfs_node entry = {
+                .is_directory = e->attributes & ATTR_DIRECTORY,
+                .id           = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
+                .size         = e->size,
+                .ops          = &fat_ops,
+            };
+            format_name(e, entry.name);
+            if (!visit(&entry, context)) { kfree(buffer); return; }
+        }
+        cluster = next_cluster(cluster);
+    }
+    kfree(buffer);
+}
+
+/* A directory's first cluster. In ".." entries, 0 means the root. */
+static uint32_t dir_cluster(const struct vfs_node *dir) {
+    return dir->id ? dir->id : root_cluster;
+}
+
+/* Compare two names without caring about upper or lower case. */
+static bool same_name(const char *a, const char *b, size_t length) {
+    for (size_t i = 0; i < length; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return false;
+    }
+    return b[length] == '\0';
+}
+
+struct search { const char *name; size_t length; struct vfs_node *result; bool found; };
+
+static bool match(const struct vfs_node *entry, void *context) {
+    struct search *s = context;
+    if (same_name(s->name, entry->name, s->length)) {
+        *s->result = *entry;
+        s->found = true;
+        return false;               /* stop looking */
+    }
+    return true;
+}
+
+/* ---- The VFS operations ------------------------------------------------- */
+
+static void fat_root(struct vfs_node *out) {
+    *out = (struct vfs_node){ .name = "/", .is_directory = true,
+                              .id = root_cluster, .ops = &fat_ops };
+}
+
+static bool fat_lookup(const struct vfs_node *dir, const char *name, size_t length,
+                       struct vfs_node *out) {
+    struct search s = { name, length, out, false };
+    for_each_entry(dir_cluster(dir), match, &s);
+    return s.found;
+}
+
+static void fat_list(const struct vfs_node *dir, vfs_visit visit, void *context) {
+    for_each_entry(dir_cluster(dir), visit, context);
+}
+
+static int64_t fat_read(const struct vfs_node *file, uint64_t offset,
+                        void *buffer, uint64_t length) {
+    uint8_t *cluster_data = kmalloc(cluster_bytes);
+    if (cluster_data == NULL) return -1;
+
+    /* Skip the clusters before `offset`: the chain is the only way to find them. */
+    uint32_t cluster = file->id;
+    for (uint64_t skip = offset / cluster_bytes; skip > 0; skip--) {
+        cluster = next_cluster(cluster);
+    }
+
+    uint8_t *out = buffer;
+    uint64_t done = 0;
+    while (done < length) {
+        if (cluster < 2 || cluster >= END_OF_CHAIN ||
+            !ata_read(cluster_to_sector(cluster), sectors_per_cluster, cluster_data)) {
+            kfree(cluster_data);
+            return -1;
+        }
+        uint64_t start = (offset + done) % cluster_bytes;   /* only the first cluster */
+        uint64_t chunk = cluster_bytes - start;
+        if (chunk > length - done) chunk = length - done;
+        memcpy(out + done, cluster_data + start, chunk);
+        done += chunk;
+        cluster = next_cluster(cluster);
+    }
+    kfree(cluster_data);
+    return done;
+}
+
+const struct vfs_ops fat_ops = {
+    .type   = "fat32",
+    .root   = fat_root,
+    .lookup = fat_lookup,
+    .list   = fat_list,
+    .read   = fat_read,
+};
+```
+
+<CodeInfo>
+<What>
+- `for_each_entry` now hands out `struct vfs_node`s instead of `struct fat_entry`s, and skips the `.` and `..` entries that every FAT subdirectory starts with.
+- `fat_root`, `fat_lookup` and `fat_list` are the old search and list code, reshaped to fit `struct vfs_ops`.
+- `fat_read` is new: it reads from any offset, not just the start. It follows the cluster chain to the cluster that holds `offset`, then copies cluster by cluster until it has `length` bytes.
+- `fat_ops` is the driver's table of functions. `main.c` passes it to `vfs_mount`.
+</What>
+<Why>
+- **Skipping clusters means walking the chain.** In FAT, the only way to find a file's 10th cluster is to follow the chain through the first nine. That is why FAT is slow at jumping into the middle of big files, and one reason ext2 (step 25) stores a file's block numbers in a table instead.
+- **`const struct vfs_ops`.** The table never changes, so it can be `const`. Nothing can overwrite the function pointers by mistake.
+- **`.` and `..` are hidden.** The VFS walks paths by itself, so the drivers do not need to show these entries, and `ls` looks the same on every file system.
+</Why>
+</CodeInfo>
+
+## Use it: src/shell.c
+
+The shell now includes `vfs.h` instead of `fat.h`, and uses `struct vfs_node` and the `vfs_` functions. `ls` prints each entry through a small `print_entry` function that `vfs_list` calls, and there is a new `mounts` command. Here is the whole file:
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+
+#define LINE_MAX 80
+
+static bool disk_ready;
+static bool files_ready;
+
+/* Read a decimal number from the start of `text`. Moves `text` past it. */
+static bool parse_number(const char **text, uint32_t *out) {
+    const char *p = *text;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t value = 0;
+    while (*p >= '0' && *p <= '9') value = value * 10 + (*p++ - '0');
+    *out = value;
+    *text = p;
+    return true;
+}
+
+/* Show one sector: 16 bytes per line in hex, then the same bytes as text. */
+static void show_sector(uint32_t lba) {
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(lba, 1, data)) {
+        kprintf("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Print a text file. */
+static void cat_file(const char *path) {
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such file: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    kprintf("%s", (char *)data);
+    if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
+    kfree(data);
+}
+
+/* Print one directory entry: called by vfs_list for each one. */
+static bool print_entry(const struct vfs_node *entry, void *context) {
+    (void)context;
+    if (entry->is_directory) kprintf("  %s/\n", entry->name);
+    else kprintf("  %s  (%lu bytes)\n", entry->name, entry->size);
+    return true;
+}
+
+static void list_directory(const char *path) {
+    if (!vfs_list(path, print_entry, NULL)) kprintf("No such directory: %s\n", path);
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void start_race(bool use_lock) {
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. If `wait` is
+   true, wait until it ends; otherwise it runs in the background. */
+static void run_program(const char *path, bool wait) {
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    while (thread_exists(id)) {     /* wait for it, without using the CPU */
+        thread_sleep(20);
+    }
+}
+
+/* Put `text` at the start of sector `lba`, and zeros after it. */
+static void write_sector(uint32_t lba, const char *text) {
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else kprintf("Could not write sector %u\n", lba);
+}
+
+/* Read one line, showing each key as it is typed. Backspace removes a character. */
+static void read_line(char *line) {
+    size_t length = 0;
+    for (;;) {
+        char c = keyboard_getchar();
+        if (c == '\n') {
+            kprintf("\n");
+            line[length] = '\0';
+            return;
+        }
+        if (c == '\b') {
+            if (length > 0) {
+                length--;
+                kprintf("\b \b");   /* back, overwrite with a space, back again */
+            }
+            continue;
+        }
+        if (c >= ' ' && length < LINE_MAX - 1) {
+            line[length++] = c;
+            kprintf("%c", c);
+        }
+    }
+}
+
+static void reboot(void) {
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static void run(const char *line) {
+    if (strcmp(line, "") == 0) {
+        return;
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, mounts, ls [DIR], cat FILE,\n          ps, spawn, sleep N, race, race lock,\n          run FILE, start FILE, reboot\n");
+    } else if (strcmp(line, "clear") == 0) {
+        console_clear();
+    } else if (strncmp(line, "echo ", 5) == 0) {
+        kprintf("%s\n", line + 5);
+    } else if (strcmp(line, "uptime") == 0) {
+        uint64_t t = timer_ticks();
+        kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+    } else if (strcmp(line, "mem") == 0) {
+        kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    } else if (strcmp(line, "lspci") == 0) {
+        pci_list();
+    } else if (strcmp(line, "disk") == 0) {
+        if (disk_ready) kprintf("%s, %lu sectors (%lu MiB)\n", ata_model(),
+                                ata_sector_count(), ata_sector_count() / 2048);
+        else kprintf("No disk.\n");
+    } else if (strncmp(line, "sector ", 7) == 0) {
+        const char *p = line + 7;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba)) kprintf("Usage: sector N\n");
+        else show_sector(lba);
+    } else if (strncmp(line, "write ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba) || *p != ' ') kprintf("Usage: write N TEXT\n");
+        else write_sector(lba, p + 1);
+    } else if (strcmp(line, "ls") == 0 || strncmp(line, "ls ", 3) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else list_directory(line[2] ? line + 3 : "/");
+    } else if (strcmp(line, "mounts") == 0) {
+        vfs_list_mounts();
+    } else if (strncmp(line, "cat ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else cat_file(line + 4);
+    } else if (strcmp(line, "ps") == 0) {
+        thread_list();
+    } else if (strcmp(line, "spawn") == 0) {
+        struct thread *t = thread_create("primes", count_primes, NULL);
+        if (t) kprintf("Started thread %d\n", t->id);
+        else kprintf("Out of memory\n");
+    } else if (strncmp(line, "sleep ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t seconds;
+        if (!parse_number(&p, &seconds)) kprintf("Usage: sleep N\n");
+        else thread_sleep(seconds * 1000);
+    } else if (strcmp(line, "race") == 0) {
+        start_race(false);
+    } else if (strcmp(line, "race lock") == 0) {
+        start_race(true);
+    } else if (strncmp(line, "run ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 4, true);
+    } else if (strncmp(line, "start ", 6) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 6, false);
+    } else if (strcmp(line, "reboot") == 0) {
+        reboot();
+    } else {
+        kprintf("Unknown command: %s (type help)\n", line);
+    }
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        kprintf("> ");
+        read_line(line);
+        run(line);
+    }
+}
+```
+
+<ExampleFile path="step-24/src/shell.c" />
+
+<CodeInfo>
+<What>
+- `cat_file` and `run_program` find files with `vfs_find` and read them with `vfs_read_file`.
+- `print_entry` is called by `vfs_list` once for each entry in a directory. `list_directory` is what the `ls` command runs.
+- `mounts` prints the mount table.
+</What>
+<Why>
+**Callbacks instead of lists.** `vfs_list` could build an array of entries, but then it would need to know how big a directory is before reading it. Calling a function for each entry needs no memory at all, and the caller decides what to do: `ls` prints, and `fat_lookup` compares names.
+</Why>
+</CodeInfo>
+
+## Mount it: src/main.c
+
+Add `#include "vfs.h"` to the includes:
+
+```c title="src/main.c (includes)"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "limine.h"
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+#include "gdt.h"
+#include "idt.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "heap.h"
+#include "string.h"
+#include "irq.h"
+#include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "pci.h"
+#include "ata.h"
+#include "fat.h"
+#include "vfs.h"
+#include "thread.h"
+```
+
+And mount the FAT32 disk at `/` once `fat_init` has checked it. Here is the new `kmain`:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
+
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    bool have_disk = ata_init();
+    if (have_disk) {
+        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
+    }
+    bool have_files = have_disk && fat_init();
+    if (have_files) {
+        vfs_mount("/", &fat_ops);           /* the FAT disk holds every path */
+        kprintf("VFS: mounted the FAT32 disk at /\n");
+    }
+
+    threads_init();                     /* kmain becomes thread 0 */
+
+    shell_run(have_disk, have_files);
+
+    halt();
+}
+```
+
+## Build and run
+
+Nothing new is needed in the `Makefile`: it builds every file in `src/`. Run `make run`:
+
+<Checkpoint>
+```text
+FAT: volume MYOS, 512-byte clusters
+VFS: mounted the FAT32 disk at /
+
+Type help and press Enter.
+> mounts
+  /  (fat32)
+> ls
+  DOCS/
+  HELLO.TXT  (71 bytes)
+  MY-LON~1.TXT  (75 bytes)
+  BIN/
+> cat docs/notes.txt
+These notes live in a subdirectory.
+> run bin/hello.elf
+Hello from a C program in user mode!
+My thread id is 2
+...
+[kernel] thread 2 exited with code 0
+```
+
+Everything works as it did in step 23, which is the point: the shell no longer knows that the disk is FAT32.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"undefined reference to fat_find"** (or `fat_list`, `fat_read_file`): some code still calls the old FAT functions. Search for `fat_` in `shell.c`: only `main.c` should use the FAT driver now.
+- **The kernel freezes on `ls`**: `vfs_list` takes the lock and then calls `vfs_find`, which takes it again. It must call `find_unlocked`.
+- **Every path says "No such file"**: `vfs_mount` was not called, or was called before `fat_init` succeeded.
+- **`cat` prints nothing for a file that has text**: `vfs_read` uses `file->size`. Check that `for_each_entry` copies `e->size` into the node.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A virtual file system gives the rest of the kernel one set of file functions, whatever the disk holds.
+- Each driver fills in a table of function pointers, `struct vfs_ops`. The VFS calls through it.
+- The mount table maps paths to drivers; the longest matching mount wins.
+- The VFS does the shared work (splitting paths, checking sizes, locking), so drivers only answer simple questions.
+
+**Next:** [Step 25: Read an ext2 disk](/build/read-an-ext2-disk) adds a second disk and a second driver, and mounts ext2 at `/`.
+</Summary>

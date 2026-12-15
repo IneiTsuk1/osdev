@@ -1,0 +1,1150 @@
+---
+title: "Step 27: Let programs use files"
+description: Give user programs open, read, write and close system calls with a table of open files per process, pass them arguments, and write cat and copy programs that run from the ext2 disk.
+type: guide
+difficulty: advanced
+category: file-systems
+order: 27
+estimatedTime: 50
+architecture: x86-64
+prerequisites:
+  - write-files-to-ext2
+  - add-system-calls
+related:
+  - file-systems
+  - user-mode-and-system-calls
+sources:
+  - title: OSDev Wiki – File Descriptor
+    url: https://wiki.osdev.org/File_Descriptor
+  - title: Linux manual page – open(2)
+    url: https://man7.org/linux/man-pages/man2/open.2.html
+  - title: Linux manual page – read(2)
+    url: https://man7.org/linux/man-pages/man2/read.2.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn what a **file descriptor** is: a small number that stands for an open file.
+- Add `open`, `read`, `write_file` and `close` system calls, with a table of open files for each process.
+- Check that a buffer is *writable* before the kernel writes into it.
+- Pass arguments from the shell to a program.
+- Write `cat` and `copy` as user programs, and copy a program so the copy runs.
+</LearningObjectives>
+
+## Open files and file descriptors
+
+Your programs can print and sleep, but they cannot touch a file. The kernel could give them `read_file(path, buffer)`, but real programs read big files a piece at a time, and need to remember where they are. So operating systems split it up:
+
+1. `open(path, mode)` finds the file and remembers it in a table that belongs to the process. It returns the slot number, a **file descriptor**, such as `3`.
+2. `read(fd, buffer, length)` copies the next piece into the buffer and moves the position on.
+3. `close(fd)` empties the slot.
+
+The program only ever sees the small number. Everything else (the `vfs_node`, the position) stays in the kernel, where the program cannot change it.
+
+<Diagram
+  caption="Each process has its own table of open files. The same number means different files in different processes."
+  chart={`flowchart LR
+  P1["process 2 (copy)"] --> T1["files[0]: /bin/twins, read, at 4096<br/>files[1]: /bin/twins2, write, at 4096"]
+  P2["process 3 (cat)"] --> T2["files[0]: /readme.txt, read, at 0"]
+  T1 --> V["VFS"]
+  T2 --> V`}
+/>
+
+<Callout type="note" title="How Unix does it">
+In Unix, file descriptors 0, 1 and 2 are already open when a program starts: the keyboard (*standard input*), the screen (*standard output*) and the screen for errors (*standard error*). `write(1, "hi", 2)` prints, and the same `write` writes to files. Our `SYS_WRITE` from step 21 stays as "print", so the earlier programs keep working, and files get their own `write_file`. Making the screen a file is a good next exercise.
+</Callout>
+
+<LearnMore slugs={['file-systems', 'user-mode-and-system-calls']} />
+
+## Room for open files: src/thread.h and src/thread.c
+
+Each thread gets a table of open files and a place for its arguments. Replace `thread.h`:
+
+```c title="src/thread.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+#define MAX_FILES 8              /* open files per thread         */
+#define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+
+struct open_file;                /* defined in syscall.c          */
+
+enum thread_state {
+    THREAD_READY,       /* waiting for its turn on the CPU */
+    THREAD_RUNNING,     /* on the CPU right now            */
+    THREAD_SLEEPING,    /* waiting for a time to pass      */
+    THREAD_BLOCKED,     /* waiting for an event, such as a key press */
+    THREAD_DEAD,        /* finished, waiting to be cleaned up */
+};
+
+struct thread {
+    uint64_t rsp;               /* saved stack pointer while not running */
+    int id;
+    char name[16];
+    enum thread_state state;
+    uint64_t cpu_ticks;         /* timer ticks spent running */
+    uint64_t wake_tick;         /* when a sleeping thread wakes up */
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    void (*entry)(void *);      /* the function the thread runs */
+    void *arg;
+    void *stack;                /* its stack, from kmalloc */
+    struct open_file *files[MAX_FILES];   /* a user program's open files */
+    char args[ARGS_MAX];        /* the text after the program's name */
+    struct thread *next;        /* all threads form a ring */
+};
+
+/* Turn the code that is running now (kmain) into thread 0, "main",
+   and start the idle thread. */
+void threads_init(void);
+
+/* The thread that is running now. */
+struct thread *thread_current(void);
+
+/* Let other threads run for at least `ms` milliseconds. */
+void thread_sleep(uint64_t ms);
+
+/* Stop running until thread_unblock is called. Call with interrupts off,
+   after recording somewhere that this thread is waiting. */
+void thread_block(void);
+
+/* Make a blocked thread ready to run again. Safe to call from interrupts. */
+void thread_unblock(struct thread *t);
+
+/* Start a new thread that runs entry(arg). Returns NULL if out of memory. */
+struct thread *thread_create(const char *name, void (*entry)(void *), void *arg);
+
+/* Give the CPU to the next ready thread. Returns when it is our turn again. */
+void thread_yield(void);
+
+/* End the running thread. Called automatically when its function returns. */
+__attribute__((noreturn)) void thread_exit(void);
+
+/* Called by the timer on every tick: counts CPU time and decides when
+   the running thread's time slice is used up. */
+void scheduler_tick(uint64_t now);
+
+/* Called at the end of every hardware interrupt: switch threads if the
+   time slice is used up. */
+void thread_preempt(void);
+
+/* Is the thread with this id still alive (not finished)? */
+bool thread_exists(int id);
+
+/* How many threads have not finished yet. */
+int threads_alive(void);
+
+/* Print a line for every thread. */
+void thread_list(void);
+```
+
+When a thread is reaped, any files it left open are freed. Replace `reap_dead_threads` in `thread.c` with:
+
+```c title="src/thread.c (replace reap_dead_threads)"
+/* Free the stacks and records of finished threads. Only the idle thread
+   calls this, so it never frees the stack it is running on. */
+static void reap_dead_threads(void) {
+    uint64_t flags = interrupts_off();
+    struct thread *prev = current;
+    struct thread *t = current->next;
+    while (t != current) {
+        struct thread *following = t->next;
+        if (t->state == THREAD_DEAD) {
+            prev->next = following;             /* unlink it from the ring */
+            if (last == t) last = prev;
+            if (t->address_space) vmm_free_address_space(t->address_space);
+            for (int i = 0; i < MAX_FILES; i++) kfree(t->files[i]);   /* files left open */
+            kfree(t->stack);
+            kfree(t);
+        } else {
+            prev = t;
+        }
+        t = following;
+    }
+    interrupts_restore(flags);
+}
+```
+
+<CodeInfo>
+<What>
+- `files[MAX_FILES]` holds up to 8 open files. A file descriptor is an index into it; `NULL` means the slot is free.
+- `args` keeps the text the program was started with.
+- `reap_dead_threads` frees every open file a dead thread still had.
+</What>
+<Why>
+- **`struct open_file;` with no body.** `thread.h` only stores pointers, so it does not need to know what is inside an open file. The real definition lives in `syscall.c`, the only file that uses it.
+- **Programs forget to close files, and crash.** A program that is killed by a page fault never calls `close`. Freeing the table when the thread is reaped means nothing leaks either way. `thread_create` zeroes the whole `struct thread`, so new threads start with every slot empty.
+</Why>
+</CodeInfo>
+
+## Writable user memory: src/vmm.h and src/vmm.c
+
+So far the kernel has only *read* from user memory. `read` will write into a program's buffer, and a program could pass the address of its own code, which is read-only. If the kernel wrote there, the CPU would raise a page fault *in the kernel*, and the kernel would panic. So `vmm_is_user_page` learns to check for writable pages too. In `vmm.h`, replace its declaration:
+
+```c title="src/vmm.h (replace vmm_is_user_page)"
+/* Is `virt` on a page that user mode may access? With `writable`, the
+   page must also be one that user mode may write to. */
+bool vmm_is_user_page(uint64_t virt, bool writable);
+```
+
+And in `vmm.c`, replace the function:
+
+```c title="src/vmm.c (replace vmm_is_user_page)"
+bool vmm_is_user_page(uint64_t virt, bool writable) {
+    /* Check the address space that is loaded now: the calling program's. */
+    uint64_t *table = phys_to_virt(read_cr3());
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT) || !(entry & PTE_USER)) return false;
+        if (writable && !(entry & PTE_WRITABLE)) return false;   /* every level must allow it */
+        if (shift == 12) return true;
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return false;
+}
+```
+
+<CodeInfo>
+<What>
+The walk through the page tables is the same as in step 21. With `writable` set, every level must also have the writable bit, or the answer is false.
+</What>
+<Why>
+**Every level counts.** A page can be written only if the writable bit is set in the PML4 entry, the PDPT entry, the page directory entry *and* the page table entry. One clear bit anywhere on the way makes the page read-only.
+</Why>
+</CodeInfo>
+
+## The file system calls: src/syscall.h and src/syscall.c
+
+Five new calls. Replace `syscall.h`:
+
+```c title="src/syscall.h"
+#pragma once
+#include "idt.h"
+
+/* System call numbers: a user program puts one in rax before int 0x80.
+   Arguments go in rdi, rsi and rdx; the result comes back in rax.
+   -1 means the call failed. */
+#define SYS_EXIT        0   /* exit(code)                                */
+#define SYS_WRITE       1   /* write(text, length): to the screen        */
+#define SYS_SLEEP       2   /* sleep(milliseconds)                       */
+#define SYS_GETPID      3   /* getpid() -> thread id                     */
+#define SYS_UPTIME      4   /* uptime() -> milliseconds                  */
+#define SYS_OPEN        5   /* open(path, mode) -> file number           */
+#define SYS_READ        6   /* read(file, buffer, length) -> bytes read  */
+#define SYS_WRITE_FILE  7   /* write_file(file, data, length) -> bytes   */
+#define SYS_CLOSE       8   /* close(file)                               */
+#define SYS_ARGS        9   /* args(buffer, size) -> length              */
+
+/* Modes for SYS_OPEN. */
+#define OPEN_READ   0       /* read an existing file                     */
+#define OPEN_WRITE  1       /* write from the start: make it, or empty it */
+#define OPEN_APPEND 2       /* write at the end: make it if needed       */
+
+/* Called by interrupt_dispatch for vector 0x80. */
+void syscall_dispatch(struct interrupt_frame *frame);
+```
+
+And replace `syscall.c`:
+
+```c title="src/syscall.c"
+#include <stdbool.h>
+#include "syscall.h"
+#include "thread.h"
+#include "timer.h"
+#include "vmm.h"
+#include "user.h"
+#include "vfs.h"
+#include "heap.h"
+#include "string.h"
+#include "print.h"
+
+#define WRITE_MAX 4096              /* the most one write may print      */
+#define IO_MAX    65536             /* the most one read or write may move */
+#define PATH_MAX  128
+
+/* A file a program has opened. Its number is its slot in thread->files. */
+struct open_file {
+    struct vfs_node node;
+    uint64_t offset;                /* where the next read or write goes */
+    int mode;                       /* OPEN_READ, OPEN_WRITE or OPEN_APPEND */
+};
+
+/* Is every byte from `address` to `address + length` user memory?
+   Never trust a pointer from a user program: it could point into the
+   kernel, or at nothing at all. With `writable`, the kernel is about to
+   write there, so the pages must be writable too. */
+static bool user_buffer_ok(uint64_t address, uint64_t length, bool writable) {
+    if (address + length < address) return false;            /* wraps around */
+    if (address + length > USER_SPACE_END) return false;     /* kernel half  */
+    for (uint64_t page = address & ~0xFFFull; page < address + length; page += 0x1000) {
+        if (!vmm_is_user_page(page, writable)) return false;
+    }
+    return true;
+}
+
+/* Copy a '\0'-terminated string from a program into `out`, checking each
+   page before touching it. False if it is not readable or too long. */
+static bool copy_string_from_user(char *out, uint64_t address, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        uint64_t at = address + i;
+        if ((i == 0 || (at & 0xFFF) == 0) && !user_buffer_ok(at, 1, false)) return false;
+        out[i] = *(const char *)at;
+        if (out[i] == '\0') return true;
+    }
+    return false;
+}
+
+/* The open file with number `fd`, or NULL if there is none. */
+static struct open_file *get_file(uint64_t fd) {
+    if (fd >= MAX_FILES) return NULL;
+    return thread_current()->files[fd];
+}
+
+static int64_t sys_write(uint64_t text, uint64_t length) {
+    if (length > WRITE_MAX || !user_buffer_ok(text, length, false)) return -1;
+    const char *p = (const char *)text;
+    for (uint64_t i = 0; i < length; i++) kprintf("%c", p[i]);
+    return length;
+}
+
+static int64_t sys_open(uint64_t path_address, uint64_t mode) {
+    char path[PATH_MAX];
+    if (mode > OPEN_APPEND || !copy_string_from_user(path, path_address, sizeof(path))) {
+        return -1;
+    }
+    struct thread *t = thread_current();
+    int fd = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (t->files[i] == NULL) { fd = i; break; }
+    }
+    if (fd < 0) return -1;                                   /* too many open */
+
+    struct open_file *f = kmalloc(sizeof(*f));
+    if (f == NULL) return -1;
+    bool exists = vfs_find(path, &f->node);
+    bool ok;
+    if (mode == OPEN_READ) {
+        ok = exists && !f->node.is_directory;
+    } else if (!exists) {
+        ok = vfs_create(path, false, &f->node);              /* make a new file */
+    } else {
+        ok = !f->node.is_directory &&
+             (mode == OPEN_APPEND || vfs_truncate(&f->node));
+    }
+    if (!ok) {
+        kfree(f);
+        return -1;
+    }
+    f->mode = mode;
+    f->offset = mode == OPEN_APPEND ? f->node.size : 0;
+    t->files[fd] = f;
+    return fd;
+}
+
+static int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || f->mode != OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(buffer, length, true)) return -1;
+    /* The program's address space is loaded, so the driver can copy
+       straight into its buffer. */
+    int64_t n = vfs_read(&f->node, f->offset, (void *)buffer, length);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+static int64_t sys_write_file(uint64_t fd, uint64_t data, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || f->mode == OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(data, length, false)) return -1;
+    int64_t n = vfs_write(&f->node, f->offset, (const void *)data, length);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+static int64_t sys_close(uint64_t fd) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL) return -1;
+    kfree(f);
+    thread_current()->files[fd] = NULL;
+    return 0;
+}
+
+static int64_t sys_args(uint64_t buffer, uint64_t size) {
+    const char *args = thread_current()->args;
+    uint64_t length = strlen(args);
+    if (size == 0 || length + 1 > size || !user_buffer_ok(buffer, length + 1, true)) return -1;
+    memcpy((void *)buffer, args, length + 1);
+    return length;
+}
+
+void syscall_dispatch(struct interrupt_frame *frame) {
+    int64_t result = -1;            /* -1: unknown call or bad arguments */
+    switch (frame->rax) {
+    case SYS_EXIT:
+        kprintf("[kernel] thread %d exited with code %ld\n",
+                thread_current()->id, (int64_t)frame->rdi);
+        thread_exit();              /* the idle thread frees any files left open */
+    case SYS_WRITE:
+        result = sys_write(frame->rdi, frame->rsi);
+        break;
+    case SYS_SLEEP:
+        thread_sleep(frame->rdi);
+        result = 0;
+        break;
+    case SYS_GETPID:
+        result = thread_current()->id;
+        break;
+    case SYS_UPTIME:
+        result = timer_ticks() * 10;
+        break;
+    case SYS_OPEN:
+        result = sys_open(frame->rdi, frame->rsi);
+        break;
+    case SYS_READ:
+        result = sys_read(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_WRITE_FILE:
+        result = sys_write_file(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_CLOSE:
+        result = sys_close(frame->rdi);
+        break;
+    case SYS_ARGS:
+        result = sys_args(frame->rdi, frame->rsi);
+        break;
+    }
+    frame->rax = result;            /* the stub's pops put this in the user's rax */
+}
+```
+
+<CodeInfo>
+<What>
+- `struct open_file` is one row of a process's table: the file's `vfs_node`, the position for the next read or write, and the mode it was opened in.
+- `sys_open` copies the path out of the program's memory, finds a free slot, and finds (or, for writing, creates or empties) the file.
+- `sys_read` and `sys_write_file` check the descriptor, the mode and the buffer, call the VFS at the current position, and move the position on.
+- `sys_close` frees the slot. `sys_args` copies the program's arguments into its buffer.
+</What>
+<Why>
+- **Copying the path first.** A path is a string, and the kernel cannot know how long it is without reading it. `copy_string_from_user` checks each page before it reads a byte from it, so a string that runs off the end of the program's memory fails safely instead of crashing the kernel.
+- **Reading straight into the program's buffer.** During a system call, the program's address space is still loaded, so the driver's `memcpy` can write to the user address directly, once `user_buffer_ok(..., true)` has checked it.
+- **Limits.** One read or write moves at most 64 KiB. Without a limit, one call could keep interrupts off (system calls run with them off) for as long as the disk takes to read a huge file.
+- **The mode is remembered.** A file opened for reading cannot be written through, and the other way round, so a bug in a program cannot damage a file it only meant to read.
+- **The VFS lock is enough.** System calls run with interrupts off, so a program can never be in the middle of a file operation when the shell starts one, and the other way round.
+</Why>
+</CodeInfo>
+
+## Arguments: src/user.h, src/user.c and src/shell.c
+
+`user_run_program` takes the arguments and stores them in the new thread. Replace `user.h`:
+
+```c title="src/user.h"
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+/* Where user programs live in the address space. */
+#define USER_CODE_START 0x0000000000400000ull   /* 4 MiB                    */
+#define USER_STACK_TOP  0x00007FFFFFFFF000ull   /* near the top of the lower half */
+#define USER_STACK_SIZE (16 * 1024)
+#define USER_SPACE_END  0x0000800000000000ull   /* the lower half ends here */
+
+/* Load an ELF program and start a thread that runs it in user mode.
+   `args` is the text the program can ask for with the args system call.
+   Returns the thread's id, or -1 if the program could not be loaded. */
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args);
+```
+
+And `user.c` (only `user_run_program` changes):
+
+```c title="src/user.c"
+#include <stdbool.h>
+#include "user.h"
+#include "elf.h"
+#include "thread.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
+
+/* In usermode.asm. */
+void enter_user_mode(uint64_t rip, uint64_t rsp);
+
+/* Map `size` bytes of fresh, zeroed memory at `virt` for user mode. */
+static bool map_user_memory(uint64_t space, uint64_t virt, uint64_t size, uint64_t flags) {
+    for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map_user(space, virt + offset, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* The new thread starts here, in the kernel, then leaves for user mode. */
+static void user_thread_entry(void *arg) {
+    uint64_t entry = (uint64_t)arg;      /* each program has its own entry point */
+    enter_user_mode(entry, USER_STACK_TOP);
+}
+
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args) {
+    /* Every program gets an address space of its own. */
+    uint64_t space = vmm_create_address_space();
+    if (space == 0) return -1;
+
+    uint64_t entry;
+    if (!elf_load(space, elf, size, &entry) ||
+        !map_user_memory(space, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE,
+                         PTE_WRITABLE | PTE_NO_EXECUTE)) {
+        vmm_free_address_space(space);
+        return -1;
+    }
+
+    /* Interrupts off, so the new thread cannot run before it knows its
+       address space. */
+    uint64_t flags = interrupts_off();
+    struct thread *t = thread_create(name, user_thread_entry, (void *)entry);
+    if (t) {
+        t->address_space = space;
+        size_t length = strlen(args);
+        if (length > ARGS_MAX - 1) length = ARGS_MAX - 1;
+        memcpy(t->args, args, length);          /* thread_create zeroed the rest */
+    }
+    interrupts_restore(flags);
+    if (t == NULL) {
+        vmm_free_address_space(space);
+        return -1;
+    }
+    return t->id;
+}
+```
+
+In the shell, `run` and `start` split their line at the first space: the path, then the arguments. Here is the whole of `shell.c`; the changes are at the top of `run_program`, and in the `help` text:
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+
+#define LINE_MAX 80
+
+static bool disk_ready;
+static bool files_ready;
+
+/* Read a decimal number from the start of `text`. Moves `text` past it. */
+static bool parse_number(const char **text, uint32_t *out) {
+    const char *p = *text;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t value = 0;
+    while (*p >= '0' && *p <= '9') value = value * 10 + (*p++ - '0');
+    *out = value;
+    *text = p;
+    return true;
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void show_sector(uint32_t lba) {
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        kprintf("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Print a text file. */
+static void cat_file(const char *path) {
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such file: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    kprintf("%s", (char *)data);
+    if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
+    kfree(data);
+}
+
+/* Print one directory entry: called by vfs_list for each one. */
+static bool print_entry(const struct vfs_node *entry, void *context) {
+    (void)context;
+    if (entry->is_directory) kprintf("  %s/\n", entry->name);
+    else kprintf("  %s  (%lu bytes)\n", entry->name, entry->size);
+    return true;
+}
+
+static void list_directory(const char *path) {
+    if (!vfs_list(path, print_entry, NULL)) kprintf("No such directory: %s\n", path);
+}
+
+/* "save FILE TEXT" and "append FILE TEXT": put a line of text in a file,
+   making the file if it does not exist. */
+static void save_text(const char *args, bool append) {
+    /* Split "notes.txt hello there" at the first space. */
+    char path[LINE_MAX];
+    size_t length = 0;
+    while (args[length] != '\0' && args[length] != ' ') length++;
+    if (args[length] != ' ' || length == 0) {
+        kprintf("Usage: %s FILE TEXT\n", append ? "append" : "save");
+        return;
+    }
+    memcpy(path, args, length);
+    path[length] = '\0';
+    const char *text = args + length + 1;
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file)) {
+        if (!vfs_create(path, false, &file)) {
+            kprintf("Could not create %s\n", path);
+            return;
+        }
+    } else if (file.is_directory) {
+        kprintf("%s is a directory\n", path);
+        return;
+    } else if (!append && !vfs_truncate(&file)) {
+        kprintf("Could not change %s (read-only?)\n", path);
+        return;
+    }
+    uint64_t offset = append ? file.size : 0;
+    size_t text_length = strlen(text);
+    if (vfs_write(&file, offset, text, text_length) != (int64_t)text_length ||
+        vfs_write(&file, offset + text_length, "\n", 1) != 1) {
+        kprintf("Could not write to %s\n", path);
+        return;
+    }
+    kprintf("%s is now %lu bytes\n", path, file.size);
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void start_race(bool use_lock) {
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. `command` is the
+   program's path, then optionally a space and its arguments. If `wait` is
+   true, wait until it ends; otherwise it runs in the background. */
+static void run_program(const char *command, bool wait) {
+    /* "/bin/cat /readme.txt": the path ends at the first space. */
+    char path[LINE_MAX];
+    size_t length = 0;
+    while (command[length] != '\0' && command[length] != ' ') length++;
+    memcpy(path, command, length);
+    path[length] = '\0';
+    const char *args = command[length] == ' ' ? command + length + 1 : "";
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size, args);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    while (thread_exists(id)) {     /* wait for it, without using the CPU */
+        thread_sleep(20);
+    }
+}
+
+/* Put `text` at the start of sector `lba` of disk 0, and zeros after it. */
+static void write_sector(uint32_t lba, const char *text) {
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else kprintf("Could not write sector %u\n", lba);
+}
+
+/* Read one line, showing each key as it is typed. Backspace removes a character. */
+static void read_line(char *line) {
+    size_t length = 0;
+    for (;;) {
+        char c = keyboard_getchar();
+        if (c == '\n') {
+            kprintf("\n");
+            line[length] = '\0';
+            return;
+        }
+        if (c == '\b') {
+            if (length > 0) {
+                length--;
+                kprintf("\b \b");   /* back, overwrite with a space, back again */
+            }
+            continue;
+        }
+        if (c >= ' ' && length < LINE_MAX - 1) {
+            line[length++] = c;
+            kprintf("%c", c);
+        }
+    }
+}
+
+static void reboot(void) {
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static void run(const char *line) {
+    if (strcmp(line, "") == 0) {
+        return;
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, mounts, ls [DIR], cat FILE,\n          save FILE TEXT, append FILE TEXT, mkdir DIR, rm PATH,\n          ps, spawn, sleep N, race, race lock,\n          run FILE [ARGS], start FILE [ARGS], reboot\n");
+    } else if (strcmp(line, "clear") == 0) {
+        console_clear();
+    } else if (strncmp(line, "echo ", 5) == 0) {
+        kprintf("%s\n", line + 5);
+    } else if (strcmp(line, "uptime") == 0) {
+        uint64_t t = timer_ticks();
+        kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+    } else if (strcmp(line, "mem") == 0) {
+        kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    } else if (strcmp(line, "lspci") == 0) {
+        pci_list();
+    } else if (strcmp(line, "disk") == 0) {
+        if (!disk_ready) kprintf("No disk.\n");
+        for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+            if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                        ata_sector_count(d), ata_sector_count(d) / 2048);
+        }
+    } else if (strncmp(line, "sector ", 7) == 0) {
+        const char *p = line + 7;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba)) kprintf("Usage: sector N\n");
+        else show_sector(lba);
+    } else if (strncmp(line, "write ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba) || *p != ' ') kprintf("Usage: write N TEXT\n");
+        else write_sector(lba, p + 1);
+    } else if (strcmp(line, "ls") == 0 || strncmp(line, "ls ", 3) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else list_directory(line[2] ? line + 3 : "/");
+    } else if (strncmp(line, "save ", 5) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else save_text(line + 5, false);
+    } else if (strncmp(line, "append ", 7) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else save_text(line + 7, true);
+    } else if (strncmp(line, "mkdir ", 6) == 0) {
+        struct vfs_node dir;
+        if (!files_ready) kprintf("No file system.\n");
+        else if (!vfs_create(line + 6, true, &dir)) kprintf("Could not make %s\n", line + 6);
+    } else if (strncmp(line, "rm ", 3) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else if (!vfs_remove(line + 3)) kprintf("Could not remove %s (missing, read-only, or a directory that is not empty)\n", line + 3);
+    } else if (strcmp(line, "mounts") == 0) {
+        vfs_list_mounts();
+    } else if (strncmp(line, "cat ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else cat_file(line + 4);
+    } else if (strcmp(line, "ps") == 0) {
+        thread_list();
+    } else if (strcmp(line, "spawn") == 0) {
+        struct thread *t = thread_create("primes", count_primes, NULL);
+        if (t) kprintf("Started thread %d\n", t->id);
+        else kprintf("Out of memory\n");
+    } else if (strncmp(line, "sleep ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t seconds;
+        if (!parse_number(&p, &seconds)) kprintf("Usage: sleep N\n");
+        else thread_sleep(seconds * 1000);
+    } else if (strcmp(line, "race") == 0) {
+        start_race(false);
+    } else if (strcmp(line, "race lock") == 0) {
+        start_race(true);
+    } else if (strncmp(line, "run ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 4, true);
+    } else if (strncmp(line, "start ", 6) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 6, false);
+    } else if (strcmp(line, "reboot") == 0) {
+        reboot();
+    } else {
+        kprintf("Unknown command: %s (type help)\n", line);
+    }
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        kprintf("> ");
+        read_line(line);
+        run(line);
+    }
+}
+```
+
+<ExampleFile path="step-27/src/shell.c" />
+
+<CodeInfo>
+<What>
+`run /bin/copy /bin/twins /bin/twins2` runs `/bin/copy` with the arguments `/bin/twins /bin/twins2`. The arguments are copied into the thread with interrupts off, alongside the address space, so the program cannot start before they are there.
+</What>
+<Why>
+**A system call instead of the stack.** Unix puts a program's arguments on its stack before it starts, as an array of strings (`argc` and `argv`). That needs care with the layout and alignment of the stack. Asking the kernel for them with a system call is simpler, and the program can still split them itself.
+</Why>
+</CodeInfo>
+
+## The programs' side: user/syscall.h
+
+Programs need wrappers for the new calls. `read` and `write_file` take three arguments, so there is a `syscall3` that also uses `rdx`. Replace `user/syscall.h`:
+
+```c title="user/syscall.h"
+/* The system calls, wrapped as C functions for user programs.
+   Each one puts the call number in rax and the arguments in rdi and rsi,
+   runs int 0x80, and returns what the kernel left in rax. */
+#pragma once
+#include <stdint.h>
+
+#define SYS_EXIT    0
+#define SYS_WRITE   1
+#define SYS_SLEEP   2
+#define SYS_GETPID  3
+#define SYS_UPTIME  4
+#define SYS_OPEN        5
+#define SYS_READ        6
+#define SYS_WRITE_FILE  7
+#define SYS_CLOSE       8
+#define SYS_ARGS        9
+
+#define OPEN_READ   0       /* read an existing file                      */
+#define OPEN_WRITE  1       /* write from the start: make it, or empty it */
+#define OPEN_APPEND 2       /* write at the end: make it if needed        */
+
+static inline int64_t syscall2(uint64_t number, uint64_t arg1, uint64_t arg2) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2)
+                      : "memory");
+    return result;
+}
+
+/* The same, with a third argument in rdx. */
+static inline int64_t syscall3(uint64_t number, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2), "d"(arg3)
+                      : "memory");
+    return result;
+}
+
+static inline __attribute__((noreturn)) void exit(int code) {
+    syscall2(SYS_EXIT, code, 0);
+    for (;;) { }                    /* never reached */
+}
+
+static inline int64_t write(const char *text, uint64_t length) {
+    return syscall2(SYS_WRITE, (uint64_t)text, length);
+}
+
+static inline void sleep(uint64_t milliseconds) {
+    syscall2(SYS_SLEEP, milliseconds, 0);
+}
+
+static inline int getpid(void) {
+    return syscall2(SYS_GETPID, 0, 0);
+}
+
+static inline uint64_t uptime(void) {
+    return syscall2(SYS_UPTIME, 0, 0);
+}
+
+/* Files. Each returns -1 if it fails. */
+static inline int open(const char *path, int mode) {
+    return syscall2(SYS_OPEN, (uint64_t)path, mode);
+}
+
+static inline int64_t read(int file, void *buffer, uint64_t length) {
+    return syscall3(SYS_READ, file, (uint64_t)buffer, length);
+}
+
+static inline int64_t write_file(int file, const void *data, uint64_t length) {
+    return syscall3(SYS_WRITE_FILE, file, (uint64_t)data, length);
+}
+
+static inline int close(int file) {
+    return syscall2(SYS_CLOSE, file, 0);
+}
+
+/* Copy the program's arguments (the text after its name) into `buffer`. */
+static inline int64_t args(char *buffer, uint64_t size) {
+    return syscall2(SYS_ARGS, (uint64_t)buffer, size);
+}
+
+/* Two helpers built on write: print a string, and print a number. */
+static inline void print(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write(text, length);
+}
+
+static inline void print_number(uint64_t value) {
+    char digits[20];
+    int count = 0;
+    do {
+        digits[19 - count++] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    write(digits + 20 - count, count);
+}
+
+static inline void print_hex(uint64_t value) {
+    char digits[18] = "0x";
+    for (int i = 0; i < 16; i++) {
+        digits[17 - i] = "0123456789abcdef"[value & 0xF];
+        value >>= 4;
+    }
+    write(digits, 18);
+}
+```
+
+## Two programs: user/cat.c and user/copy.c
+
+`cat` prints a file, half a kilobyte at a time:
+
+```c title="user/cat.c"
+/* cat FILE: print a file, reading it a piece at a time. */
+#include "syscall.h"
+
+int main(void) {
+    char path[64];
+    if (args(path, sizeof(path)) <= 0) {
+        print("Usage: cat FILE\n");
+        return 1;
+    }
+    int file = open(path, OPEN_READ);
+    if (file < 0) {
+        print("cat: cannot open ");
+        print(path);
+        print("\n");
+        return 1;
+    }
+    char buffer[512];
+    int64_t n;
+    while ((n = read(file, buffer, sizeof(buffer))) > 0) {
+        write(buffer, n);               /* to the screen */
+    }
+    close(file);
+    return n < 0 ? 1 : 0;               /* n is 0 at the end, -1 on an error */
+}
+```
+
+`copy` reads one file and writes another:
+
+```c title="user/copy.c"
+/* copy FROM TO: copy a file, then report how many bytes were copied. */
+#include "syscall.h"
+
+int main(void) {
+    char line[64];
+    if (args(line, sizeof(line)) <= 0) {
+        print("Usage: copy FROM TO\n");
+        return 1;
+    }
+    /* Split "FROM TO" at the space. */
+    char *to = line;
+    while (*to != ' ' && *to != '\0') to++;
+    if (*to != ' ') {
+        print("Usage: copy FROM TO\n");
+        return 1;
+    }
+    *to++ = '\0';
+    const char *from = line;
+
+    int in = open(from, OPEN_READ);
+    if (in < 0) {
+        print("copy: cannot open ");
+        print(from);
+        print("\n");
+        return 1;
+    }
+    int out = open(to, OPEN_WRITE);
+    if (out < 0) {
+        print("copy: cannot write ");
+        print(to);
+        print("\n");
+        close(in);
+        return 1;
+    }
+
+    char buffer[1024];
+    uint64_t total = 0;
+    int64_t n;
+    while ((n = read(in, buffer, sizeof(buffer))) > 0) {
+        if (write_file(out, buffer, n) != n) {
+            print("copy: the disk is full, or read-only\n");
+            break;
+        }
+        total += n;
+    }
+    close(in);
+    close(out);
+    print("Copied ");
+    print_number(total);
+    print(" bytes to ");
+    print(to);
+    print("\n");
+    return 0;
+}
+```
+
+<CodeInfo>
+<What>
+- `cat` opens the file named in its arguments, then reads and prints until `read` returns 0, the end of the file.
+- `copy` splits its arguments at the space, opens the first file for reading and the second for writing, and moves 1 KiB at a time.
+</What>
+<Why>
+- **The read loop.** `read` returns how many bytes it copied, 0 at the end of the file, or -1 on an error. Every Unix program that reads a file has this loop.
+- **Small buffers, any size of file.** Neither program needs to know how big the file is. `copy` can copy a file far bigger than its 16 KiB stack.
+- **Exit codes.** Both return 1 when something fails, and you will see it in the kernel's "exited with code" line.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+The `Makefile` already builds every program in `user/` and puts it in `/bin` on the ext2 disk. Run `make run`:
+
+<Checkpoint>
+```text
+> run /bin/cat /readme.txt
+Welcome to the ext2 disk!
+This file is on disk 0, which your kernel mounts at /.
+[kernel] thread 2 exited with code 0
+> run /bin/cat /nope.txt
+cat: cannot open /nope.txt
+[kernel] thread 3 exited with code 1
+> run /bin/copy /fat/hello.txt /hello.txt
+Copied 71 bytes to /hello.txt
+[kernel] thread 4 exited with code 0
+> run /bin/cat /hello.txt
+Hello from a file on the disk!
+Your kernel just read me through FAT32.
+[kernel] thread 5 exited with code 0
+> run /bin/copy /bin/twins /bin/twins2
+Copied 12968 bytes to /bin/twins2
+[kernel] thread 6 exited with code 0
+> run /bin/twins2
+Thread 7: I put my id in my_number, at address 0x0000000000402000
+Thread 7: five seconds later, my_number still holds 7
+[kernel] thread 7 exited with code 0
+> run /bin/copy /readme.txt /fat/readme.txt
+copy: cannot write /fat/readme.txt
+[kernel] thread 8 exited with code 1
+```
+
+A program copied a file from the FAT32 disk to the ext2 disk through the VFS, then copied a *program*, and the copy runs. Close QEMU and `e2fsck -fn root.img` still finds nothing wrong.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The kernel panics with a page fault during `read`**: `user_buffer_ok` was called with `writable` false, or `vmm_is_user_page` does not check the writable bit.
+- **`open` always fails**: check the mode numbers match in `src/syscall.h` and `user/syscall.h`, and that the path in `run` was split from the arguments.
+- **`cat` prints the file forever**: `sys_read` does not move `f->offset` on, so every read starts at 0 again.
+- **`copy` makes an empty file**: `write_file` was given the read descriptor. Check the two `open` calls.
+- **Free memory shrinks each time a program crashes with files open**: `reap_dead_threads` does not free `t->files`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A file descriptor is an index into a per-process table of open files; the kernel keeps the details.
+- `open`, `read`, `write` and `close` let programs work through big files a piece at a time.
+- Before writing into user memory, the kernel must check that every level of the page tables allows writing.
+- The VFS made all of this file-system-agnostic: the same `copy` works between FAT32 and ext2.
+
+**Part 8 complete.** Your kernel has a virtual file system with two drivers, reads and writes a real ext2 disk that Linux's own tools agree with, and lets programs use files. From here, real systems add a file descriptor for the screen and keyboard, `fork` and `exec`, a block cache so the same block is not read from the disk again and again, and a journal for safe writes; the [file systems](/learn/file-systems) lesson covers them.
+</Summary>

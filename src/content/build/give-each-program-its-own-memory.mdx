@@ -709,4 +709,6 @@ Same address, different values: two processes. Run `mem` before and after a few 
 - When a process ends, its address space and every page in it go back to the PMM.
 
 **Part 7 complete.** Your kernel loads programs from a disk and runs them as isolated processes in user mode, with system calls to ask the kernel for help. From here, a real OS adds a `fork` and `exec` style API, a file API for programs (`open`, `read`), and a faster entry with `syscall`; the [loading programs](/learn/loading-programs) and [user mode](/learn/user-mode-and-system-calls) lessons cover them.
+
+**Next:** [Step 24: Add a virtual file system](/build/add-a-virtual-file-system) starts Part 8, where the kernel gets a second, better file system.
 </Summary>

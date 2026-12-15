@@ -139,4 +139,10 @@ export const buildParts: BuildPart[] = [
     summary: 'Ring 3, system calls, an ELF loader for programs on the disk, and a separate address space for each process.',
     result: 'Your kernel runs C programs from the disk as isolated processes.',
   },
+  {
+    id: 'file-systems',
+    title: 'Upgrade the file system',
+    summary: 'A virtual file system, a second disk formatted with ext2, writing files, and file system calls for programs.',
+    result: 'Your kernel reads and writes a real ext2 disk, and programs can open, read and write files.',
+  },
 ]

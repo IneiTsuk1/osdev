@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+
+Build your own OS, part 8: Upgrade the file system.
+
+- Step 24 adds a virtual file system: a `struct vfs_ops` table per driver, a mount table with longest-prefix matching, a lock around file operations, and the FAT32 driver moved behind it with reads at any offset
+- Step 25 adds a second IDE disk (master and slave), a read-only ext2 driver (superblock, group descriptors, inodes, direct and indirect blocks, directories), a `root.img` built with `mke2fs -d`, ext2 mounted at `/` and FAT32 at `/fat`, and notes on ext3 and ext4
+- Step 26 adds writing to ext2: block and inode allocation through the bitmaps, file growth through indirect blocks, directory entry split and merge, `save`, `append`, `mkdir` and `rm` commands, checked clean with `e2fsck`
+- Step 27 adds `open`, `read`, `write_file`, `close` and `args` system calls with a per-process file table, writable-page checks on user buffers, and `cat` and `copy` user programs
+- Code that changed between steps is now shown in full instead of described, and long files link to the example code on GitHub
+
 ## 0.8.0
 
 Build your own OS, part 7: Run programs in user mode.

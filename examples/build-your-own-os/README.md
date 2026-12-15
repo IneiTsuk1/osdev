@@ -27,6 +27,10 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-21` | Step 21: Add system calls |
 | `step-22` | Step 22: Run programs from the disk (`user/` holds the programs) |
 | `step-23` | Step 23: Give each program its own memory |
+| `step-24` | Step 24: Add a virtual file system |
+| `step-25` | Step 25: Read an ext2 disk (`root/` holds the files for the ext2 disk) |
+| `step-26` | Step 26: Write files to ext2 |
+| `step-27` | Step 27: Let programs use files |
 
 Step 1 only installs tools, so it has no folder.
 
@@ -46,6 +50,9 @@ make run
 
 From step 15 on, `make run` also creates `disk.img`, the virtual hard disk.
 Step 16 onwards needs `mkfs.fat` and `mcopy` for that (`sudo apt install dosfstools mtools`).
+From step 25 on, `make run` also creates `root.img`, an ext2 disk, with `mke2fs`
+from e2fsprogs 1.43 or newer. If it is not on your `PATH` (it lives in `/sbin`),
+run `make MKE2FS=/sbin/mke2fs run`.
 
 Every step was built with Clang 18, ld.lld and NASM, and booted in QEMU with
 both BIOS (SeaBIOS) and UEFI (OVMF) firmware.

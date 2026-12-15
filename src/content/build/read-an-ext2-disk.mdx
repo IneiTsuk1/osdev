@@ -1,0 +1,1578 @@
+---
+title: "Step 25: Read an ext2 disk"
+description: Add a second disk formatted with ext2, the classic Linux file system, and write a driver that reads its superblock, block groups, inodes and directories.
+type: guide
+difficulty: advanced
+category: file-systems
+order: 25
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - add-a-virtual-file-system
+related:
+  - file-systems
+  - storage
+sources:
+  - title: OSDev Wiki – Ext2
+    url: https://wiki.osdev.org/Ext2
+  - title: The Second Extended File System (Dave Poirier), the on-disk format reference
+    url: https://www.nongnu.org/ext2-doc/ext2.html
+  - title: e2fsprogs – mke2fs manual page (the -d and -O options)
+    url: https://man7.org/linux/man-pages/man8/mke2fs.8.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn how ext2 organises a disk: the **superblock**, **block groups**, **inodes** and directory entries.
+- See how an inode finds a file's blocks with **direct and indirect block pointers**.
+- Attach a second disk and teach the ATA driver to talk to both.
+- Write a read-only ext2 driver, mount it at `/`, and move FAT32 to `/fat`.
+- Learn how ext3 and ext4 grew out of ext2, and why this driver refuses ext4.
+</LearningObjectives>
+
+## Why upgrade from FAT32?
+
+FAT32 is simple, which is why every USB stick uses it. But it was designed for MS-DOS, and it shows:
+
+- **Short names only** (in your driver). Long names are stored as a chain of extra, hidden entries, which is why `my-long-file-name.txt` shows up as `MY-LON~1.TXT`.
+- **No owners or permissions.** There is nowhere to say who a file belongs to or who may change it.
+- **Slow seeks.** To find a file's 100th cluster you must follow the chain through the first 99.
+
+**ext2**, the "second extended file system", was Linux's main file system for most of the 1990s, and its layout lives on inside ext3 and ext4. It stores names up to 255 bytes with their case, keeps an owner, group and permissions for every file, and finds any block of a file with at most a few reads.
+
+## How ext2 lays out a disk
+
+ext2 divides the disk into equal **blocks** (1, 2 or 4 KiB; we use 1 KiB), and groups the blocks into **block groups**. Keeping a file's data in the same group as its inode keeps the disk heads from travelling far.
+
+<Diagram
+  caption="An ext2 disk with 1 KiB blocks. Block 0 is left for a boot loader; the superblock is always at byte 1024."
+  chart={`flowchart LR
+  B0["block 0<br/>boot"] --> SB["block 1<br/>superblock"]
+  SB --> GD["block 2<br/>group descriptors"]
+  GD --> G0["group 0<br/>block bitmap · inode bitmap<br/>inode table · data blocks"]
+  G0 --> G1["group 1<br/>(backup superblock)<br/>bitmaps · inodes · data"]
+  G1 --> G2["group 2 ..."]`}
+/>
+
+- The **superblock** holds the facts about the whole file system: the block size, how many blocks and inodes there are, how many are free, and how many go in each group. It always starts at byte 1024, whatever the block size, so a driver knows where to look first.
+- The **group descriptor table** follows it. Each group's descriptor says where that group keeps its two bitmaps and its inode table.
+- A **bitmap** has one bit per block (or per inode) in the group: 1 means "in use".
+- The **inode table** is an array of inodes.
+
+### Inodes
+
+An **inode** ("index node") describes one file or directory: its type, permissions, owner, size, times, and where its data is. It does *not* hold the name. Names live in directories, which is why one file can have two names (a hard link). Inodes are numbered from 1; inode 2 is always the root directory.
+
+The heart of an inode is `block[15]`, a list of block numbers:
+
+<Diagram
+  caption="An inode's 15 block pointers. With 1 KiB blocks, one block holds 256 block numbers."
+  chart={`flowchart LR
+  I["inode block[15]"] --> D["block[0..11]<br/>12 data blocks"]
+  I --> S["block[12]<br/>singly indirect"] --> SD["256 data blocks"]
+  I --> DD["block[13]<br/>doubly indirect"] --> DM["256 indirect blocks"] --> DDD["65,536 data blocks"]
+  I --> T["block[14]<br/>triply indirect"]`}
+/>
+
+The first 12 pointers name data blocks directly, so small files need no extra reads. For bigger files, `block[12]` names a block that is full of block numbers; `block[13]` names a block of blocks of block numbers, and so on. With 1 KiB blocks, direct and singly indirect blocks cover 268 KiB, and doubly indirect blocks reach 64 MiB more. Our driver stops there; triply indirect blocks would only matter for files bigger than our whole disk.
+
+### Directories
+
+A directory is a file whose data is a list of **directory entries**: an inode number, the entry's length, the name's length, a type, and the name. Entries vary in length, and each one's `rec_len` says where the next one starts. Every directory begins with `.` (itself) and `..` (its parent).
+
+<Callout type="note" title="ext2, ext3 and ext4">
+- **ext3** (2001) is ext2 plus a **journal**: before changing the disk, it writes what it is about to do in a log, so a crash in the middle can be repaired in seconds instead of checking the whole disk. The layout is otherwise the same, so an ext2 driver can read an ext3 disk. Writing to one without updating the journal is unsafe, so this driver reads it but does not write (step 26).
+- **ext4** (2008) replaces the block pointers with **extents** ("blocks 5000 to 5999 belong to this file"), uses 64-bit block numbers, and adds checksums. Those are *incompatible* features: a driver that does not understand them would read garbage. The superblock lists them, and this driver refuses a disk that uses any it does not know.
+
+That is why the `Makefile` makes the disk with `mke2fs -t ext2`.
+</Callout>
+
+<LearnMore slugs={['file-systems', 'storage']} />
+
+## Two disks: src/ata.h and src/ata.c
+
+An IDE channel can hold two drives, the **master** and the **slave**. Disk 0 (master) will be the new ext2 disk, and the FAT32 disk becomes disk 1 (slave). Every ATA function now takes a `drive` argument. Replace `ata.h`:
+
+```c title="src/ata.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+#define SECTOR_SIZE 512
+
+/* The two drives an IDE channel can hold. */
+#define ATA_MASTER 0
+#define ATA_SLAVE  1
+
+/* Find the IDE controller and the hard disks on its first channel.
+   Returns how many disks were found (0, 1 or 2). */
+int ata_init(void);
+
+/* Facts about a disk, from the IDENTIFY command. */
+bool ata_present(int drive);
+const char *ata_model(int drive);
+uint64_t ata_sector_count(int drive);
+
+/* Read or write `count` sectors starting at sector `lba` of `drive`.
+   Returns false on error. */
+bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer);
+bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer);
+```
+
+And replace `ata.c`. The register-level code is the same as in step 15; `identify` is the old body of `ata_init`, run once for each drive:
+
+```c title="src/ata.c"
+#include "ata.h"
+#include "io.h"
+#include "pci.h"
+#include "print.h"
+
+/* Registers of an ATA channel, as offsets from its I/O base. */
+#define REG_DATA        0   /* 16-bit: sector data goes through here   */
+#define REG_ERROR       1
+#define REG_SECTORS     2   /* how many sectors                         */
+#define REG_LBA_LOW     3   /* sector number, bits 0-7                  */
+#define REG_LBA_MID     4   /*                bits 8-15                 */
+#define REG_LBA_HIGH    5   /*                bits 16-23                */
+#define REG_DRIVE       6   /* drive select, and LBA bits 24-27         */
+#define REG_STATUS      7   /* read: status                             */
+#define REG_COMMAND     7   /* write: command                           */
+
+/* Bits in the status register. */
+#define STATUS_ERR  0x01    /* the last command failed                  */
+#define STATUS_DRQ  0x08    /* data is ready to move                    */
+#define STATUS_DF   0x20    /* drive fault                              */
+#define STATUS_BSY  0x80    /* busy: ignore every other bit             */
+
+#define CMD_READ_SECTORS  0x20
+#define CMD_WRITE_SECTORS 0x30
+#define CMD_CACHE_FLUSH   0xE7
+#define CMD_IDENTIFY      0xEC
+
+static uint16_t io_base;        /* the 8 task-file registers         */
+static uint16_t control_base;   /* alternate status / device control */
+/* What IDENTIFY told us about each drive. */
+struct drive_info {
+    bool present;
+    char model[41];
+    uint64_t sectors;
+};
+static struct drive_info drives[2];
+
+/* Reading the alternate status register 4 times takes about 400 ns:
+   the time a drive needs before its status is valid after a change. */
+static void delay_400ns(void) {
+    for (int i = 0; i < 4; i++) inb(control_base);
+}
+
+/* Wait until the drive is not busy. Then return its status. */
+static uint8_t wait_not_busy(void) {
+    uint8_t status;
+    for (uint32_t tries = 0; tries < 10000000; tries++) {
+        status = inb(io_base + REG_STATUS);
+        if (!(status & STATUS_BSY)) return status;
+    }
+    return STATUS_ERR;   /* gave up: report it as an error */
+}
+
+/* Wait until the drive has data for us (or wants data from us). */
+static bool wait_data_ready(void) {
+    uint8_t status = wait_not_busy();
+    if (status & (STATUS_ERR | STATUS_DF)) return false;
+    return status & STATUS_DRQ;
+}
+
+/* Choose the controller's ports. In "compatibility mode" the primary channel
+   uses the old fixed ports; in "native mode" its BARs say where they are. */
+static bool find_controller(void) {
+    struct pci_device ide;
+    if (!pci_find(0x01, 0x01, &ide)) {
+        kprintf("ATA: no IDE controller found\n");
+        return false;
+    }
+    /* Bit 0 of the command register switches on I/O port access. */
+    uint32_t command = pci_read32(ide.bus, ide.device, ide.function, 0x04);
+    pci_write32(ide.bus, ide.device, ide.function, 0x04, command | 1);
+
+    if (ide.prog_if & 0x01) {                      /* primary channel in native mode */
+        io_base      = pci_read32(ide.bus, ide.device, ide.function, 0x10) & 0xFFFC;
+        control_base = (pci_read32(ide.bus, ide.device, ide.function, 0x14) & 0xFFFC) + 2;
+    } else {                                       /* compatibility mode */
+        io_base      = 0x1F0;
+        control_base = 0x3F6;
+    }
+    return true;
+}
+
+/* Ask one drive to describe itself. Fills in drives[drive]. */
+static bool identify(int drive) {
+    /* Drive select: 0xA0 for the master, 0xB0 for the slave. */
+    outb(io_base + REG_DRIVE, drive == ATA_MASTER ? 0xA0 : 0xB0);
+    delay_400ns();
+    if (inb(io_base + REG_STATUS) == 0xFF) return false;    /* nothing on the bus */
+
+    /* IDENTIFY: the drive answers with 256 words describing itself. */
+    outb(io_base + REG_SECTORS, 0);
+    outb(io_base + REG_LBA_LOW, 0);
+    outb(io_base + REG_LBA_MID, 0);
+    outb(io_base + REG_LBA_HIGH, 0);
+    outb(io_base + REG_COMMAND, CMD_IDENTIFY);
+    delay_400ns();
+    if (inb(io_base + REG_STATUS) == 0) return false;       /* no such drive */
+    wait_not_busy();
+    if (inb(io_base + REG_LBA_MID) || inb(io_base + REG_LBA_HIGH)) {
+        return false;                                       /* not a hard disk (a CD drive?) */
+    }
+    if (!wait_data_ready()) return false;
+    uint16_t id[256];
+    for (int i = 0; i < 256; i++) id[i] = inw(io_base + REG_DATA);
+
+    struct drive_info *d = &drives[drive];
+    /* Words 27-46: the model name, two characters per word, high byte first. */
+    for (int i = 0; i < 20; i++) {
+        d->model[i * 2]     = id[27 + i] >> 8;
+        d->model[i * 2 + 1] = id[27 + i] & 0xFF;
+    }
+    for (int i = 39; i >= 0 && d->model[i] == ' '; i--) d->model[i] = '\0';   /* trim spaces */
+
+    /* Words 60-61: how many sectors can be reached with 28-bit addresses. */
+    d->sectors = id[60] | ((uint32_t)id[61] << 16);
+    d->present = true;
+    return true;
+}
+
+int ata_init(void) {
+    if (!find_controller()) return 0;
+    outb(control_base, 0x02);                      /* nIEN: no interrupts, we will poll */
+    int found = 0;
+    for (int drive = ATA_MASTER; drive <= ATA_SLAVE; drive++) {
+        if (identify(drive)) found++;
+    }
+    if (found == 0) kprintf("ATA: no disks on the primary channel\n");
+    return found;
+}
+
+bool ata_present(int drive) { return (drive == ATA_MASTER || drive == ATA_SLAVE) && drives[drive].present; }
+const char *ata_model(int drive) { return drives[drive].model; }
+uint64_t ata_sector_count(int drive) { return drives[drive].sectors; }
+
+/* Tell the drive which sectors the next command is about (28-bit LBA). */
+static void select_sectors(int drive, uint32_t lba, uint8_t count) {
+    wait_not_busy();
+    /* 0xE0: master in LBA mode; 0xF0: slave in LBA mode. */
+    uint8_t select = drive == ATA_MASTER ? 0xE0 : 0xF0;
+    outb(io_base + REG_DRIVE, select | ((lba >> 24) & 0x0F));
+    delay_400ns();
+    outb(io_base + REG_SECTORS, count);
+    outb(io_base + REG_LBA_LOW,  lba & 0xFF);
+    outb(io_base + REG_LBA_MID,  (lba >> 8) & 0xFF);
+    outb(io_base + REG_LBA_HIGH, (lba >> 16) & 0xFF);
+}
+
+bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
+    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+    uint16_t *words = buffer;
+    select_sectors(drive, lba, count);
+    outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
+    for (int s = 0; s < count; s++) {
+        delay_400ns();
+        if (!wait_data_ready()) return false;
+        for (int i = 0; i < 256; i++) *words++ = inw(io_base + REG_DATA);
+    }
+    return true;
+}
+
+bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
+    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+    const uint16_t *words = buffer;
+    select_sectors(drive, lba, count);
+    outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
+    for (int s = 0; s < count; s++) {
+        delay_400ns();
+        if (!wait_data_ready()) return false;
+        for (int i = 0; i < 256; i++) outw(io_base + REG_DATA, *words++);
+    }
+    /* Make the drive save its cache to the disk itself before we say "done". */
+    outb(io_base + REG_COMMAND, CMD_CACHE_FLUSH);
+    return !(wait_not_busy() & (STATUS_ERR | STATUS_DF));
+}
+```
+
+<CodeInfo>
+<What>
+- `struct drive_info` keeps what IDENTIFY said about each drive, and `drives[2]` holds one for the master and one for the slave.
+- `ata_init` finds the controller, then asks each drive to identify itself, and returns how many answered.
+- `select_sectors` puts the drive's number into the drive select register before every command.
+</What>
+<Why>
+- **Bit 4 picks the drive.** In the drive select register, `0xA0` and `0xB0` differ only in bit 4, and so do `0xE0` and `0xF0` (the same values with bit 6, LBA mode, set). Both drives share every other register on the channel, so the driver must say which one it means before each command.
+- **A missing slave is normal.** With only one disk attached, IDENTIFY on the slave finds nothing, and `ata_present(ATA_SLAVE)` stays false.
+</Why>
+</CodeInfo>
+
+## FAT32 on disk 1: src/fat.h and src/fat.c
+
+The FAT32 driver needs to know which drive it is on. `fat_init` takes a `disk` argument and keeps it in `drive`, and every `ata_read` passes it on. Replace `fat.h`:
+
+```c title="src/fat.h"
+#pragma once
+#include <stdbool.h>
+#include "vfs.h"
+
+/* Read the boot sector and check that ATA drive `disk` holds a FAT32
+   file system. */
+bool fat_init(int disk);
+
+/* The FAT32 driver, ready to be mounted with vfs_mount. Read-only. */
+extern const struct vfs_ops fat_ops;
+```
+
+And `fat.c` (the changes are `static int drive;`, the first two lines of `fat_init`, and `drive, ` in each `ata_read` call):
+
+```c title="src/fat.c"
+#include "fat.h"
+#include "ata.h"
+#include "heap.h"
+#include "print.h"
+#include "string.h"
+
+/* Which ATA drive holds the file system. */
+static int drive;
+
+/* Where things are on the disk, worked out from the boot sector. */
+static uint32_t sectors_per_cluster;
+static uint32_t fat_start;          /* first sector of the first FAT        */
+static uint32_t data_start;         /* first sector of cluster 2            */
+static uint32_t root_cluster;       /* first cluster of the root directory  */
+static uint32_t cluster_bytes;
+
+#define END_OF_CHAIN   0x0FFFFFF8   /* FAT values from here up mean "last cluster" */
+#define ATTR_DIRECTORY 0x10
+#define ATTR_VOLUME_ID 0x08
+#define ATTR_LONG_NAME 0x0F         /* a piece of a long file name: skip it */
+
+/* A directory entry exactly as it is stored on the disk: 32 bytes. */
+struct __attribute__((packed)) dir_entry {
+    char name[8];                   /* padded with spaces          */
+    char ext[3];
+    uint8_t attributes;
+    uint8_t lowercase;              /* bit 3: name, bit 4: extension */
+    uint8_t created[7];
+    uint16_t cluster_high;
+    uint8_t modified[4];
+    uint16_t cluster_low;
+    uint32_t size;
+};
+_Static_assert(sizeof(struct dir_entry) == 32, "directory entries are 32 bytes");
+
+static uint16_t read16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static uint32_t read32(const uint8_t *p) { return read16(p) | ((uint32_t)read16(p + 2) << 16); }
+
+bool fat_init(int disk) {
+    drive = disk;
+    uint8_t boot[SECTOR_SIZE];
+    if (!ata_read(drive, 0, 1, boot)) return false;
+
+    if (boot[510] != 0x55 || boot[511] != 0xAA || memcmp(boot + 82, "FAT32   ", 8) != 0) {
+        kprintf("FAT: the disk does not hold a FAT32 file system\n");
+        return false;
+    }
+    if (read16(boot + 11) != SECTOR_SIZE) {
+        kprintf("FAT: only 512-byte sectors are supported\n");
+        return false;
+    }
+    sectors_per_cluster = boot[13];
+    uint32_t reserved   = read16(boot + 14);
+    uint32_t fat_count  = boot[16];
+    uint32_t fat_size   = read32(boot + 36);
+    root_cluster        = read32(boot + 44);
+
+    fat_start     = reserved;
+    data_start    = reserved + fat_count * fat_size;
+    cluster_bytes = sectors_per_cluster * SECTOR_SIZE;
+    char label[12];                               /* bytes 71-81: the volume label */
+    memcpy(label, boot + 71, 11);
+    label[11] = '\0';
+    for (int i = 10; i >= 0 && label[i] == ' '; i--) label[i] = '\0';
+    kprintf("FAT: volume %s, %u-byte clusters\n", label, cluster_bytes);
+    return true;
+}
+
+static uint32_t cluster_to_sector(uint32_t cluster) {
+    return data_start + (cluster - 2) * sectors_per_cluster;
+}
+
+/* Look up the cluster that follows `cluster` in the file allocation table. */
+static uint32_t next_cluster(uint32_t cluster) {
+    static uint8_t sector[SECTOR_SIZE];
+    static uint32_t cached = 0xFFFFFFFF;          /* which FAT sector is in `sector` */
+    uint32_t offset = cluster * 4;                /* 4 bytes per FAT32 entry */
+    uint32_t lba = fat_start + offset / SECTOR_SIZE;
+    if (lba != cached) {
+        if (!ata_read(drive, lba, 1, sector)) return END_OF_CHAIN;
+        cached = lba;
+    }
+    return read32(sector + offset % SECTOR_SIZE) & 0x0FFFFFFF;   /* top 4 bits are reserved */
+}
+
+/* Turn "HELLO   " + "TXT" into "HELLO.TXT", honouring the lowercase flags. */
+static void format_name(const struct dir_entry *e, char *out) {
+    int n = 0;
+    for (int i = 0; i < 8 && e->name[i] != ' '; i++) {
+        char c = e->name[i];
+        out[n++] = (e->lowercase & 0x08 && c >= 'A' && c <= 'Z') ? c + 32 : c;
+    }
+    if (e->ext[0] != ' ') {
+        out[n++] = '.';
+        for (int i = 0; i < 3 && e->ext[i] != ' '; i++) {
+            char c = e->ext[i];
+            out[n++] = (e->lowercase & 0x10 && c >= 'A' && c <= 'Z') ? c + 32 : c;
+        }
+    }
+    out[n] = '\0';
+}
+
+/* Call `visit` for every file and directory in the directory starting at `cluster`.
+   Stops early if `visit` returns false. */
+static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
+    uint8_t *buffer = kmalloc(cluster_bytes);
+    if (buffer == NULL) return;
+
+    while (cluster >= 2 && cluster < END_OF_CHAIN) {
+        if (!ata_read(drive, cluster_to_sector(cluster), sectors_per_cluster, buffer)) break;
+        struct dir_entry *entries = (struct dir_entry *)buffer;
+        for (uint32_t i = 0; i < cluster_bytes / sizeof(struct dir_entry); i++) {
+            struct dir_entry *e = &entries[i];
+            if (e->name[0] == 0x00) { kfree(buffer); return; }      /* no more entries */
+            if ((uint8_t)e->name[0] == 0xE5) continue;              /* deleted          */
+            if (e->attributes == ATTR_LONG_NAME) continue;          /* long-name piece  */
+            if (e->attributes & ATTR_VOLUME_ID) continue;           /* the disk's label */
+            if (e->name[0] == '.') continue;                        /* "." and ".."     */
+
+            struct vfs_node entry = {
+                .is_directory = e->attributes & ATTR_DIRECTORY,
+                .id           = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
+                .size         = e->size,
+                .ops          = &fat_ops,
+            };
+            format_name(e, entry.name);
+            if (!visit(&entry, context)) { kfree(buffer); return; }
+        }
+        cluster = next_cluster(cluster);
+    }
+    kfree(buffer);
+}
+
+/* A directory's first cluster. In ".." entries, 0 means the root. */
+static uint32_t dir_cluster(const struct vfs_node *dir) {
+    return dir->id ? dir->id : root_cluster;
+}
+
+/* Compare two names without caring about upper or lower case. */
+static bool same_name(const char *a, const char *b, size_t length) {
+    for (size_t i = 0; i < length; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x -= 32;
+        if (y >= 'a' && y <= 'z') y -= 32;
+        if (x != y) return false;
+    }
+    return b[length] == '\0';
+}
+
+struct search { const char *name; size_t length; struct vfs_node *result; bool found; };
+
+static bool match(const struct vfs_node *entry, void *context) {
+    struct search *s = context;
+    if (same_name(s->name, entry->name, s->length)) {
+        *s->result = *entry;
+        s->found = true;
+        return false;               /* stop looking */
+    }
+    return true;
+}
+
+/* ---- The VFS operations ------------------------------------------------- */
+
+static void fat_root(struct vfs_node *out) {
+    *out = (struct vfs_node){ .name = "/", .is_directory = true,
+                              .id = root_cluster, .ops = &fat_ops };
+}
+
+static bool fat_lookup(const struct vfs_node *dir, const char *name, size_t length,
+                       struct vfs_node *out) {
+    struct search s = { name, length, out, false };
+    for_each_entry(dir_cluster(dir), match, &s);
+    return s.found;
+}
+
+static void fat_list(const struct vfs_node *dir, vfs_visit visit, void *context) {
+    for_each_entry(dir_cluster(dir), visit, context);
+}
+
+static int64_t fat_read(const struct vfs_node *file, uint64_t offset,
+                        void *buffer, uint64_t length) {
+    uint8_t *cluster_data = kmalloc(cluster_bytes);
+    if (cluster_data == NULL) return -1;
+
+    /* Skip the clusters before `offset`: the chain is the only way to find them. */
+    uint32_t cluster = file->id;
+    for (uint64_t skip = offset / cluster_bytes; skip > 0; skip--) {
+        cluster = next_cluster(cluster);
+    }
+
+    uint8_t *out = buffer;
+    uint64_t done = 0;
+    while (done < length) {
+        if (cluster < 2 || cluster >= END_OF_CHAIN ||
+            !ata_read(drive, cluster_to_sector(cluster), sectors_per_cluster, cluster_data)) {
+            kfree(cluster_data);
+            return -1;
+        }
+        uint64_t start = (offset + done) % cluster_bytes;   /* only the first cluster */
+        uint64_t chunk = cluster_bytes - start;
+        if (chunk > length - done) chunk = length - done;
+        memcpy(out + done, cluster_data + start, chunk);
+        done += chunk;
+        cluster = next_cluster(cluster);
+    }
+    kfree(cluster_data);
+    return done;
+}
+
+const struct vfs_ops fat_ops = {
+    .type   = "fat32",
+    .root   = fat_root,
+    .lookup = fat_lookup,
+    .list   = fat_list,
+    .read   = fat_read,
+};
+```
+
+## The ext2 driver: src/ext2.h and src/ext2.c
+
+The header only needs two things, like the FAT32 one:
+
+```c title="src/ext2.h"
+#pragma once
+#include <stdbool.h>
+#include "vfs.h"
+
+/* Read the superblock and check that ATA drive `disk` holds an ext2 file
+   system that this driver understands. */
+bool ext2_init(int disk);
+
+/* The ext2 driver, ready to be mounted with vfs_mount. */
+extern const struct vfs_ops ext2_ops;
+```
+
+`ext2.c` is longer, so here it is in five parts. Put them one after another in a new file `src/ext2.c`, in this order.
+
+### Part 1: what is on the disk
+
+```c title="src/ext2.c (part 1 of 5)"
+#include <stdint.h>
+#include "ext2.h"
+#include "ata.h"
+#include "heap.h"
+#include "print.h"
+#include "string.h"
+
+/* ---- What is on the disk ------------------------------------------------ */
+
+#define EXT2_MAGIC  0xEF53
+#define ROOT_INODE  2               /* the root directory is always inode 2 */
+
+/* The superblock: the file system's facts and figures. It is always at
+   byte 1024 of the disk, whatever the block size. Only the fields we use
+   are named; the real one goes on to 1024 bytes. */
+struct __attribute__((packed)) superblock {
+    uint32_t inodes_count;          /*   0: inodes in the file system     */
+    uint32_t blocks_count;          /*   4: blocks in the file system     */
+    uint32_t reserved_blocks;       /*   8: kept back for the superuser   */
+    uint32_t free_blocks;           /*  12                                */
+    uint32_t free_inodes;           /*  16                                */
+    uint32_t first_data_block;      /*  20: 1 for 1 KiB blocks, else 0    */
+    uint32_t log_block_size;        /*  24: block size = 1024 << this     */
+    uint32_t log_frag_size;         /*  28                                */
+    uint32_t blocks_per_group;      /*  32                                */
+    uint32_t frags_per_group;       /*  36                                */
+    uint32_t inodes_per_group;      /*  40                                */
+    uint32_t mount_time;            /*  44                                */
+    uint32_t write_time;            /*  48                                */
+    uint16_t mount_count;           /*  52                                */
+    uint16_t max_mount_count;       /*  54                                */
+    uint16_t magic;                 /*  56: 0xEF53                        */
+    uint16_t state;                 /*  58: 1 = cleanly unmounted         */
+    uint16_t errors;                /*  60                                */
+    uint16_t minor_rev_level;       /*  62                                */
+    uint32_t last_check;            /*  64                                */
+    uint32_t check_interval;        /*  68                                */
+    uint32_t creator_os;            /*  72                                */
+    uint32_t rev_level;             /*  76: 0 = original, 1 = dynamic     */
+    uint16_t default_uid;           /*  80                                */
+    uint16_t default_gid;           /*  82                                */
+    uint32_t first_inode;           /*  84: first inode for normal files  */
+    uint16_t inode_size;            /*  88: bytes per inode on the disk   */
+    uint16_t block_group_number;    /*  90                                */
+    uint32_t feature_compat;        /*  92: safe to ignore                */
+    uint32_t feature_incompat;      /*  96: must understand to use at all */
+    uint32_t feature_ro_compat;     /* 100: must understand to write      */
+    uint8_t  uuid[16];              /* 104                                */
+    char     volume_name[16];       /* 120                                */
+};
+
+/* One block group descriptor: where a group keeps its bitmaps and inodes. */
+struct __attribute__((packed)) group_desc {
+    uint32_t block_bitmap;          /* block number of the block bitmap */
+    uint32_t inode_bitmap;          /* block number of the inode bitmap */
+    uint32_t inode_table;           /* first block of the inode table   */
+    uint16_t free_blocks;
+    uint16_t free_inodes;
+    uint16_t used_dirs;
+    uint16_t padding;
+    uint8_t  reserved[12];
+};
+_Static_assert(sizeof(struct group_desc) == 32, "group descriptors are 32 bytes");
+
+/* An inode: everything about a file except its name. */
+struct __attribute__((packed)) inode {
+    uint16_t mode;                  /* type (top 4 bits) and permissions */
+    uint16_t uid;
+    uint32_t size;                  /* in bytes (lower 32 bits)          */
+    uint32_t atime, ctime, mtime, dtime;
+    uint16_t gid;
+    uint16_t links_count;           /* how many directory entries name it */
+    uint32_t sectors;               /* 512-byte sectors in use, not blocks! */
+    uint32_t flags;
+    uint32_t osd1;
+    uint32_t block[15];             /* 12 direct, then 1, 2, 3 levels of indirect */
+    uint32_t generation;
+    uint32_t file_acl;
+    uint32_t size_high;
+    uint32_t fragment_address;
+    uint8_t  osd2[12];
+};
+_Static_assert(sizeof(struct inode) == 128, "the classic inode is 128 bytes");
+
+#define MODE_TYPE       0xF000
+#define MODE_DIRECTORY  0x4000
+#define MODE_FILE       0x8000
+
+/* A directory entry. Entries are packed one after another in the
+   directory's blocks; rec_len says where the next one starts. */
+struct __attribute__((packed)) dir_entry {
+    uint32_t inode;                 /* 0 means "unused"                  */
+    uint16_t rec_len;               /* bytes from here to the next entry */
+    uint8_t  name_len;
+    uint8_t  file_type;             /* 1 = file, 2 = directory           */
+    char     name[];                /* name_len bytes, no '\0'           */
+};
+
+#define INCOMPAT_FILETYPE 0x0002    /* file_type in directory entries    */
+#define INCOMPAT_EXTENTS  0x0040    /* ext4's extents instead of block[] */
+#define COMPAT_JOURNAL    0x0004    /* ext3 and ext4 keep a journal      */
+```
+
+<CodeInfo>
+<What>
+C structures that match the bytes on the disk exactly: the start of the superblock, a group descriptor, an inode, and a directory entry, plus the numbers for file types and feature flags.
+</What>
+<Why>
+- **`packed`.** These structures must have no padding between fields, or they would not line up with the bytes on the disk. The `_Static_assert`s check the sizes when you compile, so a mistake fails the build instead of reading garbage.
+- **`sectors`, not blocks.** The inode's count of space used (`i_blocks` in the specification) is in 512-byte sectors, whatever the block size. It is a famous trap; step 26 has to keep it right.
+- **Only the classic 128 bytes of the inode.** Newer disks make each inode bigger (256 bytes here) to store extra fields, but the first 128 bytes are always the same. That is why the driver keeps `inode_size` separately.
+- **`name[]`.** A flexible array member: the name follows the header directly, and has no `'\0'` at the end.
+</Why>
+</CodeInfo>
+
+### Part 2: the driver's state and ext2_init
+
+```c title="src/ext2.c (part 2 of 5)"
+/* ---- The driver's state ------------------------------------------------- */
+
+static int drive;
+static struct superblock sb;
+static uint32_t block_size;         /* 1024, 2048 or 4096                */
+static uint32_t sectors_per_block;
+static uint32_t group_count;
+static uint32_t inode_size;
+static struct group_desc *groups;   /* the whole group descriptor table  */
+
+static bool read_block(uint32_t block, void *buffer) {
+    return ata_read(drive, block * sectors_per_block, sectors_per_block, buffer);
+}
+
+bool ext2_init(int disk) {
+    drive = disk;
+    uint8_t raw[1024];
+    if (!ata_read(drive, 2, 2, raw)) return false;          /* bytes 1024-2047 */
+    memcpy(&sb, raw, sizeof(sb));
+
+    if (sb.magic != EXT2_MAGIC) {
+        kprintf("ext2: no ext2 file system on this disk\n");
+        return false;
+    }
+    if (sb.log_block_size > 2) {
+        kprintf("ext2: blocks bigger than 4 KiB are not supported\n");
+        return false;
+    }
+    uint32_t unknown = sb.feature_incompat & ~INCOMPAT_FILETYPE;
+    if (unknown & INCOMPAT_EXTENTS) {
+        kprintf("ext2: this is ext4 (it uses extents). Make the disk with mke2fs -t ext2\n");
+        return false;
+    }
+    if (unknown) {
+        kprintf("ext2: the disk needs features we do not know (0x%x)\n", unknown);
+        return false;
+    }
+    if (sb.feature_compat & COMPAT_JOURNAL) {
+        kprintf("ext2: the disk has a journal (ext3); reading it as plain ext2\n");
+    }
+
+    block_size        = 1024 << sb.log_block_size;
+    sectors_per_block = block_size / SECTOR_SIZE;
+    inode_size        = sb.rev_level == 0 ? 128 : sb.inode_size;
+    group_count       = (sb.blocks_count - sb.first_data_block + sb.blocks_per_group - 1)
+                        / sb.blocks_per_group;
+
+    /* The group descriptor table starts in the block after the superblock. */
+    uint32_t table_bytes  = group_count * sizeof(struct group_desc);
+    uint32_t table_blocks = (table_bytes + block_size - 1) / block_size;
+    groups = kmalloc(table_blocks * block_size);
+    if (groups == NULL) return false;
+    for (uint32_t i = 0; i < table_blocks; i++) {
+        if (!read_block(sb.first_data_block + 1 + i, (uint8_t *)groups + i * block_size)) {
+            return false;
+        }
+    }
+
+    char name[17];
+    memcpy(name, sb.volume_name, 16);
+    name[16] = '\0';
+    kprintf("ext2: volume %s, %u-byte blocks, %u groups, %u of %u inodes free\n",
+            name[0] ? name : "(no name)", block_size, group_count,
+            sb.free_inodes, sb.inodes_count);
+    return true;
+}
+```
+
+<CodeInfo>
+<What>
+- `ext2_init` reads bytes 1024 to 2047 (sectors 2 and 3) and checks the magic number `0xEF53`.
+- It refuses disks with features it does not understand, and works out the block size, the inode size and the number of groups.
+- It reads the whole group descriptor table into memory, and prints a summary.
+</What>
+<Why>
+- **Feature flags make ext2 safe to extend.** *Compatible* features (like ext3's journal) can be ignored when reading. *Incompatible* ones change how data is stored, so a driver that does not know one must refuse the disk. ext4's extents are incompatible, which is why the driver names them.
+- **Revision 0.** The very first ext2 disks have no `inode_size` field; their inodes are always 128 bytes.
+- **Rounding up.** The last group can be smaller than the others, so the group count is rounded up.
+</Why>
+</CodeInfo>
+
+### Part 3: inodes and their blocks
+
+```c title="src/ext2.c (part 3 of 5)"
+/* ---- Inodes and their blocks -------------------------------------------- */
+
+static bool read_inode(uint32_t number, struct inode *out) {
+    if (number == 0 || number > sb.inodes_count) return false;
+    uint32_t group = (number - 1) / sb.inodes_per_group;   /* inodes count from 1 */
+    uint32_t index = (number - 1) % sb.inodes_per_group;
+    uint32_t byte  = index * inode_size;                    /* into the inode table */
+
+    uint8_t *buffer = kmalloc(block_size);
+    if (buffer == NULL) return false;
+    bool ok = read_block(groups[group].inode_table + byte / block_size, buffer);
+    if (ok) memcpy(out, buffer + byte % block_size, sizeof(*out));
+    kfree(buffer);
+    return ok;
+}
+
+/* Entry `index` of a block full of block numbers. 0 if `block` is 0. */
+static uint32_t read_pointer(uint32_t block, uint32_t index) {
+    if (block == 0) return 0;
+    uint32_t *pointers = kmalloc(block_size);
+    if (pointers == NULL) return 0;
+    uint32_t result = read_block(block, pointers) ? pointers[index] : 0;
+    kfree(pointers);
+    return result;
+}
+
+/* Which disk block holds block `index` of the file? 0 means "none": a
+   hole, which reads as zeros. */
+static uint32_t block_of(const struct inode *in, uint32_t index) {
+    uint32_t per_block = block_size / 4;         /* block numbers per block */
+    if (index < 12) return in->block[index];     /* direct                  */
+    index -= 12;
+    if (index < per_block) {                     /* singly indirect         */
+        return read_pointer(in->block[12], index);
+    }
+    index -= per_block;
+    if (index < per_block * per_block) {         /* doubly indirect         */
+        uint32_t middle = read_pointer(in->block[13], index / per_block);
+        return read_pointer(middle, index % per_block);
+    }
+    return 0;                                    /* triply indirect: not supported */
+}
+
+/* Fill in a vfs_node for inode `number`, called `name`. */
+static bool make_node(uint32_t number, const char *name, size_t length, struct vfs_node *out) {
+    struct inode in;
+    if (!read_inode(number, &in)) return false;
+    if (length >= VFS_NAME_MAX) length = VFS_NAME_MAX - 1;
+    memcpy(out->name, name, length);
+    out->name[length] = '\0';
+    out->is_directory = (in.mode & MODE_TYPE) == MODE_DIRECTORY;
+    out->size = out->is_directory ? 0 : in.size;
+    out->id = number;
+    out->ops = &ext2_ops;
+    return true;
+}
+```
+
+<CodeInfo>
+<What>
+- `read_inode` works out which group and which slot hold an inode, reads the block of the inode table it is in, and copies it out.
+- `block_of` turns "block 300 of this file" into a block number on the disk, using the direct, singly indirect or doubly indirect pointers.
+- `make_node` fills in a `struct vfs_node` from an inode.
+</What>
+<Why>
+- **Inodes count from 1.** There is no inode 0 (a directory entry with inode 0 means "unused"), so inode `n` is in slot `n - 1`.
+- **Holes.** A block number of 0 means the file has no block there. Reading it gives zeros. Files with holes are called *sparse*.
+- **A few reads at most.** To find any block, `block_of` reads at most two blocks of pointers. Compare FAT, where finding cluster 100 means reading the FAT 99 times (or caching it).
+</Why>
+</CodeInfo>
+
+### Part 4: directories
+
+```c title="src/ext2.c (part 4 of 5)"
+/* ---- Directories -------------------------------------------------------- */
+
+/* Call `fn` for every used entry in directory `dir`, except "." and "..".
+   Stops early if `fn` returns false. */
+static void walk_directory(uint32_t dir, bool (*fn)(const struct dir_entry *, void *),
+                           void *context) {
+    struct inode in;
+    if (!read_inode(dir, &in)) return;
+    uint8_t *buffer = kmalloc(block_size);
+    if (buffer == NULL) return;
+
+    for (uint32_t i = 0; i < (in.size + block_size - 1) / block_size; i++) {
+        uint32_t block = block_of(&in, i);
+        if (block == 0 || !read_block(block, buffer)) break;
+        for (uint32_t offset = 0; offset < block_size; ) {
+            struct dir_entry *e = (struct dir_entry *)(buffer + offset);
+            if (e->rec_len < 8) break;                       /* damaged: stop */
+            bool dot = (e->name_len == 1 && e->name[0] == '.') ||
+                       (e->name_len == 2 && e->name[0] == '.' && e->name[1] == '.');
+            if (e->inode != 0 && !dot && !fn(e, context)) {
+                kfree(buffer);
+                return;
+            }
+            offset += e->rec_len;
+        }
+    }
+    kfree(buffer);
+}
+
+struct lookup { const char *name; size_t length; uint32_t found; };
+
+static bool match(const struct dir_entry *e, void *context) {
+    struct lookup *l = context;
+    if (e->name_len == l->length && memcmp(e->name, l->name, l->length) == 0) {
+        l->found = e->inode;
+        return false;                                         /* stop */
+    }
+    return true;
+}
+
+struct listing { vfs_visit visit; void *context; };
+
+static bool visit_entry(const struct dir_entry *e, void *context) {
+    struct listing *l = context;
+    struct vfs_node node;
+    if (!make_node(e->inode, e->name, e->name_len, &node)) return true;
+    return l->visit(&node, l->context);
+}
+```
+
+<CodeInfo>
+<What>
+`walk_directory` reads every block of a directory and steps through the entries with `rec_len`, calling a function for each one that is in use. `match` looks for a name; `visit_entry` turns an entry into a `vfs_node` for `ls`.
+</What>
+<Why>
+- **`rec_len`, not `name_len`.** An entry can be longer than its name needs: when a file is deleted, the entry before it grows to cover the gap. Always step by `rec_len`.
+- **A safety check.** A `rec_len` smaller than 8 would make the loop spin forever on a damaged disk, so the walk stops instead.
+- **Case matters.** ext2 compares names byte for byte, so `Readme.txt` and `readme.txt` are different files. FAT32 ignores case.
+</Why>
+</CodeInfo>
+
+### Part 5: the VFS operations
+
+```c title="src/ext2.c (part 5 of 5)"
+/* ---- The VFS operations ------------------------------------------------- */
+
+static void ext2_root(struct vfs_node *out) {
+    if (!make_node(ROOT_INODE, "/", 1, out)) {
+        *out = (struct vfs_node){ .name = "/", .is_directory = true,
+                                  .id = ROOT_INODE, .ops = &ext2_ops };
+    }
+}
+
+static bool ext2_lookup(const struct vfs_node *dir, const char *name, size_t length,
+                        struct vfs_node *out) {
+    struct lookup l = { name, length, 0 };
+    walk_directory(dir->id, match, &l);       /* ext2 names are case-sensitive */
+    return l.found != 0 && make_node(l.found, name, length, out);
+}
+
+static void ext2_list(const struct vfs_node *dir, vfs_visit visit, void *context) {
+    struct listing l = { visit, context };
+    walk_directory(dir->id, visit_entry, &l);
+}
+
+static int64_t ext2_read(const struct vfs_node *file, uint64_t offset,
+                         void *buffer, uint64_t length) {
+    struct inode in;
+    if (!read_inode(file->id, &in)) return -1;
+    uint8_t *block_data = kmalloc(block_size);
+    if (block_data == NULL) return -1;
+
+    uint8_t *out = buffer;
+    uint64_t done = 0;
+    while (done < length) {
+        uint64_t position = offset + done;
+        uint32_t block = block_of(&in, position / block_size);
+        if (block == 0) {
+            memset(block_data, 0, block_size);                /* a hole */
+        } else if (!read_block(block, block_data)) {
+            kfree(block_data);
+            return -1;
+        }
+        uint64_t start = position % block_size;
+        uint64_t chunk = block_size - start;
+        if (chunk > length - done) chunk = length - done;
+        memcpy(out + done, block_data + start, chunk);
+        done += chunk;
+    }
+    kfree(block_data);
+    return done;
+}
+
+const struct vfs_ops ext2_ops = {
+    .type   = "ext2",
+    .root   = ext2_root,
+    .lookup = ext2_lookup,
+    .list   = ext2_list,
+    .read   = ext2_read,
+};
+```
+
+<ExampleFile path="step-25/src/ext2.c" />
+
+<CodeInfo>
+<What>
+The four functions the VFS calls. `ext2_read` uses `block_of` for each block it needs and copies the part that was asked for.
+</What>
+<Why>
+**The same four functions as FAT32.** Compare `ext2_read` with `fat_read`: the shape is the same, only "find the next piece" differs. That is the VFS paying off: the shell and, later, programs do not change at all.
+</Why>
+</CodeInfo>
+
+## Mount both: src/main.c
+
+Add `#include "ext2.h"`:
+
+```c title="src/main.c (includes)"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "limine.h"
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+#include "gdt.h"
+#include "idt.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "heap.h"
+#include "string.h"
+#include "irq.h"
+#include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "pci.h"
+#include "ata.h"
+#include "fat.h"
+#include "ext2.h"
+#include "vfs.h"
+#include "thread.h"
+```
+
+Then the new `kmain`. It lists both disks, mounts ext2 from disk 0 at `/` and FAT32 from disk 1 at `/fat`:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
+
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    bool have_disk = ata_init() > 0;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) {
+            kprintf("Disk %d: %s, %lu MiB\n", d, ata_model(d), ata_sector_count(d) / 2048);
+        }
+    }
+    /* Disk 0 holds the ext2 root file system; disk 1 the old FAT32 disk. */
+    bool have_files = false;
+    if (ata_present(ATA_MASTER) && ext2_init(ATA_MASTER)) {
+        vfs_mount("/", &ext2_ops);
+        kprintf("VFS: mounted the ext2 disk at /\n");
+        have_files = true;
+    }
+    if (ata_present(ATA_SLAVE) && fat_init(ATA_SLAVE)) {
+        vfs_mount("/fat", &fat_ops);
+        kprintf("VFS: mounted the FAT32 disk at /fat\n");
+        have_files = true;
+    }
+
+    threads_init();                     /* kmain becomes thread 0 */
+
+    shell_run(have_disk, have_files);
+
+    halt();
+}
+```
+
+## The disk command: src/shell.c
+
+Only the `disk`, `sector` and `write` commands change, because the ATA functions now take a drive. `disk` lists both disks, and `sector` and `write` use disk 0. Here is the whole file:
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+
+#define LINE_MAX 80
+
+static bool disk_ready;
+static bool files_ready;
+
+/* Read a decimal number from the start of `text`. Moves `text` past it. */
+static bool parse_number(const char **text, uint32_t *out) {
+    const char *p = *text;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t value = 0;
+    while (*p >= '0' && *p <= '9') value = value * 10 + (*p++ - '0');
+    *out = value;
+    *text = p;
+    return true;
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void show_sector(uint32_t lba) {
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        kprintf("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Print a text file. */
+static void cat_file(const char *path) {
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such file: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    kprintf("%s", (char *)data);
+    if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
+    kfree(data);
+}
+
+/* Print one directory entry: called by vfs_list for each one. */
+static bool print_entry(const struct vfs_node *entry, void *context) {
+    (void)context;
+    if (entry->is_directory) kprintf("  %s/\n", entry->name);
+    else kprintf("  %s  (%lu bytes)\n", entry->name, entry->size);
+    return true;
+}
+
+static void list_directory(const char *path) {
+    if (!vfs_list(path, print_entry, NULL)) kprintf("No such directory: %s\n", path);
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void start_race(bool use_lock) {
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. If `wait` is
+   true, wait until it ends; otherwise it runs in the background. */
+static void run_program(const char *path, bool wait) {
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    while (thread_exists(id)) {     /* wait for it, without using the CPU */
+        thread_sleep(20);
+    }
+}
+
+/* Put `text` at the start of sector `lba` of disk 0, and zeros after it. */
+static void write_sector(uint32_t lba, const char *text) {
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else kprintf("Could not write sector %u\n", lba);
+}
+
+/* Read one line, showing each key as it is typed. Backspace removes a character. */
+static void read_line(char *line) {
+    size_t length = 0;
+    for (;;) {
+        char c = keyboard_getchar();
+        if (c == '\n') {
+            kprintf("\n");
+            line[length] = '\0';
+            return;
+        }
+        if (c == '\b') {
+            if (length > 0) {
+                length--;
+                kprintf("\b \b");   /* back, overwrite with a space, back again */
+            }
+            continue;
+        }
+        if (c >= ' ' && length < LINE_MAX - 1) {
+            line[length++] = c;
+            kprintf("%c", c);
+        }
+    }
+}
+
+static void reboot(void) {
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+static void run(const char *line) {
+    if (strcmp(line, "") == 0) {
+        return;
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, mounts, ls [DIR], cat FILE,\n          ps, spawn, sleep N, race, race lock,\n          run FILE, start FILE, reboot\n");
+    } else if (strcmp(line, "clear") == 0) {
+        console_clear();
+    } else if (strncmp(line, "echo ", 5) == 0) {
+        kprintf("%s\n", line + 5);
+    } else if (strcmp(line, "uptime") == 0) {
+        uint64_t t = timer_ticks();
+        kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+    } else if (strcmp(line, "mem") == 0) {
+        kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    } else if (strcmp(line, "lspci") == 0) {
+        pci_list();
+    } else if (strcmp(line, "disk") == 0) {
+        if (!disk_ready) kprintf("No disk.\n");
+        for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+            if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                        ata_sector_count(d), ata_sector_count(d) / 2048);
+        }
+    } else if (strncmp(line, "sector ", 7) == 0) {
+        const char *p = line + 7;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba)) kprintf("Usage: sector N\n");
+        else show_sector(lba);
+    } else if (strncmp(line, "write ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t lba;
+        if (!disk_ready) kprintf("No disk.\n");
+        else if (!parse_number(&p, &lba) || *p != ' ') kprintf("Usage: write N TEXT\n");
+        else write_sector(lba, p + 1);
+    } else if (strcmp(line, "ls") == 0 || strncmp(line, "ls ", 3) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else list_directory(line[2] ? line + 3 : "/");
+    } else if (strcmp(line, "mounts") == 0) {
+        vfs_list_mounts();
+    } else if (strncmp(line, "cat ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else cat_file(line + 4);
+    } else if (strcmp(line, "ps") == 0) {
+        thread_list();
+    } else if (strcmp(line, "spawn") == 0) {
+        struct thread *t = thread_create("primes", count_primes, NULL);
+        if (t) kprintf("Started thread %d\n", t->id);
+        else kprintf("Out of memory\n");
+    } else if (strncmp(line, "sleep ", 6) == 0) {
+        const char *p = line + 6;
+        uint32_t seconds;
+        if (!parse_number(&p, &seconds)) kprintf("Usage: sleep N\n");
+        else thread_sleep(seconds * 1000);
+    } else if (strcmp(line, "race") == 0) {
+        start_race(false);
+    } else if (strcmp(line, "race lock") == 0) {
+        start_race(true);
+    } else if (strncmp(line, "run ", 4) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 4, true);
+    } else if (strncmp(line, "start ", 6) == 0) {
+        if (!files_ready) kprintf("No file system.\n");
+        else run_program(line + 6, false);
+    } else if (strcmp(line, "reboot") == 0) {
+        reboot();
+    } else {
+        kprintf("Unknown command: %s (type help)\n", line);
+    }
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        kprintf("> ");
+        read_line(line);
+        run(line);
+    }
+}
+```
+
+<ExampleFile path="step-25/src/shell.c" />
+
+## The new disk: root/ and the Makefile
+
+Make a folder called `root` next to `disk`, and put a couple of files in it. These go on the ext2 disk:
+
+```text title="root/readme.txt"
+Welcome to the ext2 disk!
+This file is on disk 0, which your kernel mounts at /.
+```
+
+```text title="root/docs/A-Long-File-Name-With-Capitals.txt"
+ext2 file names can be long, and they keep their case.
+```
+
+Then replace the `Makefile`. There are three changes: `DISKFLAGS` attaches two disks, the `disk.img` rule no longer copies the programs, and a new `root.img` rule builds the ext2 disk with the programs in `/bin`:
+
+```makefile title="Makefile"
+# ---- Tools ------------------------------------------------------------------
+CC     := clang
+LD     := ld.lld
+AS     := nasm
+
+# ---- Flags ------------------------------------------------------------------
+CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -g \
+          -Wall -Wextra \
+          -ffreestanding -fno-stack-protector -fno-stack-check \
+          -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone \
+          -mno-80387 -mno-mmx -mno-sse -mno-sse2
+LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -T linker.ld
+ASFLAGS := -f elf64 -g -F dwarf
+
+# ---- Files ------------------------------------------------------------------
+SOURCES := $(wildcard src/*.c) $(wildcard src/*.asm)
+OBJECTS := $(patsubst src/%,build/%.o,$(SOURCES))
+
+.PHONY: all run debug clean
+all: myos.iso
+
+build/%.c.o: src/%.c $(wildcard src/*.h)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c $< -o $@
+
+build/%.asm.o: src/%.asm
+	@mkdir -p build
+	$(AS) $(ASFLAGS) $< -o $@
+
+build/kernel: $(OBJECTS) linker.ld
+	$(LD) $(LDFLAGS) $(OBJECTS) -o $@
+
+myos.iso: build/kernel limine.conf
+	rm -rf iso_root
+	mkdir -p iso_root/boot/limine iso_root/EFI/BOOT
+	cp build/kernel iso_root/boot/kernel
+	cp limine.conf limine-binary/limine-bios.sys limine-binary/limine-bios-cd.bin \
+	   limine-binary/limine-uefi-cd.bin iso_root/boot/limine/
+	cp limine-binary/BOOTX64.EFI iso_root/EFI/BOOT/
+	xorriso -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin \
+	   -no-emul-boot -boot-load-size 4 -boot-info-table \
+	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+	   --protective-msdos-label iso_root -o $@
+	./limine-binary/limine bios-install $@
+	rm -rf iso_root
+
+# Two disks on one IDE channel:
+#   disk 0 (master): root.img, a 32 MiB ext2 image of root/ plus the programs
+#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 16
+DISKFLAGS := -device piix3-ide,id=piix \
+             -drive id=root,file=root.img,format=raw,if=none \
+             -device ide-hd,drive=root,bus=piix.0,unit=0 \
+             -drive id=disk,file=disk.img,format=raw,if=none \
+             -device ide-hd,drive=disk,bus=piix.0,unit=1
+QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+
+# ---- User programs ----------------------------------------------------------
+# Each user/NAME.c becomes a separate program, user/build/NAME.elf, linked
+# with start.c. They go on the ext2 disk as /bin/NAME.
+USER_CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -Wall -Wextra \
+               -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+               -mno-80387 -mno-mmx -mno-sse -mno-sse2
+USER_PROGRAMS := $(filter-out start,$(basename $(notdir $(wildcard user/*.c))))
+USER_ELFS := $(patsubst %,user/build/%.elf,$(USER_PROGRAMS))
+
+user/build/%.elf: user/%.c user/start.c user/syscall.h user/linker.ld
+	@mkdir -p user/build
+	$(CC) $(USER_CFLAGS) -c $< -o user/build/$*.o
+	$(CC) $(USER_CFLAGS) -c user/start.c -o user/build/start.o
+	$(LD) -nostdlib -static -T user/linker.ld user/build/start.o user/build/$*.o -o $@
+
+DISK_FILES := $(shell find disk -type f)
+ROOT_FILES := $(shell find root -type f)
+
+disk.img: $(DISK_FILES)
+	rm -f disk.img
+	dd if=/dev/zero of=disk.img bs=1M count=64
+	mkfs.fat -F 32 -s 1 -n MYOS disk.img
+	mcopy -s -i disk.img disk/* ::/
+
+# mke2fs -d copies a folder into the new file system. We build the folder
+# in build/root: everything in root/, plus the programs in /bin.
+# If mke2fs is not on your PATH, run: make MKE2FS=/path/to/mke2fs
+MKE2FS ?= mke2fs
+
+root.img: $(ROOT_FILES) $(USER_ELFS)
+	rm -rf build/root root.img
+	mkdir -p build/root/bin
+	cp -r root/. build/root/
+	for p in $(USER_PROGRAMS); do cp user/build/$$p.elf build/root/bin/$$p; done
+	$(MKE2FS) -q -t ext2 -b 1024 -O ^dir_index -L myroot -d build/root root.img 32M
+
+run: myos.iso root.img disk.img
+	qemu-system-x86_64 $(QEMUFLAGS)
+
+debug: myos.iso root.img disk.img
+	qemu-system-x86_64 $(QEMUFLAGS) -d int,cpu_reset -no-shutdown
+
+clean:
+	rm -rf build myos.iso iso_root user/build
+```
+
+<CodeInfo>
+<What>
+- `root.img` gathers `root/` and the programs into `build/root`, then `mke2fs` makes a 32 MiB ext2 file system from that folder.
+- `DISKFLAGS` puts `root.img` on the IDE channel as unit 0 (master) and `disk.img` as unit 1 (slave).
+</What>
+<Why>
+- **`mke2fs -d`** copies a folder into the new file system, with no need for root access or mounting. It needs e2fsprogs 1.43 or newer.
+- **`-t ext2 -b 1024`**: plain ext2 with 1 KiB blocks. Small blocks make the indirect pointers appear in files of just 12 KiB, so the `twins` program (about 13 KiB) already uses one.
+- **`-O ^dir_index`** turns off hashed directory indexes. They are a later addition that keeps old drivers working when *reading*, but writing (step 26) would have to update them, so we leave them out.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+You need `mke2fs`, from the `e2fsprogs` package. On Linux it is almost always installed already, but it lives in `/sbin`, which is not always on an ordinary user's `PATH`. If `make` says `mke2fs: not found`, run `make MKE2FS=/sbin/mke2fs run`. On macOS, run `brew install e2fsprogs`, then `make MKE2FS=$(brew --prefix e2fsprogs)/sbin/mke2fs run`.
+
+Run `make run`:
+
+<Checkpoint>
+```text
+Disk 0: QEMU HARDDISK, 32 MiB
+Disk 1: QEMU HARDDISK, 64 MiB
+ext2: volume myroot, 1024-byte blocks, 4 groups, 8174 of 8192 inodes free
+VFS: mounted the ext2 disk at /
+FAT: volume MYOS, 512-byte clusters
+VFS: mounted the FAT32 disk at /fat
+
+Type help and press Enter.
+> mounts
+  /  (ext2)
+  /fat  (fat32)
+> ls
+  lost+found/
+  bin/
+  docs/
+  readme.txt  (81 bytes)
+> cat docs/A-Long-File-Name-With-Capitals.txt
+ext2 file names can be long, and they keep their case.
+> cat /fat/hello.txt
+Hello from a file on the disk!
+Your kernel just read me through FAT32.
+> run /bin/hello
+Hello from a C program in user mode!
+...
+> start /bin/twins
+Started twins as thread 3
+```
+
+`lost+found` is made by `mke2fs`: it is where a disk checker puts files it finds without a name. Try `sector 2`: the bytes `53 ef` at offset `0x38` are the magic number `0xEF53`, stored little-endian.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"ext2: no ext2 file system on this disk"**: the disks are the wrong way round. `root.img` must be `unit=0`.
+- **"this is ext4"**: the image was made without `-t ext2`.
+- **"mke2fs: not found"**: see above: pass its full path as `MKE2FS`.
+- **"mke2fs: invalid option -- 'd'"**: your e2fsprogs is older than 1.43. Update it.
+- **`ls /bin` works but `run /bin/twins` fails**: `block_of` is wrong for singly indirect blocks. `twins` is the only program bigger than 12 KiB.
+- **Names come out with junk on the end**: directory names have no `'\0'`. Copy exactly `name_len` bytes.
+- **Disk 1 is missing**: check that `ata_init` identifies both drives, and that `select_sectors` uses `0xF0` for the slave.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- ext2 splits the disk into block groups, each with a block bitmap, an inode bitmap, an inode table and data blocks. The superblock at byte 1024 describes it all.
+- An inode holds everything about a file except its name; directories map names to inode numbers.
+- Direct and indirect block pointers find any block of a file with at most a few reads.
+- ext3 adds a journal to the same layout; ext4 changes the layout with extents, so the superblock's feature flags let a driver know what it can safely read.
+- The VFS let us add a whole new file system without touching the code that uses files.
+
+**Next:** [Step 26: Write files to ext2](/build/write-files-to-ext2) teaches the driver to create, grow and delete files.
+</Summary>

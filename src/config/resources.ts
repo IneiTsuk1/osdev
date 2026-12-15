@@ -278,6 +278,24 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['8.4 Paging'] },
     { book: 'stallings', parts: ['3.4 Process Control'] },
   ],
+  'add-a-virtual-file-system': [
+    { book: 'osc', parts: ['10.4 File-System Mounting', '11.2.3 Virtual File Systems'] },
+    { book: 'stallings', parts: ['12.10 Linux Virtual File System'] },
+  ],
+  'read-an-ext2-disk': [
+    { book: 'ostep', parts: ['File System Implementation', 'Fast File System'] },
+    { book: 'osc', parts: ['11.1 File-System Structure', '11.4 Allocation Methods'] },
+    { book: 'stallings', parts: ['12.9 UNIX File Management'] },
+  ],
+  'write-files-to-ext2': [
+    { book: 'ostep', parts: ['File System Implementation', 'Crash Consistency: FSCK and Journaling'] },
+    { book: 'osc', parts: ['11.3 Directory Implementation', '11.5 Free-Space Management'] },
+  ],
+  'let-programs-use-files': [
+    { book: 'ostep', parts: ['Interlude: Files and Directories'] },
+    { book: 'osc', parts: ['10.1 File Concept', '10.2 Access Methods'] },
+    { book: 'stallings', parts: ['12.2 File Organization and Access'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

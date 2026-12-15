@@ -1,0 +1,124 @@
+#include "vfs.h"
+#include "heap.h"
+#include "lock.h"
+#include "print.h"
+#include "string.h"
+
+#define MAX_MOUNTS 4
+#define MOUNT_PATH_MAX 32
+
+struct mount {
+    char path[MOUNT_PATH_MAX];      /* "/" or "/fat": no '/' at the end */
+    size_t length;
+    const struct vfs_ops *ops;
+};
+
+static struct mount mounts[MAX_MOUNTS];
+static int mount_count;
+
+/* One file system operation at a time: the drivers keep shared buffers,
+   and the shell and user programs can both use files. */
+static struct lock fs_lock;
+
+bool vfs_mount(const char *path, const struct vfs_ops *ops) {
+    size_t length = strlen(path);
+    if (mount_count == MAX_MOUNTS || path[0] != '/' || length >= MOUNT_PATH_MAX) return false;
+    struct mount *m = &mounts[mount_count++];
+    memcpy(m->path, path, length + 1);
+    m->length = length;
+    m->ops = ops;
+    return true;
+}
+
+void vfs_list_mounts(void) {
+    for (int i = 0; i < mount_count; i++) {
+        kprintf("  %s  (%s)\n", mounts[i].path, mounts[i].ops->type);
+    }
+}
+
+/* Which mount does `path` (starting with '/') belong to? The longest
+   match wins, so "/fat/x" goes to "/fat", not to "/". */
+static struct mount *mount_for(const char *path) {
+    struct mount *best = NULL;
+    for (int i = 0; i < mount_count; i++) {
+        struct mount *m = &mounts[i];
+        bool match;
+        if (m->length == 1) {
+            match = true;                               /* "/" holds everything */
+        } else {
+            match = strncmp(path, m->path, m->length) == 0 &&
+                    (path[m->length] == '\0' || path[m->length] == '/');
+        }
+        if (match && (best == NULL || m->length > best->length)) best = m;
+    }
+    return best;
+}
+
+static bool find_unlocked(const char *path, struct vfs_node *out) {
+    char full[256];
+    size_t length = strlen(path);
+    if (length + 2 > sizeof(full)) return false;
+    /* "docs/x" means "/docs/x". */
+    if (path[0] == '/') {
+        memcpy(full, path, length + 1);
+    } else {
+        full[0] = '/';
+        memcpy(full + 1, path, length + 1);
+    }
+
+    struct mount *m = mount_for(full);
+    if (m == NULL) return false;
+    m->ops->root(out);
+
+    /* Follow the rest of the path one name at a time. */
+    const char *p = full + (m->length == 1 ? 0 : m->length);
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        size_t name_length = 0;
+        while (p[name_length] != '\0' && p[name_length] != '/') name_length++;
+        if (!out->is_directory) return false;       /* "hello.txt/x" makes no sense */
+        struct vfs_node next;
+        if (!out->ops->lookup(out, p, name_length, &next)) return false;
+        *out = next;
+        p += name_length;
+    }
+    return true;
+}
+
+bool vfs_find(const char *path, struct vfs_node *out) {
+    lock_acquire(&fs_lock);
+    bool found = find_unlocked(path, out);
+    lock_release(&fs_lock);
+    return found;
+}
+
+bool vfs_list(const char *path, vfs_visit visit, void *context) {
+    lock_acquire(&fs_lock);
+    struct vfs_node dir;
+    bool ok = find_unlocked(path, &dir) && dir.is_directory;
+    if (ok) dir.ops->list(&dir, visit, context);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length) {
+    if (file->is_directory) return -1;
+    if (offset >= file->size) return 0;                   /* past the end */
+    if (length > file->size - offset) length = file->size - offset;
+    lock_acquire(&fs_lock);
+    int64_t result = file->ops->read(file, offset, buffer, length);
+    lock_release(&fs_lock);
+    return result;
+}
+
+uint8_t *vfs_read_file(const struct vfs_node *file) {
+    uint8_t *data = kmalloc(file->size + 1);
+    if (data == NULL) return NULL;
+    if (vfs_read(file, 0, data, file->size) != (int64_t)file->size) {
+        kfree(data);
+        return NULL;
+    }
+    data[file->size] = '\0';                              /* handy for text files */
+    return data;
+}
