@@ -1,0 +1,168 @@
+---
+title: Limine boot protocol
+description: Base revisions, request and response structures, the most used features, the memory map types and the x86-64 machine state at entry.
+type: reference
+difficulty: intermediate
+category: bootloaders
+order: 0
+estimatedTime: 14
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - booting-with-limine
+related:
+  - booting-with-limine
+  - boot-your-kernel
+  - read-the-memory-map
+  - draw-text-on-screen
+  - memory-map
+sources:
+  - title: The Limine Boot Protocol (PROTOCOL.md, GitHub mirror)
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+  - title: limine.h (C header for the protocol)
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/include/limine.h
+  - title: OSDev Wiki – Limine Bare Bones
+    url: https://wiki.osdev.org/Limine_Bare_Bones
+---
+
+The **Limine boot protocol** is how the Limine bootloader hands control to a 64-bit kernel. The kernel places **requests** in its image; Limine finds them, fills in **responses**, then jumps to the entry point in 64-bit mode with paging on. This page summarises the protocol as used on x86-64 with base revision 6, the revision the [build guide](/build/boot-your-kernel) uses. The [Booting with Limine lesson](/learn/booting-with-limine) explains the ideas.
+
+<Callout type="note">
+The protocol is still evolving. Always check the current PROTOCOL.md (linked under sources) and use the matching `limine.h`.
+</Callout>
+
+## Base revision
+
+A **base revision tag** is three 64-bit values, 8-byte aligned, anywhere in the loaded image:
+
+```c
+#define LIMINE_BASE_REVISION(N) { 0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, (N) }
+
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
+```
+
+- If the bootloader supports the requested revision, it sets the **third** value to 0. `LIMINE_BASE_REVISION_SUPPORTED(tag)` checks `tag[2] == 0`. If the check fails, stop: the machine state is not what your kernel expects.
+- Bootloaders that support base revision 3 or later also write the revision they actually used into the **second** value.
+- With no tag, revision 0 is assumed. Revisions 0 to 5 are deprecated.
+
+Changes that matter most on x86-64:
+
+| Revision | Change |
+| --- | --- |
+| 1 | The `.limine_reqs` section is no longer used |
+| 2 | Request start and end markers must be honoured if present |
+| 3 | The higher-half direct map (HHDM) holds only usable, bootloader-reclaimable, executable-and-modules and framebuffer memory, and the identity map of the first 4 GiB is gone. The RSDP address is physical in this revision only |
+| 4 | ACPI tables and ACPI memory are also mapped in the HHDM |
+| 5 | Stricter x86-64 entry state (listed below); EFI runtime and SMBIOS regions are reported as reserved-mapped |
+
+## Requests and responses
+
+Every request starts with the same three members, and every response with a revision:
+
+```c
+struct limine_example_request {
+    uint64_t id[4];        /* LIMINE_COMMON_MAGIC, then two values unique to the feature */
+    uint64_t revision;     /* request revision your kernel was written for, usually 0 */
+    struct limine_example_response *response;  /* filled in by the bootloader */
+    /* feature-specific members follow */
+};
+
+struct limine_example_response {
+    uint64_t revision;
+    /* feature-specific members follow */
+};
+
+#define LIMINE_COMMON_MAGIC 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b
+```
+
+- Requests must be 8-byte aligned, and each request ID may appear only once.
+- If a request is not supported or fails, `response` is **left unchanged**, so initialise it to `NULL` and always check it.
+- Mark requests `volatile` and `used` so the compiler neither removes them nor assumes `response` stays `NULL`.
+- Optional markers tell the bootloader where to look. From base revision 2 they must be honoured:
+
+```c
+__attribute__((used, section(".limine_requests_start")))
+static volatile uint64_t start_marker[] = LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile uint64_t end_marker[] = LIMINE_REQUESTS_END_MARKER;
+```
+
+All pointers in responses are 64-bit **virtual** addresses with the HHDM offset already added, unless a feature says otherwise. Responses live in bootloader-reclaimable memory, so copy what you need before reusing that memory.
+
+## Features you will use first
+
+| Feature | Response fields | Notes |
+| --- | --- | --- |
+| Framebuffer | `framebuffer_count`, `framebuffers[]` → `address`, `width`, `height`, `pitch`, `bpp`, colour mask sizes and shifts | `pitch` is bytes per row, which may be more than `width × bpp / 8`. No response if there is no framebuffer |
+| Memory map | `entry_count`, `entries[]` → `base`, `length`, `type` | Types below. Sorted by base |
+| HHDM | `offset` | Virtual address = physical address + `offset` for mapped regions. It may change between boots |
+| Executable address | `physical_base`, `virtual_base` | Where the kernel image was loaded |
+| Module | `module_count`, `modules[]` → `struct limine_file` | Files listed in `limine.conf` (for example an initial RAM disk) |
+| RSDP | `address` | Start of [ACPI tables](/reference/acpi-tables). No response without ACPI |
+| MP | CPU list with a `goto_address` per CPU | Starts application processors |
+| Stack size | (request field `stack_size`) | Default stack is at least 64 KiB |
+| Paging mode | `mode` | Ask for 4-level or 5-level paging |
+| Bootloader info, firmware type, date at boot, SMBIOS, EFI system table, device tree | | Information only |
+
+## Memory map types
+
+| Value | Name | May the kernel use it? |
+| --- | --- | --- |
+| 0 | `USABLE` | Yes: free RAM |
+| 1 | `RESERVED` | No |
+| 2 | `ACPI_RECLAIMABLE` | After you have finished with the ACPI tables |
+| 3 | `ACPI_NVS` | No: firmware keeps data here across sleep |
+| 4 | `BAD_MEMORY` | No |
+| 5 | `BOOTLOADER_RECLAIMABLE` | After you have copied the responses and moved off Limine's stack, page tables and GDT |
+| 6 | `EXECUTABLE_AND_MODULES` | No: your kernel and modules. Informational; use the dedicated features for addresses |
+| 7 | `FRAMEBUFFER` | No. Informational; use the framebuffer feature |
+| 8 | `RESERVED_MAPPED` | No: reserved regions that are mapped in the HHDM (base revision 4 and later) |
+
+Usable and bootloader-reclaimable entries are 4 KiB aligned and never overlap other entries; other types have no such guarantee. See [physical memory maps](/reference/memory-map) for how these compare with BIOS E820 and UEFI types.
+
+## Memory layout at entry (x86-64)
+
+- Kernel segments are mapped at or above `0xFFFFFFFF80000000`, with permissions from the ELF program header flags (`PF_W`, and `PF_X` when NX is available). Link your kernel there.
+- The kernel image is physically contiguous, with one constant offset between its virtual and physical addresses.
+- The HHDM maps physical memory regions (by type, as listed above) at `offset + physical`. Normal memory is write-back; framebuffers are write-combining.
+- The page tables, GDT and stack Limine set up are in bootloader-reclaimable memory.
+
+## Machine state at entry (x86-64)
+
+| State | Value |
+| --- | --- |
+| Mode | 64-bit long mode, paging on (4-level unless 5-level was requested and is available) |
+| `rip` | ELF entry point, or the entry point feature's value |
+| `rsp` | Top of a stack of at least 64 KiB, with a return address of 0 pushed |
+| Other general-purpose registers | 0 |
+| `CS` | `0x28` (64-bit code) |
+| `DS`, `ES`, `SS`, `FS`, `GS` | `0x30` (64-bit data), bases 0 |
+| GDT | Null, 16-bit code and data, 32-bit code and data, 64-bit code and data, in that order |
+| IDT | Not usable: load your own before enabling interrupts |
+| `RFLAGS` | `IF`, `VM`, `DF` clear. From base revision 5: exactly `0x2` |
+| `CR0` | `PE`, `ET`, `WP`, `PG` set. From revision 5 all other bits clear |
+| `CR4` | `PAE` set (`LA57` if 5-level). From revision 5 all other bits clear |
+| `EFER` | `LME`, `LMA` set, `NXE` set if available |
+| Task register, LDTR | From revision 5: no TSS, no LDT |
+| Legacy PICs | All IRQs masked |
+| I/O APICs | Fixed and lowest-priority entries masked (plus NMI and ExtINT from revision 5) |
+| Local APIC | From revision 5: enabled, spurious vector register `0x1FF`, TPR 0, LVT entries masked |
+| UEFI | Boot services exited |
+
+Because the GDT and stack belong to the bootloader, early kernels load their own [GDT](/reference/gdt-and-tss-layout) and [IDT](/reference/idt-and-exceptions) before reclaiming bootloader memory.
+
+## Configuration file
+
+Limine reads `limine.conf` from the boot partition. A minimal entry:
+
+```text
+timeout: 0
+
+/My OS
+    protocol: limine
+    path: boot():/boot/kernel
+```
+
+`module_path:` lines add modules, and `cmdline:` passes a command line (read it with the executable command line feature). See Limine's [CONFIG.md](https://github.com/limine-bootloader/limine/blob/trunk/CONFIG.md) for every option.

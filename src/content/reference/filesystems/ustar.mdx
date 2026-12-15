@@ -1,0 +1,130 @@
+---
+title: USTAR (tar) archive format
+description: The 512-byte tar header, octal number fields, the checksum, entry types and how to read a tar archive as a simple initial RAM disk.
+type: reference
+difficulty: beginner
+category: filesystems
+order: 4
+estimatedTime: 8
+architecture: generic
+origin: adapted
+prerequisites:
+  - file-systems
+related:
+  - file-systems
+  - pack-files-with-tar
+  - add-a-virtual-file-system
+  - limine-protocol
+sources:
+  - title: POSIX.1-2017 – pax, section "ustar Interchange Format"
+    url: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html
+  - title: libarchive – tar(5) file format manual
+    url: https://github.com/libarchive/libarchive/blob/master/libarchive/tar.5
+  - title: OSDev Wiki – USTAR
+    url: https://wiki.osdev.org/USTAR
+---
+
+A **tar** archive is a series of files, each preceded by a 512-byte header. The **ustar** variant, standardised by POSIX, is simple enough that many hobby kernels use a tar file as their first file system: the bootloader loads it into memory as a module (see the [Limine module feature](/reference/limine-protocol)), and the kernel walks the headers. The [file systems lesson](/learn/file-systems) compares it with real disk formats, and [build step 37](/build/pack-files-with-tar) writes a `tar` command that creates and extracts these archives.
+
+## Archive layout
+
+| Part | Size |
+| --- | --- |
+| Header for file 1 | 512 bytes |
+| Data for file 1 | `size` bytes, padded with zeros to a multiple of 512 |
+| Header for file 2 | 512 bytes |
+| … | |
+| End of archive | Two 512-byte blocks of zeros |
+
+Tools usually pad the whole archive to a multiple of 10240 bytes (20 blocks), so expect more zeros at the end.
+
+## Header (512 bytes)
+
+| Offset | Size | Field | Format |
+| --- | --- | --- | --- |
+| 0 | 100 | `name` | File name, NUL-terminated if shorter than 100 |
+| 100 | 8 | `mode` | Permissions, octal ASCII |
+| 108 | 8 | `uid` | Owner ID, octal |
+| 116 | 8 | `gid` | Group ID, octal |
+| 124 | 12 | `size` | File size in bytes, octal |
+| 136 | 12 | `mtime` | Modification time (Unix seconds), octal |
+| 148 | 8 | `chksum` | Header checksum, octal |
+| 156 | 1 | `typeflag` | Entry type, below |
+| 157 | 100 | `linkname` | Target of a link |
+| 257 | 6 | `magic` | `"ustar\0"` (POSIX). GNU tar writes `"ustar "` followed by `" \0"` in `version` |
+| 263 | 2 | `version` | `"00"` (POSIX) |
+| 265 | 32 | `uname` | Owner name |
+| 297 | 32 | `gname` | Group name |
+| 329 | 8 | `devmajor` | Device major number, octal |
+| 337 | 8 | `devminor` | Device minor number, octal |
+| 345 | 155 | `prefix` | If not empty, the full path is `prefix + "/" + name` |
+| 500 | 12 | Padding | Zeros |
+
+### Entry types
+
+| `typeflag` | Meaning |
+| --- | --- |
+| `'0'` or `'\0'` | Regular file |
+| `'1'` | Hard link (to `linkname`) |
+| `'2'` | Symbolic link |
+| `'3'` | Character device |
+| `'4'` | Block device |
+| `'5'` | Directory |
+| `'6'` | FIFO |
+| `'7'` | Reserved (contiguous file) |
+| `'x'`, `'g'` | pax extended headers for the next file, or for all files. Their data is `"length key=value\n"` records |
+| `'L'`, `'K'` | GNU long name or long link name for the next entry |
+
+Treat any unknown type as a regular file when reading, as POSIX requires.
+
+## Numbers and the checksum
+
+Numeric fields are **octal ASCII**, usually zero-padded and ended by a NUL or space:
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+
+static uint64_t tar_octal(const char *s, size_t len) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < len && s[i] >= '0' && s[i] <= '7'; i++)
+        v = v * 8 + (uint64_t)(s[i] - '0');
+    return v;
+}
+```
+
+Some writers start a field with spaces; skip leading spaces before parsing if you meet such archives.
+
+The checksum is the sum of all 512 header bytes as **unsigned** values, counting the 8 bytes of `chksum` itself as spaces (`0x20`). Compare it with the stored octal value to reject damaged or misaligned headers.
+
+```c
+static int tar_header_ok(const uint8_t *h) {
+    uint32_t sum = 0;
+    for (int i = 0; i < 512; i++)
+        sum += (i >= 148 && i < 156) ? ' ' : h[i];
+    return sum == tar_octal((const char *)h + 148, 8);
+}
+```
+
+## Walking an archive in memory
+
+```c
+const uint8_t *p = archive_start;
+while (p + 512 <= archive_end && p[0] != '\0') {
+    if (!tar_header_ok(p)) break;
+    uint64_t size = tar_octal((const char *)p + 124, 12);
+    const uint8_t *data = p + 512;
+    /* name at p + 0 (and prefix at p + 345), type at p[156], contents at data */
+    p = data + ((size + 511) & ~(uint64_t)511);
+}
+```
+
+Names in an archive made with `tar -cf initrd.tar -C root .` start with `./`; strip it when matching paths.
+
+## Creating an archive the kernel can read
+
+```bash
+tar --format=ustar -cf initrd.tar -C initrd .
+```
+
+`--format=ustar` stops GNU tar from writing GNU or pax-specific headers, so only the header described above appears (names longer than 100 characters must fit in `prefix` + `name`).

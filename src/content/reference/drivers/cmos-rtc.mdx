@@ -1,0 +1,115 @@
+---
+title: CMOS real-time clock
+description: CMOS ports and NMI bit, RTC time and date registers, status registers A to D, BCD and 12-hour formats, and reading the time safely.
+type: reference
+difficulty: beginner
+category: drivers
+order: 6
+estimatedTime: 8
+architecture: x86
+origin: adapted
+prerequisites:
+  - timers
+related:
+  - timers
+  - know-where-you-are
+  - acpi-tables
+sources:
+  - title: Linux kernel – include/linux/mc146818rtc.h
+    url: https://github.com/torvalds/linux/blob/master/include/linux/mc146818rtc.h
+  - title: OSDev Wiki – CMOS
+    url: https://wiki.osdev.org/CMOS
+  - title: OSDev Wiki – RTC
+    url: https://wiki.osdev.org/RTC
+---
+
+PCs keep the date and time in a battery-backed **real-time clock** (RTC), compatible with the Motorola MC146818, inside a small block of **CMOS** memory. A kernel reads it once at boot to learn the wall-clock time, then counts timer ticks. The [timers lesson](/learn/timers) covers time keeping, and [build step 29](/build/know-where-you-are) reads the date for `date` and file timestamps.
+
+## Ports
+
+| Port | Use |
+| --- | --- |
+| `0x70` | Write the register index (bits 6–0). Bit 7 set **disables NMI** while it stays set |
+| `0x71` | Read or write the selected register |
+
+Always write the index and then access `0x71` straight away; the chip forgets the index after one access on some hardware.
+
+## Time and date registers
+
+| Index | Contents | Range (binary) |
+| --- | --- | --- |
+| `0x00` | Seconds | 0–59 |
+| `0x02` | Minutes | 0–59 |
+| `0x04` | Hours | 0–23, or 1–12 with bit 7 = PM |
+| `0x06` | Day of week | 1–7, Sunday = 1 (unreliable) |
+| `0x07` | Day of month | 1–31 |
+| `0x08` | Month | 1–12 |
+| `0x09` | Year | 0–99 |
+| `0x32` (usually) | Century | 19, 20, … — only if the ACPI FADT's `century` field names this register |
+
+Indexes `0x01`, `0x03` and `0x05` are the alarm seconds, minutes and hours.
+
+## Status registers
+
+| Index | Register | Bits |
+| --- | --- | --- |
+| `0x0A` | Status A | Bit 7: update in progress (UIP). Bits 6–4: divider. Bits 3–0: periodic interrupt rate |
+| `0x0B` | Status B | Bit 7: SET (stop updates). Bit 6: periodic interrupt enable. Bit 5: alarm interrupt enable. Bit 4: update-ended interrupt enable. Bit 3: square wave. **Bit 2: binary mode** (clear = BCD). **Bit 1: 24-hour mode**. Bit 0: daylight saving |
+| `0x0C` | Status C | Interrupt flags: bit 7 any, 6 periodic, 5 alarm, 4 update ended. Reading it acknowledges the RTC interrupt |
+| `0x0D` | Status D | Bit 7: valid RAM and time (battery good) |
+
+## Formats
+
+- **BCD** (Status B bit 2 clear, the usual default): each nibble is a decimal digit, so `0x59` means 59. Convert with `(v & 0x0F) + (v >> 4) * 10`.
+- **12-hour** (Status B bit 1 clear): bit 7 of the hours register means PM. Remove it before BCD conversion, then 12 AM → 0 and 1–11 PM → 13–23.
+
+## Reading the time safely
+
+The RTC updates its registers once a second, and a read in the middle can mix two times. Wait until no update is in progress, read everything, and repeat until two reads match:
+
+```c
+#include <stdint.h>
+
+static uint8_t cmos_read(uint8_t reg) {
+    outb(0x70, reg);             /* bit 7 clear: NMIs stay enabled */
+    return inb(0x71);
+}
+
+struct rtc_time { uint8_t sec, min, hour, day, month; uint16_t year; };
+
+static void rtc_raw(struct rtc_time *t) {
+    while (cmos_read(0x0A) & 0x80) { }      /* update in progress */
+    t->sec = cmos_read(0x00); t->min = cmos_read(0x02); t->hour = cmos_read(0x04);
+    t->day = cmos_read(0x07); t->month = cmos_read(0x08); t->year = cmos_read(0x09);
+}
+
+static uint8_t bcd(uint8_t v) { return (v & 0x0F) + (v >> 4) * 10; }
+
+void rtc_read(struct rtc_time *t) {
+    struct rtc_time a, b;
+    rtc_raw(&b);
+    do { a = b; rtc_raw(&b); }
+    while (a.sec != b.sec || a.min != b.min || a.hour != b.hour ||
+           a.day != b.day || a.month != b.month || a.year != b.year);
+
+    uint8_t status_b = cmos_read(0x0B);
+    uint8_t pm = b.hour & 0x80;
+    b.hour &= 0x7F;
+    if (!(status_b & 0x04)) {               /* BCD mode */
+        b.sec = bcd(b.sec); b.min = bcd(b.min); b.hour = bcd(b.hour);
+        b.day = bcd(b.day); b.month = bcd(b.month); b.year = bcd(b.year);
+    }
+    if (!(status_b & 0x02)) {               /* 12-hour mode */
+        if (b.hour == 12) b.hour = 0;
+        if (pm) b.hour += 12;
+    }
+    b.year += 2000;                         /* or use the century register */
+    *t = b;
+}
+```
+
+The RTC usually holds **local time** on machines that also run Windows and **UTC** on others. There is no flag that says which.
+
+## RTC interrupts (IRQ 8)
+
+To get a periodic interrupt, set the rate in Status A bits 3–0 (frequency = `32768 >> (rate − 1)`, rate 3 to 15; 6 gives 1024 Hz), then set Status B bit 6. After each IRQ 8, read Status C, or the RTC will not raise another interrupt.

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: reference library
+
+The reference library now covers every category, with 21 new pages checked against primary sources.
+
+- CPU: x86-64 registers, control registers and MSRs (with `syscall`/`sysret` and `cpuid` bits); GDT, segment descriptors and the 64-bit TSS
+- Assembly and binaries: System V AMD64 calling convention; GCC and Clang inline assembly; ELF64 executable format
+- Bootloaders: the Limine boot protocol (base revisions, requests, memory map types, x86-64 entry state)
+- Interrupts: IDT gates and CPU exceptions; 8259A PIC; local APIC and I/O APIC
+- Memory: physical memory maps (PC low memory, E820, UEFI and Limine types)
+- File systems: MBR and GPT partition tables; FAT32; ext2; USTAR (tar)
+- Drivers and firmware: PCI configuration space; ATA PIO; PS/2 controller and scan code set 1; 8253/8254 PIT; 16550 UART; CMOS real-time clock; ACPI tables (RSDP, XSDT, MADT, FADT, MCFG, HPET)
+- Lessons list the matching reference pages under Related, and each reference page links back to its lessons and build steps
+- The Assembly and Drivers categories are renamed "Assembly and binaries" and "Drivers and firmware"
+
 ## 0.11.0
 
 Build your own OS: Extra 2, a Unix-style shell, and Extra 3, bigger tools.

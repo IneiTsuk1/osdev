@@ -1,0 +1,187 @@
+---
+title: ELF64 executable format
+description: The ELF header, program headers for loading, section headers, symbols and the x86-64 relocations a kernel or program loader needs.
+type: reference
+difficulty: intermediate
+category: assembly
+order: 3
+estimatedTime: 14
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - loading-programs
+related:
+  - loading-programs
+  - linkers-and-linker-scripts
+  - run-programs-from-the-disk
+  - give-each-program-its-own-memory
+sources:
+  - title: System V ABI – generic ELF specification (gABI), draft of 2007-03-26
+    url: https://www.sco.com/developers/gabi/2007-03-26/contents.html
+  - title: System V ABI, AMD64 supplement (relocations and x86-64 values)
+    url: https://gitlab.com/x86-psABIs/x86-64-ABI
+  - title: Linux kernel – include/uapi/linux/elf.h
+    url: https://github.com/torvalds/linux/blob/master/include/uapi/linux/elf.h
+  - title: OSDev Wiki – ELF
+    url: https://wiki.osdev.org/ELF
+---
+
+**ELF** (Executable and Linkable Format) is the file format your compiler, linker and bootloader all use on x86-64. The same format holds object files (`.o`), executables and shared libraries. A loader only needs the **program headers**; linkers and debuggers use the **section headers**. The [loading programs lesson](/learn/loading-programs) explains the idea, and [build step 22](/build/run-programs-from-the-disk) writes a loader.
+
+All fields are little-endian on x86-64. Types: `Half` = 2 bytes, `Word` = 4, `Addr`/`Off`/`Xword` = 8.
+
+## ELF header (64 bytes)
+
+| Offset | Size | Field | Value for an x86-64 program |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `e_ident[0..3]` magic | `0x7F 'E' 'L' 'F'` |
+| `0x04` | 1 | `EI_CLASS` | `2` = 64-bit (`1` = 32-bit) |
+| `0x05` | 1 | `EI_DATA` | `1` = little-endian |
+| `0x06` | 1 | `EI_VERSION` | `1` |
+| `0x07` | 1 | `EI_OSABI` | `0` = System V (usually) |
+| `0x08` | 8 | `EI_ABIVERSION`, padding | `0` |
+| `0x10` | 2 | `e_type` | `1` relocatable, `2` executable, `3` shared or position-independent executable, `4` core |
+| `0x12` | 2 | `e_machine` | `62` (`0x3E`) x86-64. Others: `183` AArch64, `243` RISC-V |
+| `0x14` | 4 | `e_version` | `1` |
+| `0x18` | 8 | `e_entry` | Virtual address of the first instruction |
+| `0x20` | 8 | `e_phoff` | File offset of the program header table |
+| `0x28` | 8 | `e_shoff` | File offset of the section header table |
+| `0x30` | 4 | `e_flags` | `0` on x86-64 |
+| `0x34` | 2 | `e_ehsize` | `64` |
+| `0x36` | 2 | `e_phentsize` | `56` |
+| `0x38` | 2 | `e_phnum` | Number of program headers |
+| `0x3A` | 2 | `e_shentsize` | `64` |
+| `0x3C` | 2 | `e_shnum` | Number of section headers |
+| `0x3E` | 2 | `e_shstrndx` | Index of the section holding section names |
+
+## Program headers (56 bytes each)
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `p_type` | Segment type, below |
+| `0x04` | 4 | `p_flags` | `PF_X` = 1, `PF_W` = 2, `PF_R` = 4 |
+| `0x08` | 8 | `p_offset` | Where the segment's bytes start in the file |
+| `0x10` | 8 | `p_vaddr` | Virtual address to load at |
+| `0x18` | 8 | `p_paddr` | Physical address (ignored by most loaders) |
+| `0x20` | 8 | `p_filesz` | Bytes to copy from the file |
+| `0x28` | 8 | `p_memsz` | Bytes the segment takes in memory (≥ `p_filesz`) |
+| `0x30` | 8 | `p_align` | Alignment; `p_vaddr ≡ p_offset (mod p_align)` |
+
+| `p_type` | Name | Meaning |
+| --- | --- | --- |
+| `0` | `PT_NULL` | Unused entry |
+| `1` | `PT_LOAD` | Load this segment |
+| `2` | `PT_DYNAMIC` | Dynamic linking information |
+| `3` | `PT_INTERP` | Path of the program interpreter (dynamic linker) |
+| `4` | `PT_NOTE` | Notes |
+| `6` | `PT_PHDR` | The program header table itself |
+| `7` | `PT_TLS` | Thread-local storage template |
+| `0x6474E551` | `PT_GNU_STACK` | Flags say whether the stack should be executable |
+| `0x6474E552` | `PT_GNU_RELRO` | Make read-only after relocation |
+
+### Loading a static executable
+
+For every `PT_LOAD` header:
+
+1. Map pages covering `p_vaddr` to `p_vaddr + p_memsz`, writable while you copy.
+2. Copy `p_filesz` bytes from file offset `p_offset` to `p_vaddr`.
+3. Zero the rest, from `p_vaddr + p_filesz` to `p_vaddr + p_memsz`. This is the `.bss`.
+4. Set the final page permissions from `p_flags` (user, writable if `PF_W`, no-execute unless `PF_X`).
+
+Then jump to `e_entry` (in ring 3 for a user program).
+
+```c
+#include <stdint.h>
+
+typedef struct {
+    unsigned char e_ident[16];
+    uint16_t e_type, e_machine;
+    uint32_t e_version;
+    uint64_t e_entry, e_phoff, e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+    uint32_t p_type, p_flags;
+    uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+} Elf64_Phdr;
+
+_Static_assert(sizeof(Elf64_Ehdr) == 64, "ELF header is 64 bytes");
+_Static_assert(sizeof(Elf64_Phdr) == 56, "program header is 56 bytes");
+
+static int elf_check(const Elf64_Ehdr *h) {
+    return h->e_ident[0] == 0x7F && h->e_ident[1] == 'E' && h->e_ident[2] == 'L' && h->e_ident[3] == 'F'
+        && h->e_ident[4] == 2 && h->e_ident[5] == 1
+        && h->e_machine == 62 && (h->e_type == 2 || h->e_type == 3)
+        && h->e_phentsize == sizeof(Elf64_Phdr);
+}
+```
+
+Always check that `p_offset + p_filesz` lies inside the file and that `p_vaddr + p_memsz` lies in user space before copying. A loader that trusts the file is an easy way for a program to overwrite the kernel.
+
+## Section headers (64 bytes each)
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `sh_name` | Offset of the name in the section-name string table |
+| `0x04` | 4 | `sh_type` | Section type, below |
+| `0x08` | 8 | `sh_flags` | `SHF_WRITE` = 1, `SHF_ALLOC` = 2, `SHF_EXECINSTR` = 4 |
+| `0x10` | 8 | `sh_addr` | Address in memory, if allocated |
+| `0x18` | 8 | `sh_offset` | Offset in the file |
+| `0x20` | 8 | `sh_size` | Size in bytes |
+| `0x28` | 4 | `sh_link` | Related section (for a symbol table: its string table) |
+| `0x2C` | 4 | `sh_info` | Extra information |
+| `0x30` | 8 | `sh_addralign` | Alignment |
+| `0x38` | 8 | `sh_entsize` | Entry size for tables |
+
+| `sh_type` | Name | Holds |
+| --- | --- | --- |
+| `0` | `SHT_NULL` | Unused (section 0 is always this) |
+| `1` | `SHT_PROGBITS` | Code or data |
+| `2` | `SHT_SYMTAB` | Full symbol table |
+| `3` | `SHT_STRTAB` | String table |
+| `4` | `SHT_RELA` | Relocations with addends |
+| `6` | `SHT_DYNAMIC` | Dynamic linking table |
+| `7` | `SHT_NOTE` | Notes |
+| `8` | `SHT_NOBITS` | Takes memory but no file space (`.bss`) |
+| `9` | `SHT_REL` | Relocations without addends |
+| `11` | `SHT_DYNSYM` | Dynamic symbol table |
+
+## Symbols (24 bytes each)
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| `0x00` | 4 | `st_name` | Offset in the linked string table |
+| `0x04` | 1 | `st_info` | Binding (high 4 bits: 0 local, 1 global, 2 weak) and type (low 4 bits: 0 none, 1 object, 2 function, 3 section, 4 file) |
+| `0x05` | 1 | `st_other` | Visibility (low 2 bits) |
+| `0x06` | 2 | `st_shndx` | Section index (`0` = undefined) |
+| `0x08` | 8 | `st_value` | Address |
+| `0x10` | 8 | `st_size` | Size in bytes |
+
+A panic handler can turn a return address into a function name by searching the kernel's own `.symtab` for the symbol of type function whose range contains it.
+
+## Relocations
+
+x86-64 uses `Elf64_Rela` entries (24 bytes): `r_offset` (where to patch), `r_info` (symbol index in the high 32 bits, type in the low 32 bits) and `r_addend`.
+
+| Type | Name | Value written | Size |
+| --- | --- | --- | --- |
+| `0` | `R_X86_64_NONE` | nothing | – |
+| `1` | `R_X86_64_64` | S + A | 64 bits |
+| `2` | `R_X86_64_PC32` | S + A − P | 32 bits |
+| `4` | `R_X86_64_PLT32` | L + A − P | 32 bits |
+| `8` | `R_X86_64_RELATIVE` | B + A | 64 bits |
+
+S = symbol value, A = addend, P = address being patched, B = load base of the object, L = address of the symbol's PLT entry. A position-independent kernel or program that is loaded at a different address only needs to apply the `R_X86_64_RELATIVE` entries from its `.rela.dyn` section, adding the load slide to each.
+
+## Inspecting files
+
+| Command | Shows |
+| --- | --- |
+| `readelf -h file` | ELF header |
+| `readelf -l file` | Program headers (what a loader sees) |
+| `readelf -S file` | Section headers |
+| `readelf -s file` | Symbols |
+| `readelf -r file` | Relocations |
+| `objdump -d file` | Disassembly |

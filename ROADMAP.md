@@ -42,7 +42,7 @@ Status as of the first release (v0.1.0). Ticked items are done.
 - [x] Full-text search
 - [x] External source references
 - [x] Cross-referencing between lessons and reference
-- [ ] Reference pages for every category
+- [x] Reference pages for every category
 
 ## Phase 6: Polish and release
 - [x] Mobile layout
@@ -54,12 +54,12 @@ Status as of the first release (v0.1.0). Ticked items are done.
 
 ## Content backlog
 
-The whole learning path is written: 31 lessons across all eight stages, from Getting started to Graphics. Reference: Multiboot2, x86-64 paging.
+The whole learning path is written: 31 lessons across all eight stages, from Getting started to Graphics. Reference: 23 pages across all seven categories (CPU, assembly and binaries, bootloaders, interrupts, memory, file systems, drivers and firmware), each linked to its lessons and build steps.
 
 Build your own OS: steps 1 to 27 written and tested in eight main parts (boot, CPU setup, memory, hardware, storage, threads and scheduling, user mode and processes, file systems with ext2), plus an "Extra features" area. Extra 1, a better terminal, is steps 28 to 31 (line editor, working directory, file and text commands, pipes and redirection). Extra 2, a Unix-style shell, is steps 32 to 34 (`||`, `;`, `<`, `2>`, variables and the environment, standard input and output for user programs). Extra 3, bigger tools, is steps 35 to 37 (a full-screen editor, symbolic and hard links, tar). Ideas for Part 9: fork/exec-style process creation, the syscall instruction, a block cache, real pipes between programs running at the same time. Ideas for more extras: the editor as a user program (needs system calls for drawing and raw keys), `NAME=value command`, shell scripts with `if` and `for`, `tar` with gzip, checking that `tar -x` never writes through a link it made.
 
 Next, in order:
-1. Reference pages for each category (GDT/IDT layouts, APIC registers, PCI configuration space, ELF, USTAR, FAT32, ext2), so lessons can link to exact tables
+1. More reference pages: AHCI, NVMe, HPET registers, xHCI, virtio, the syscall/sysret fast path, ARM64 and RISC-V equivalents
 2. Architecture branches: ARM64 and RISC-V versions of the x86-64 lessons (boot, interrupts, paging, timers)
 3. Exercises and "check yourself" questions at the end of each lesson
 4. A companion example kernel repository that follows the lessons step by step

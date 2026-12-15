@@ -1,0 +1,203 @@
+---
+title: ext2 on-disk format
+description: The superblock, block group descriptors, inodes, block pointers, directory entries and the steps to find a file in an ext2 file system.
+type: reference
+difficulty: intermediate
+category: filesystems
+order: 3
+estimatedTime: 16
+architecture: generic
+origin: adapted
+prerequisites:
+  - file-systems
+related:
+  - file-systems
+  - read-an-ext2-disk
+  - write-files-to-ext2
+  - link-files
+  - add-a-virtual-file-system
+sources:
+  - title: The Second Extended File System – Internal Layout (Dave Poirier)
+    url: https://www.nongnu.org/ext2-doc/ext2.html
+  - title: Linux kernel – fs/ext2/ext2.h
+    url: https://github.com/torvalds/linux/blob/master/fs/ext2/ext2.h
+  - title: OSDev Wiki – Ext2
+    url: https://wiki.osdev.org/Ext2
+---
+
+**ext2** is the second extended file system, the classic Unix-style file system on Linux. Every file is an **inode** that lists the blocks holding its data, and a directory is a file of name-to-inode entries. The disk is split into **block groups**, each with its own bitmaps and inode table. The [file systems lesson](/learn/file-systems) explains inodes, and the build guide [reads](/build/read-an-ext2-disk) and [writes](/build/write-files-to-ext2) ext2.
+
+All values are little-endian. Block numbers count from the start of the file system.
+
+## Overall layout
+
+| Location | Contents |
+| --- | --- |
+| Bytes 0–1023 | Boot area (unused by ext2) |
+| Bytes 1024–2047 | **Superblock** (always at byte 1024, whatever the block size) |
+| Next block | Block group descriptor table |
+| Each group | Optional backup superblock and descriptors, block bitmap, inode bitmap, inode table, data blocks |
+
+Block size = `1024 << s_log_block_size`. With 1 KiB blocks the superblock is block 1 and the descriptor table starts at block **2**; with larger blocks the superblock is inside block 0 and the table starts at block **1**.
+
+## Superblock (main fields)
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | 4 | `s_inodes_count` | Total inodes |
+| 4 | 4 | `s_blocks_count` | Total blocks |
+| 8 | 4 | `s_r_blocks_count` | Blocks reserved for the superuser |
+| 12 | 4 | `s_free_blocks_count` | Free blocks |
+| 16 | 4 | `s_free_inodes_count` | Free inodes |
+| 20 | 4 | `s_first_data_block` | Block holding the superblock: 1 for 1 KiB blocks, else 0 |
+| 24 | 4 | `s_log_block_size` | Block size = `1024 << value` |
+| 28 | 4 | `s_log_frag_size` | Fragment size (unused) |
+| 32 | 4 | `s_blocks_per_group` | Blocks in each group |
+| 36 | 4 | `s_frags_per_group` | |
+| 40 | 4 | `s_inodes_per_group` | Inodes in each group |
+| 44 | 4 | `s_mtime` | Last mount time (Unix time) |
+| 48 | 4 | `s_wtime` | Last write time |
+| 52 | 2 | `s_mnt_count` | Mounts since last check |
+| 54 | 2 | `s_max_mnt_count` | |
+| 56 | 2 | `s_magic` | **`0xEF53`** |
+| 58 | 2 | `s_state` | 1 = clean, 2 = has errors |
+| 60 | 2 | `s_errors` | What to do on error |
+| 62 | 2 | `s_minor_rev_level` | |
+| 64 | 4 | `s_lastcheck` | |
+| 68 | 4 | `s_checkinterval` | |
+| 72 | 4 | `s_creator_os` | 0 = Linux |
+| 76 | 4 | `s_rev_level` | 0 = original, 1 = dynamic (the fields below are valid) |
+| 80 | 2 | `s_def_resuid` | |
+| 82 | 2 | `s_def_resgid` | |
+| 84 | 4 | `s_first_ino` | First non-reserved inode (11 in revision 0) |
+| 88 | 2 | `s_inode_size` | Inode size in bytes (128 in revision 0; often 256) |
+| 90 | 2 | `s_block_group_nr` | Group holding this copy of the superblock |
+| 92 | 4 | `s_feature_compat` | Compatible features |
+| 96 | 4 | `s_feature_incompat` | Incompatible features: refuse to mount if any are unknown |
+| 100 | 4 | `s_feature_ro_compat` | Read-only compatible: mount read-only if any are unknown |
+| 104 | 16 | `s_uuid` | Volume UUID |
+| 120 | 16 | `s_volume_name` | Volume label |
+| 136 | 64 | `s_last_mounted` | Path where last mounted |
+
+Common feature bits:
+
+| Field | Bit | Name | Effect on a simple driver |
+| --- | --- | --- | --- |
+| compat | `0x0020` | `dir_index` | Hashed directories; still readable as linear lists |
+| incompat | `0x0002` | `filetype` | Directory entries carry a file type byte |
+| incompat | `0x0010` | `meta_bg` | Different descriptor layout (rare) |
+| ro_compat | `0x0001` | `sparse_super` | Backup superblocks only in groups 0, 1 and powers of 3, 5 and 7 |
+| ro_compat | `0x0002` | `large_file` | `i_dir_acl` holds the upper 32 bits of file size |
+
+Number of block groups = `ceil(s_blocks_count / s_blocks_per_group)`; it must also equal `ceil(s_inodes_count / s_inodes_per_group)`.
+
+## Block group descriptor (32 bytes)
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | 4 | `bg_block_bitmap` | Block number of the block bitmap |
+| 4 | 4 | `bg_inode_bitmap` | Block number of the inode bitmap |
+| 8 | 4 | `bg_inode_table` | First block of the inode table |
+| 12 | 2 | `bg_free_blocks_count` | |
+| 14 | 2 | `bg_free_inodes_count` | |
+| 16 | 2 | `bg_used_dirs_count` | |
+| 18 | 14 | Padding and reserved | |
+
+In the bitmaps, bit *n* (bit *n % 8* of byte *n / 8*) is 1 when block or inode *n* of that group is in use.
+
+## Inodes
+
+Inode numbers start at **1**. Inode 2 is the **root directory**; 1–10 are reserved in revision 0.
+
+```c
+uint32_t group = (ino - 1) / s_inodes_per_group;
+uint32_t index = (ino - 1) % s_inodes_per_group;
+uint64_t byte  = (uint64_t)bg_inode_table(group) * block_size + (uint64_t)index * s_inode_size;
+```
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | 2 | `i_mode` | Type and permissions, below |
+| 2 | 2 | `i_uid` | Owner (low 16 bits) |
+| 4 | 4 | `i_size` | Size in bytes (low 32 bits) |
+| 8 | 4 | `i_atime` | Access time |
+| 12 | 4 | `i_ctime` | Inode change time |
+| 16 | 4 | `i_mtime` | Modification time |
+| 20 | 4 | `i_dtime` | Deletion time (0 if in use) |
+| 24 | 2 | `i_gid` | Group (low 16 bits) |
+| 26 | 2 | `i_links_count` | Directory entries that point here |
+| 28 | 4 | `i_blocks` | Storage used, in **512-byte units**, including indirect blocks |
+| 32 | 4 | `i_flags` | |
+| 36 | 4 | `osd1` | OS specific |
+| 40 | 60 | `i_block[15]` | Block pointers, below |
+| 100 | 4 | `i_generation` | |
+| 104 | 4 | `i_file_acl` | Extended attribute block |
+| 108 | 4 | `i_dir_acl` / `i_size_high` | Upper 32 bits of size for regular files with `large_file` |
+| 112 | 4 | `i_faddr` | |
+| 116 | 12 | `osd2` | OS specific (high bits of uid and gid on Linux) |
+
+### i_mode
+
+| Mask | Type |
+| --- | --- |
+| `0xC000` | Socket |
+| `0xA000` | Symbolic link |
+| `0x8000` | Regular file |
+| `0x6000` | Block device |
+| `0x4000` | Directory |
+| `0x2000` | Character device |
+| `0x1000` | FIFO |
+
+Compare `i_mode & 0xF000` with these values. The low 12 bits are the usual Unix permissions (`0x1FF` = `rwxrwxrwx`, plus setuid `0x800`, setgid `0x400`, sticky `0x200`).
+
+### Block pointers
+
+| Entry | Points to |
+| --- | --- |
+| `i_block[0]`–`[11]` | The first 12 data blocks directly |
+| `i_block[12]` | A singly indirect block: a block full of 32-bit block numbers |
+| `i_block[13]` | A doubly indirect block: block numbers of singly indirect blocks |
+| `i_block[14]` | A triply indirect block |
+
+With block size *B*, one indirect block holds *P = B / 4* pointers. File block *n* is found in:
+
+- the direct pointers if *n* < 12,
+- the singly indirect block if *n* < 12 + *P*,
+- the doubly indirect block if *n* < 12 + *P* + *P*²,
+- otherwise the triply indirect block.
+
+A pointer of **0** is a hole: read it as a block of zeros. A symbolic link shorter than 60 bytes stores its target directly in `i_block` ("fast symlink"); a longer target goes in a data block. [Build step 36](/build/link-files) adds both kinds.
+
+## Directory entries
+
+A directory's data blocks hold variable-length entries. An entry never crosses a block boundary, and the last entry in a block stretches to the end of the block.
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | 4 | `inode` | Inode number; 0 = unused entry |
+| 4 | 2 | `rec_len` | Bytes from this entry to the next (a multiple of 4) |
+| 6 | 1 | `name_len` | Name length in bytes |
+| 7 | 1 | `file_type` | With the `filetype` feature; otherwise the high byte of a 16-bit name length |
+| 8 | `name_len` | `name` | Not NUL-terminated |
+
+| `file_type` | Meaning |
+| --- | --- |
+| 0 | Unknown |
+| 1 | Regular file |
+| 2 | Directory |
+| 3 | Character device |
+| 4 | Block device |
+| 5 | FIFO |
+| 6 | Socket |
+| 7 | Symbolic link |
+
+The space an entry needs is `(8 + name_len + 3) & ~3`. Deleting an entry usually adds its `rec_len` to the previous entry; adding one splits an entry whose `rec_len` is larger than it needs. Every directory contains `.` and `..`.
+
+## Finding a file
+
+1. Read 1024 bytes at offset 1024 and check `s_magic == 0xEF53`. Refuse unknown `s_feature_incompat` bits.
+2. Read the group descriptor table.
+3. Start at inode 2. For each path component, read the directory's blocks and scan its entries for the name.
+4. Load the final inode, check `i_mode`, and read `i_size` bytes through its block pointers.
+
+When writing, keep the counts in the superblock and group descriptors in step with the bitmaps, and run `e2fsck -fn image` on the host to check your work.

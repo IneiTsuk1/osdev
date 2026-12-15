@@ -1,0 +1,190 @@
+---
+title: PCI configuration space
+description: Configuration access through ports 0xCF8/0xCFC and ECAM, the type 0 header, command and status bits, BARs, class codes and capabilities.
+type: reference
+difficulty: intermediate
+category: drivers
+order: 1
+estimatedTime: 14
+architecture: generic
+origin: adapted
+prerequisites:
+  - pci
+related:
+  - pci
+  - find-devices-on-the-pci-bus
+  - ata-pio
+  - acpi-tables
+sources:
+  - title: Linux kernel – include/uapi/linux/pci_regs.h
+    url: https://github.com/torvalds/linux/blob/master/include/uapi/linux/pci_regs.h
+  - title: OSDev Wiki – PCI
+    url: https://wiki.osdev.org/PCI
+  - title: OSDev Wiki – PCI Express
+    url: https://wiki.osdev.org/PCI_Express
+  - title: The PCI ID Repository (vendor and device names)
+    url: https://pci-ids.ucw.cz/
+---
+
+Every PCI and PCI Express device has a **configuration space**: 256 bytes (PCI) or 4096 bytes (PCIe) of registers that say what the device is and where its own registers live. A device is addressed by **bus** (0–255), **device** (0–31) and **function** (0–7). The [PCI lesson](/learn/pci) explains enumeration, and [build step 14](/build/find-devices-on-the-pci-bus) lists devices.
+
+## Access with I/O ports (mechanism #1)
+
+Write an address to port `0xCF8`, then read or write 32 bits at port `0xCFC`.
+
+| Bits of the `0xCF8` value | Field |
+| --- | --- |
+| 31 | Enable (must be 1) |
+| 30–24 | Reserved, 0 |
+| 23–16 | Bus |
+| 15–11 | Device |
+| 10–8 | Function |
+| 7–2 | Register number (offset ÷ 4) |
+| 1–0 | 0 |
+
+```c
+#include <stdint.h>
+
+uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t offset) {
+    uint32_t address = (1u << 31) | ((uint32_t)bus << 16) | ((uint32_t)dev << 11)
+                     | ((uint32_t)fn << 8) | (offset & 0xFC);
+    outl(0xCF8, address);
+    return inl(0xCFC);
+}
+```
+
+To read a 16-bit or 8-bit field, read the 32-bit register that contains it and shift: `(pci_read32(b, d, f, off) >> ((off & 3) * 8))`. This method only reaches the first 256 bytes.
+
+## Access through memory (ECAM)
+
+PCI Express maps all configuration space into memory. The base address of each segment and its bus range come from the ACPI **MCFG** table (see [ACPI tables](/reference/acpi-tables)):
+
+```c
+volatile void *cfg = ecam_base + ((bus - start_bus) << 20 | dev << 15 | fn << 12) + offset;
+```
+
+Each function gets 4 KiB. Map the area uncached.
+
+## Type 0 header (ordinary devices)
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | 2 | Vendor ID | `0xFFFF` means no device here |
+| `0x02` | 2 | Device ID | |
+| `0x04` | 2 | Command | Bits below |
+| `0x06` | 2 | Status | Bits below |
+| `0x08` | 1 | Revision ID | |
+| `0x09` | 1 | Prog IF | Programming interface |
+| `0x0A` | 1 | Subclass | |
+| `0x0B` | 1 | Class code | |
+| `0x0C` | 1 | Cache line size | |
+| `0x0D` | 1 | Latency timer | |
+| `0x0E` | 1 | Header type | Bits 6–0: 0 = device, 1 = PCI-to-PCI bridge, 2 = CardBus bridge. Bit 7: multi-function device |
+| `0x0F` | 1 | BIST | |
+| `0x10`–`0x24` | 4 each | BAR 0 to BAR 5 | Base address registers |
+| `0x28` | 4 | CardBus CIS pointer | |
+| `0x2C` | 2 | Subsystem vendor ID | |
+| `0x2E` | 2 | Subsystem ID | |
+| `0x30` | 4 | Expansion ROM base address | |
+| `0x34` | 1 | Capabilities pointer | Valid if status bit 4 is set |
+| `0x3C` | 1 | Interrupt line | Legacy IRQ number the firmware assigned (PIC routing) |
+| `0x3D` | 1 | Interrupt pin | 0 = none, 1–4 = INTA#–INTD# |
+| `0x3E` | 1 | Min grant | |
+| `0x3F` | 1 | Max latency | |
+
+For a type 1 header (bridge), offset `0x18` is the primary bus number, `0x19` the **secondary** bus (the bus behind the bridge) and `0x1A` the subordinate bus (the highest bus behind it).
+
+### Command register
+
+| Bit | Name | Meaning when set |
+| --- | --- | --- |
+| 0 | I/O space | Device responds to I/O BARs |
+| 1 | Memory space | Device responds to memory BARs |
+| 2 | Bus master | Device may do DMA. Needed by disk and network controllers |
+| 3 | Special cycles | |
+| 4 | Memory write and invalidate | |
+| 5 | VGA palette snoop | |
+| 6 | Parity error response | |
+| 8 | SERR# enable | |
+| 9 | Fast back-to-back | |
+| 10 | Interrupt disable | Stops legacy INTx interrupts (set it when using MSI) |
+
+### Status register
+
+| Bit | Meaning |
+| --- | --- |
+| 3 | Interrupt status (an INTx interrupt is pending) |
+| 4 | Capabilities list present |
+| 5 | 66 MHz capable |
+| 7 | Fast back-to-back capable |
+| 8 | Master data parity error |
+| 10–9 | DEVSEL timing |
+| 11 | Signalled target abort |
+| 12 | Received target abort |
+| 13 | Received master abort |
+| 14 | Signalled system error |
+| 15 | Detected parity error |
+
+Error bits are cleared by writing 1 to them.
+
+## Base address registers (BARs)
+
+| Bit 0 | BAR type | Layout |
+| --- | --- | --- |
+| 1 | I/O space | Bits 31–2: port base (mask with `~0x3`) |
+| 0 | Memory space | Bits 2–1: `00` 32-bit, `10` 64-bit (the next BAR holds the upper 32 bits). Bit 3: prefetchable. Bits 31–4: base (mask with `~0xF`) |
+
+To find a BAR's size: disable decoding in the command register, save the BAR, write `0xFFFFFFFF`, read it back, restore the old value. Mask the type bits from what you read; the size is `~value + 1` (for I/O BARs, use only the low 16 bits). For a 64-bit BAR, size both halves together.
+
+## Class codes
+
+| Class | Subclass | Prog IF | Device |
+| --- | --- | --- | --- |
+| `0x01` | `0x01` | any | IDE controller (see [ATA PIO](/reference/ata-pio)) |
+| `0x01` | `0x06` | `0x01` | SATA controller, AHCI |
+| `0x01` | `0x08` | `0x02` | NVMe controller |
+| `0x02` | `0x00` | | Ethernet controller |
+| `0x03` | `0x00` | | VGA-compatible display controller |
+| `0x04` | `0x03` | | Audio device (HD Audio) |
+| `0x06` | `0x00` | | Host bridge |
+| `0x06` | `0x01` | | ISA bridge |
+| `0x06` | `0x04` | | PCI-to-PCI bridge |
+| `0x0C` | `0x03` | `0x00` / `0x10` / `0x20` / `0x30` | USB controller: UHCI / OHCI / EHCI / xHCI |
+| `0x0C` | `0x05` | | SMBus |
+
+### IDE prog IF
+
+For class `0x01` subclass `0x01`, prog IF bit 0 (primary channel) and bit 2 (secondary channel) are 1 when that channel is in **PCI native mode** (ports in BARs 0–3) and 0 in **compatibility mode** (fixed ports `0x1F0`/`0x3F6` and `0x170`/`0x376`, IRQs 14 and 15). Bit 7 set means the controller supports bus-master DMA (BAR 4).
+
+## Enumeration
+
+```c
+void pci_scan(void) {
+    for (int bus = 0; bus < 256; bus++)
+        for (int dev = 0; dev < 32; dev++) {
+            if ((pci_read32(bus, dev, 0, 0x00) & 0xFFFF) == 0xFFFF) continue;
+            uint8_t header = pci_read32(bus, dev, 0, 0x0C) >> 16;
+            int functions = (header & 0x80) ? 8 : 1;
+            for (int fn = 0; fn < functions; fn++) {
+                uint32_t id = pci_read32(bus, dev, fn, 0x00);
+                if ((id & 0xFFFF) == 0xFFFF) continue;
+                uint32_t class = pci_read32(bus, dev, fn, 0x08);
+                /* class >> 24 = class code, (class >> 16) & 0xFF = subclass, (class >> 8) & 0xFF = prog IF */
+            }
+        }
+}
+```
+
+Scanning every bus is simple and fast enough. A recursive scan starting at bus 0 and following bridges' secondary bus numbers visits only buses that exist.
+
+## Capabilities list
+
+If status bit 4 is set, the byte at `0x34` is the offset of the first capability. Each capability starts with an ID byte and a "next" byte (offset of the next capability, 0 at the end).
+
+| ID | Capability |
+| --- | --- |
+| `0x01` | Power management |
+| `0x05` | MSI (message signalled interrupts) |
+| `0x09` | Vendor specific |
+| `0x10` | PCI Express |
+| `0x11` | MSI-X |

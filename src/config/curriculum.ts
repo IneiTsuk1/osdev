@@ -79,12 +79,12 @@ export interface ReferenceCategory {
 /** Reference library sections. A reference document's `category` must be one of these ids. */
 export const referenceCategories: ReferenceCategory[] = [
   { id: 'cpu', title: 'CPU', summary: 'Registers, modes, privilege levels and instructions.' },
-  { id: 'assembly', title: 'Assembly', summary: 'Syntax, calling conventions and inline assembly.' },
+  { id: 'assembly', title: 'Assembly and binaries', summary: 'Calling conventions, inline assembly and the ELF executable format.' },
   { id: 'bootloaders', title: 'Bootloaders', summary: 'Boot protocols, headers and the state they leave the machine in.' },
   { id: 'interrupts', title: 'Interrupts', summary: 'Descriptor tables, controllers and exception numbers.' },
   { id: 'memory', title: 'Memory', summary: 'Paging structures, address translation and memory maps.' },
   { id: 'filesystems', title: 'File systems', summary: 'On-disk formats and the virtual file system layer.' },
-  { id: 'drivers', title: 'Drivers', summary: 'Device registers, buses and protocols.' },
+  { id: 'drivers', title: 'Drivers and firmware', summary: 'Device registers, buses, protocols and ACPI tables.' },
 ]
 
 export interface BuildPart {

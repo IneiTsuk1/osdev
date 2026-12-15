@@ -1,0 +1,126 @@
+---
+title: MBR and GPT partition tables
+description: The classic master boot record, its partition entries and type codes, and the GUID partition table header, entries and common type GUIDs.
+type: reference
+difficulty: beginner
+category: filesystems
+order: 1
+estimatedTime: 10
+architecture: generic
+origin: adapted
+prerequisites:
+  - storage
+related:
+  - storage
+  - file-systems
+  - read-and-write-the-disk
+  - fat32
+sources:
+  - title: UEFI Specification 2.10, chapter 5 (GUID Partition Table disk layout)
+    url: https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html
+  - title: Linux kernel – block/partitions/efi.h
+    url: https://github.com/torvalds/linux/blob/master/block/partitions/efi.h
+  - title: OSDev Wiki – Partition Table
+    url: https://wiki.osdev.org/Partition_Table
+  - title: OSDev Wiki – GPT
+    url: https://wiki.osdev.org/GPT
+---
+
+Before a kernel can find a file system on a disk it must read the **partition table**, which splits the disk into ranges of sectors. Older PCs use the **MBR** scheme; UEFI machines use **GPT**, which keeps a "protective" MBR for compatibility. The [storage lesson](/learn/storage) covers disks, and [build step 15](/build/read-and-write-the-disk) reads raw sectors. LBA means logical block address: sector number from the start of the disk, counting from 0.
+
+## Master boot record (LBA 0)
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `0x000` | 440 | Boot code (BIOS systems) |
+| `0x1B8` | 4 | Disk signature (optional) |
+| `0x1BC` | 2 | Usually zero |
+| `0x1BE` | 16 | Partition entry 1 |
+| `0x1CE` | 16 | Partition entry 2 |
+| `0x1DE` | 16 | Partition entry 3 |
+| `0x1EE` | 16 | Partition entry 4 |
+| `0x1FE` | 2 | Boot signature `0x55`, `0xAA` (read as the 16-bit value `0xAA55`) |
+
+### MBR partition entry (16 bytes)
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| 0 | 1 | Status | `0x80` = active (bootable), `0x00` = inactive |
+| 1 | 3 | First sector (CHS) | Obsolete; ignore |
+| 4 | 1 | Partition type | Codes below; `0x00` = unused entry |
+| 5 | 3 | Last sector (CHS) | Obsolete; ignore |
+| 8 | 4 | First LBA | Start sector |
+| 12 | 4 | Sector count | Length in sectors |
+
+Because both fields are 32 bits, MBR cannot describe disks beyond 2 TiB with 512-byte sectors.
+
+| Type | Meaning |
+| --- | --- |
+| `0x05`, `0x0F` | Extended partition (holds a chain of logical partitions) |
+| `0x07` | NTFS or exFAT |
+| `0x0B` | FAT32 (CHS addressing) |
+| `0x0C` | FAT32 (LBA addressing) |
+| `0x0E` | FAT16 (LBA addressing) |
+| `0x82` | Linux swap |
+| `0x83` | Linux file system (ext2, ext3, ext4, …) |
+| `0xEE` | GPT protective MBR |
+| `0xEF` | EFI system partition (on an MBR disk) |
+
+## GUID partition table (GPT)
+
+| LBA | Contents |
+| --- | --- |
+| 0 | Protective MBR: one entry of type `0xEE` covering the disk |
+| 1 | Primary GPT header |
+| 2–33 (typical) | Partition entry array (128 entries × 128 bytes = 16 KiB) |
+| … | Partitions |
+| Last 33 sectors | Backup entry array, then the backup header in the last LBA |
+
+### GPT header
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | 8 | Signature | `"EFI PART"` (`0x5452415020494645`) |
+| `0x08` | 4 | Revision | `0x00010000` (1.0) |
+| `0x0C` | 4 | Header size | At least 92 (usually exactly 92), at most one block |
+| `0x10` | 4 | Header CRC32 | CRC32 of the header with this field set to 0 |
+| `0x14` | 4 | Reserved | 0 |
+| `0x18` | 8 | My LBA | LBA of this header |
+| `0x20` | 8 | Alternate LBA | LBA of the other copy |
+| `0x28` | 8 | First usable LBA | |
+| `0x30` | 8 | Last usable LBA | |
+| `0x38` | 16 | Disk GUID | |
+| `0x48` | 8 | Partition entry LBA | Usually 2 in the primary header |
+| `0x50` | 4 | Number of entries | Usually 128 |
+| `0x54` | 4 | Size of an entry | 128 (any multiple of 128 is allowed) |
+| `0x58` | 4 | Entry array CRC32 | |
+
+The CRC32 is the same as zlib's `crc32` (polynomial `0x04C11DB7`, reflected). If the primary header's CRC is wrong, use the backup.
+
+### GPT partition entry (128 bytes)
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | 16 | Partition type GUID | All zero = unused entry |
+| `0x10` | 16 | Unique partition GUID | |
+| `0x20` | 8 | First LBA | |
+| `0x28` | 8 | Last LBA | **Inclusive** |
+| `0x30` | 8 | Attributes | Bit 0: required by the platform. Bit 1: no block I/O protocol. Bit 2: legacy BIOS bootable. Bits 48–63: type specific |
+| `0x38` | 72 | Name | 36 UTF-16LE characters |
+
+GUIDs are stored in a mixed-endian form: the first three groups are little-endian, the last two are bytes in order. So `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` is stored as `28 73 2A C1 1F F8 D2 11 BA 4B 00 A0 C9 3E C9 3B`.
+
+| Type GUID | Partition |
+| --- | --- |
+| `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` | EFI system partition |
+| `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7` | Microsoft basic data (FAT, exFAT, NTFS) |
+| `0FC63DAF-8483-4772-8E79-3D69D8477DE4` | Linux file system data |
+| `0657FD6D-A4AB-43C4-84E5-0933C84B4F4F` | Linux swap |
+| `21686148-6449-6E6F-744E-656564454649` | BIOS boot partition (GRUB) |
+
+## Reading partitions in a kernel
+
+1. Read LBA 0. If the signature is not `0x55AA`, there is no partition table: the whole disk may be one file system.
+2. If an entry has type `0xEE`, read LBA 1 and check `"EFI PART"` and the header CRC. Read the entry array and use the non-empty entries.
+3. Otherwise use the four MBR entries (following extended partitions if you need logical ones).
+4. Add each partition's first LBA to every sector number its file system driver asks for.

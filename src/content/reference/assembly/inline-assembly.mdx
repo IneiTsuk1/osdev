@@ -1,0 +1,142 @@
+---
+title: GCC and Clang inline assembly
+description: Extended asm syntax, operand constraints, clobbers, volatile and the small helpers every x86-64 kernel needs.
+type: reference
+difficulty: intermediate
+category: assembly
+order: 2
+estimatedTime: 10
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - c-and-assembly-for-kernels
+related:
+  - c-and-assembly-for-kernels
+  - print-to-serial
+  - system-v-abi
+  - x86-64-registers
+sources:
+  - title: GCC manual – Extended Asm
+    url: https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html
+  - title: GCC manual – Machine Constraints (x86 family)
+    url: https://gcc.gnu.org/onlinedocs/gcc/Machine-Constraints.html
+  - title: OSDev Wiki – Inline Assembly
+    url: https://wiki.osdev.org/Inline_Assembly
+  - title: OSDev Wiki – Inline Assembly/Examples
+    url: https://wiki.osdev.org/Inline_Assembly/Examples
+---
+
+GCC and Clang let C code contain single instructions with `__asm__`. Kernels use it for the instructions C has no word for: port I/O, `cli`, `hlt`, control registers, MSRs. The syntax is AT&T by default: **source first, destination second**, registers prefixed with `%`. See the [C and assembly lesson](/learn/c-and-assembly-for-kernels) for when to use inline assembly instead of a separate `.asm` file.
+
+## Shape of an extended asm statement
+
+```c
+__asm__ volatile ("template"
+                  : outputs
+                  : inputs
+                  : clobbers);
+```
+
+| Part | Example | Meaning |
+| --- | --- | --- |
+| Template | `"inb %w1, %b0"` | The instruction text. `%0`, `%1`, … are operands in order: outputs first, then inputs. Inside the template, a literal register needs `%%`, as in `%%rax` |
+| Outputs | `"=a"(value)` | Where results go |
+| Inputs | `"Nd"(port)` | Values the instruction reads |
+| Clobbers | `"memory", "cc"` | What else the instruction changes |
+| `volatile` | | Do not delete, merge or move the statement just because its outputs look unused |
+
+An `__asm__` statement with no outputs is treated as volatile anyway, but writing `volatile` makes the intent clear.
+
+## Constraint letters
+
+| Constraint | Meaning |
+| --- | --- |
+| `r` | Any general-purpose register |
+| `m` | A memory operand |
+| `i` | An immediate integer constant |
+| `g` | Register, memory or immediate |
+| `a`, `b`, `c`, `d` | `rax`, `rbx`, `rcx`, `rdx` (or their smaller forms) |
+| `S`, `D` | `rsi`, `rdi` |
+| `N` | Unsigned 8-bit constant, for `in` and `out` with an immediate port |
+| `0`, `1`, … | The same location as that numbered operand |
+
+| Modifier | Meaning |
+| --- | --- |
+| `=` | Output only: the old value is not read |
+| `+` | Read and written |
+| `&` | Early clobber: written before all inputs are read, so it must not share a register with an input |
+
+Operand size modifiers in the template: `%b0` (8-bit), `%w0` (16-bit), `%k0` (32-bit), `%q0` (64-bit) name the same operand at a given width.
+
+<Callout type="warning">
+On x86-64 the `A` constraint means the 128-bit `rdx:rax` pair, not `edx:eax`. For `rdmsr`, `rdtsc` and `cpuid`, use separate `"=a"` and `"=d"` outputs and combine them in C.
+</Callout>
+
+## Clobbers
+
+| Clobber | Use when |
+| --- | --- |
+| `"memory"` | The instruction reads or writes memory the compiler cannot see from the operands (`invlpg`, `lgdt`, a lock, MMIO ordering). Also acts as a compiler barrier |
+| `"cc"` | The flags change. Always assumed on x86, harmless to list |
+| `"rax"`, `"rcx"`, … | A register the template changes that is not an output |
+
+## Common kernel helpers
+
+```c
+#include <stdint.h>
+
+static inline void outb(uint16_t port, uint8_t value) {
+    __asm__ volatile ("outb %b0, %w1" : : "a"(value), "Nd"(port) : "memory");
+}
+
+static inline uint8_t inb(uint16_t port) {
+    uint8_t value;
+    __asm__ volatile ("inb %w1, %b0" : "=a"(value) : "Nd"(port) : "memory");
+    return value;
+}
+
+static inline void io_wait(void) {
+    outb(0x80, 0);  /* write to an unused port: about 1 µs delay */
+}
+
+static inline void cli(void) { __asm__ volatile ("cli" ::: "memory"); }
+static inline void sti(void) { __asm__ volatile ("sti" ::: "memory"); }
+static inline void hlt(void) { __asm__ volatile ("hlt"); }
+
+static inline uint64_t read_cr2(void) {
+    uint64_t value;
+    __asm__ volatile ("mov %%cr2, %0" : "=r"(value));
+    return value;
+}
+
+static inline void write_cr3(uint64_t value) {
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(value) : "memory");
+}
+
+static inline void invlpg(void *address) {
+    __asm__ volatile ("invlpg (%0)" : : "r"(address) : "memory");
+}
+
+static inline uint64_t rdtsc(void) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
+    __asm__ volatile ("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+```
+
+`"Nd"` lets the compiler use an immediate port number when it is a constant below 256, and `dx` otherwise. That matches the two forms of `in` and `out`.
+
+## Intel syntax
+
+Pass `-masm=intel` to GCC or Clang to write templates in Intel order (`mov rax, cr2`). Every file and header in a build must agree, so most kernels keep the default AT&T syntax for inline assembly and use NASM (Intel syntax) for `.asm` files.
+
+## Pitfalls
+
+- Without `volatile` and with an unused output, the compiler may delete the statement.
+- Without `"memory"`, the compiler may keep a value in a register across an `invlpg` or a lock release.
+- `asm` blocks cannot `ret` or jump out of the function; write such code in a separate assembly file.
+- Do not change `rsp` inside a statement unless you restore it before the end.
