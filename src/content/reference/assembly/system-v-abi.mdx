@@ -1,0 +1,111 @@
+---
+title: System V AMD64 calling convention
+description: Which registers carry arguments and return values, which a function must preserve, stack alignment, the red zone, and the Linux-style system call convention.
+type: reference
+difficulty: intermediate
+category: assembly
+order: 1
+estimatedTime: 10
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - c-and-assembly-for-kernels
+related:
+  - c-and-assembly-for-kernels
+  - create-kernel-threads
+  - catch-cpu-exceptions
+  - add-system-calls
+  - inline-assembly
+sources:
+  - title: System V Application Binary Interface, AMD64 Architecture Processor Supplement (x86-64 psABI)
+    url: https://gitlab.com/x86-psABIs/x86-64-ABI
+  - title: OSDev Wiki – System V ABI
+    url: https://wiki.osdev.org/System_V_ABI
+  - title: OSDev Wiki – Calling Conventions
+    url: https://wiki.osdev.org/Calling_Conventions
+---
+
+The **System V AMD64 ABI** is the calling convention used by GCC and Clang on Linux, the BSDs and almost every hobby kernel (Limine also expects it, without floating point). Whenever assembly calls C or C calls assembly, both sides must follow these rules. The [C and assembly lesson](/learn/c-and-assembly-for-kernels) shows them in use.
+
+## Arguments and return values
+
+| Argument | Integer or pointer | Floating point |
+| --- | --- | --- |
+| 1st | `rdi` | `xmm0` |
+| 2nd | `rsi` | `xmm1` |
+| 3rd | `rdx` | `xmm2` |
+| 4th | `rcx` | `xmm3` |
+| 5th | `r8` | `xmm4` |
+| 6th | `r9` | `xmm5` |
+| more | on the stack, right to left | `xmm6`, `xmm7`, then stack |
+
+- Integer return values come back in `rax` (and `rdx` for the upper half of a 128-bit value, or the second eightbyte of a small struct).
+- Floating-point return values come back in `xmm0` (and `xmm1`).
+- Small structs (up to 16 bytes) are split into eightbytes and passed in registers when they fit; larger ones go in memory, and a returned large struct is written to a buffer whose address the caller passes as a hidden first argument in `rdi`.
+- For a variadic function such as `printf`, `al` holds an upper bound on the number of vector registers used for arguments.
+
+## Who saves which register
+
+| Preserved by the callee | Not preserved (caller-saved) |
+| --- | --- |
+| `rbx`, `rbp`, `rsp`, `r12`, `r13`, `r14`, `r15` | `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`–`r11`, all `xmm` registers |
+
+A function may change any caller-saved register freely. If it uses a callee-saved register it must restore the old value before returning. This is why a [context switch](/build/create-kernel-threads) only needs to save `rbx`, `rbp`, `r12`–`r15` and `rsp`: the compiler already treats every other register as destroyed by the call into the switch function.
+
+Other rules at every call and return:
+
+- The **direction flag** (`RFLAGS.DF`) must be clear.
+- The x87 control word and the control bits of `MXCSR` are callee-saved.
+
+## The stack
+
+- The stack grows **down**. `call` pushes the 8-byte return address.
+- `rsp` must be a multiple of **16 immediately before `call`**. So at the first instruction of a function, `rsp + 8` is a multiple of 16.
+- Breaking this rule usually works until the compiler uses an aligned SSE instruction such as `movaps`, which then raises `#GP`. When assembly code calls into C (an interrupt stub, a thread entry), align the stack first.
+- The **red zone** is the 128 bytes below `rsp`. Leaf functions may use it without moving `rsp`. An interrupt in the kernel would overwrite it, so kernels are built with `-mno-red-zone`.
+
+A typical frame:
+
+| Address | Contents |
+| --- | --- |
+| `rbp + 16` and up | Stack arguments 7, 8, … |
+| `rbp + 8` | Return address |
+| `rbp` | Saved `rbp` of the caller |
+| below `rbp` | Locals and saved callee-saved registers |
+
+```nasm
+; extern void kmain_c(uint64_t a, uint64_t b);
+; Called from assembly with a misaligned or unknown stack.
+call_c:
+    push rbp
+    mov  rbp, rsp
+    and  rsp, -16          ; align to 16 bytes
+    mov  rdi, 1            ; 1st argument
+    mov  rsi, 2            ; 2nd argument
+    call kmain_c
+    mov  rsp, rbp
+    pop  rbp
+    ret
+```
+
+## Kernel compiler flags that follow from the ABI
+
+| Flag | Why |
+| --- | --- |
+| `-mno-red-zone` | Interrupts would clobber the red zone in ring 0 |
+| `-mgeneral-regs-only` or `-mno-sse -mno-mmx -mno-80387` | The kernel does not save FPU/SSE state on interrupts |
+| `-mcmodel=kernel` | Code and data live in the top 2 GiB (`0xFFFFFFFF80000000` and up), so 32-bit sign-extended addresses work |
+| `-fno-omit-frame-pointer` | Keep `rbp` chains so a panic handler can print a backtrace |
+
+## System call convention (Linux style)
+
+The psABI's kernel interface appendix describes the convention Linux uses with the `syscall` instruction. Hobby kernels often copy it:
+
+| Item | Register |
+| --- | --- |
+| System call number | `rax` |
+| Arguments 1–6 | `rdi`, `rsi`, `rdx`, **`r10`**, `r8`, `r9` |
+| Return value | `rax` (Linux returns `-4095` to `-1` as negative error numbers) |
+| Destroyed by the instruction | `rcx` (return `rip`), `r11` (saved `RFLAGS`) |
+
+`r10` replaces `rcx` because `syscall` overwrites `rcx`. The [build guide](/build/add-system-calls) uses `int 0x80` with its own simpler register choice; either works as long as user programs and the kernel agree.

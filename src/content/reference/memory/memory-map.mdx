@@ -1,0 +1,114 @@
+---
+title: Physical memory maps (E820, UEFI and Limine)
+description: The x86 PC's fixed low-memory regions and the memory type codes reported by BIOS E820, UEFI GetMemoryMap and the Limine memory map feature.
+type: reference
+difficulty: beginner
+category: memory
+order: 2
+estimatedTime: 10
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - physical-memory-manager
+related:
+  - physical-memory-manager
+  - read-the-memory-map
+  - allocate-physical-frames
+  - limine-protocol
+sources:
+  - title: UEFI Specification 2.10, section 7.2 (Memory allocation services, EFI_MEMORY_TYPE)
+    url: https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html
+  - title: ACPI Specification 6.5, chapter 15 (System address map interfaces)
+    url: https://uefi.org/specs/ACPI/6.5/15_System_Address_Map_Interfaces.html
+  - title: The Limine Boot Protocol – Memory map feature
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+  - title: OSDev Wiki – Detecting Memory (x86)
+    url: https://wiki.osdev.org/Detecting_Memory_(x86)
+  - title: OSDev Wiki – Memory Map (x86)
+    url: https://wiki.osdev.org/Memory_Map_(x86)
+---
+
+A kernel must not guess where RAM is. Firmware reports a **memory map**: a list of physical address ranges, each with a type. Your [physical memory manager](/learn/physical-memory-manager) uses only the free ranges. This page lists the type codes each firmware interface uses, so you can read any of them. [Build step 7](/build/read-the-memory-map) prints Limine's map.
+
+## Fixed regions on a PC
+
+Some addresses below 1 MiB have had the same use since the original IBM PC. Firmware memory maps already mark them as reserved, but they explain gaps you will see.
+
+| Physical range | Contents |
+| --- | --- |
+| `0x00000`–`0x003FF` | Real-mode interrupt vector table |
+| `0x00400`–`0x004FF` | BIOS data area |
+| `0x00500`–`0x7FFFF` | Usually free conventional memory (the BIOS boot sector loads at `0x7C00`) |
+| `0x80000`–`0x9FFFF` | Partly used by the extended BIOS data area (EBDA); its start varies |
+| `0xA0000`–`0xBFFFF` | Legacy VGA video memory |
+| `0xC0000`–`0xC7FFF` | Video BIOS ROM (typical) |
+| `0xC8000`–`0xEFFFF` | Option ROMs and other memory-mapped hardware |
+| `0xF0000`–`0xFFFFF` | Motherboard BIOS ROM |
+| `0xFEC00000` | I/O APIC (typical) |
+| `0xFEE00000` | Local APIC (typical) |
+| Just below 4 GiB | Firmware flash, PCI memory-mapped I/O ("PCI hole") |
+
+Some RAM is moved above 4 GiB to make room for the PCI hole, which is why large machines often show a usable region starting at `0x100000000`.
+
+## BIOS E820 types
+
+On BIOS systems, `int 0x15` with `eax = 0xE820` returns 20- or 24-byte entries: 64-bit base, 64-bit length, 32-bit type (and optional 32-bit extended attributes). Multiboot2's memory map tag uses the same type numbers.
+
+| Type | Meaning |
+| --- | --- |
+| 1 | Usable RAM |
+| 2 | Reserved |
+| 3 | ACPI reclaimable (tables; free after reading them) |
+| 4 | ACPI NVS (keep) |
+| 5 | Bad memory |
+| 7 | Persistent memory (ACPI 6) |
+| 8 | Unaccepted memory (ACPI 6.5; must be accepted before use) |
+
+Entries can overlap and are not guaranteed to be sorted. Treat an overlap as the more restrictive type.
+
+## UEFI memory types
+
+`GetMemoryMap()` returns `EFI_MEMORY_DESCRIPTOR` entries: `Type` (u32), `PhysicalStart` (u64), `VirtualStart` (u64), `NumberOfPages` (u64, in 4 KiB pages) and `Attribute` (u64). Always step through the array with the returned **descriptor size**, which may be larger than the structure you compiled.
+
+| Value | Type | Free after `ExitBootServices`? |
+| --- | --- | --- |
+| 0 | `EfiReservedMemoryType` | No |
+| 1 | `EfiLoaderCode` | Yes, once the loader's code is no longer needed |
+| 2 | `EfiLoaderData` | Yes, once you no longer need what the loader put there |
+| 3 | `EfiBootServicesCode` | Yes |
+| 4 | `EfiBootServicesData` | Yes |
+| 5 | `EfiRuntimeServicesCode` | No, if you call runtime services |
+| 6 | `EfiRuntimeServicesData` | No, if you call runtime services |
+| 7 | `EfiConventionalMemory` | Yes: free RAM |
+| 8 | `EfiUnusableMemory` | No: errors detected |
+| 9 | `EfiACPIReclaimMemory` | After reading the ACPI tables |
+| 10 | `EfiACPIMemoryNVS` | No |
+| 11 | `EfiMemoryMappedIO` | No |
+| 12 | `EfiMemoryMappedIOPortSpace` | No |
+| 13 | `EfiPalCode` | No |
+| 14 | `EfiPersistentMemory` | Persistent memory, not ordinary RAM |
+| 15 | `EfiUnacceptedMemoryType` | Must be accepted first (confidential computing) |
+
+## Limine memory map types
+
+| Value | Limine type | Comes from (on UEFI) |
+| --- | --- | --- |
+| 0 | `USABLE` | `EfiConventionalMemory` |
+| 1 | `RESERVED` | Everything else not listed |
+| 2 | `ACPI_RECLAIMABLE` | `EfiACPIReclaimMemory` |
+| 3 | `ACPI_NVS` | `EfiACPIMemoryNVS` |
+| 4 | `BAD_MEMORY` | |
+| 5 | `BOOTLOADER_RECLAIMABLE` | `EfiLoaderCode/Data`, `EfiBootServicesCode/Data` |
+| 6 | `EXECUTABLE_AND_MODULES` | Your kernel and modules |
+| 7 | `FRAMEBUFFER` | The framebuffer |
+| 8 | `RESERVED_MAPPED` | `EfiRuntimeServicesCode/Data` (base revision 5 and later), ACPI and SMBIOS tables |
+
+Limine sorts its map, aligns usable and bootloader-reclaimable entries to 4 KiB and guarantees they do not overlap anything. See the [Limine protocol reference](/reference/limine-protocol).
+
+## Using a map safely
+
+1. Copy the map before you overwrite the memory it lives in.
+2. Round each usable region's start **up** and its end **down** to 4 KiB.
+3. Skip anything below 1 MiB unless you know you need it (for example, an AP start-up trampoline).
+4. Exclude the frames holding your kernel, modules and any bootloader data you still use.
+5. Add reclaimable regions to the free pool only after you have finished with their contents.

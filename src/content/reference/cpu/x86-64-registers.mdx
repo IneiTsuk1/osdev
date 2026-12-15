@@ -1,0 +1,192 @@
+---
+title: x86-64 registers, control registers and MSRs
+description: General-purpose registers, RFLAGS, CR0, CR2, CR3, CR4, EFER and the model-specific registers a kernel touches most.
+type: reference
+difficulty: intermediate
+category: cpu
+order: 1
+estimatedTime: 12
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - cpu-fundamentals
+related:
+  - cpu-fundamentals
+  - gdt-and-tss
+  - user-mode-and-system-calls
+  - build-your-page-tables
+  - add-system-calls
+sources:
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A, chapter 2 (System architecture overview)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – CPU Registers x86-64
+    url: https://wiki.osdev.org/CPU_Registers_x86-64
+  - title: Linux kernel – arch/x86/include/asm/msr-index.h (MSR numbers)
+    url: https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/msr-index.h
+---
+
+This page lists the registers an x86-64 kernel reads and writes, with the bits that matter. For what registers are and why a CPU has them, read the [CPU fundamentals lesson](/learn/cpu-fundamentals).
+
+## General-purpose registers
+
+There are sixteen 64-bit general-purpose registers. Each can also be used at smaller widths.
+
+| 64-bit | Low 32 | Low 16 | Low 8 | Usual role (System V ABI) |
+| --- | --- | --- | --- | --- |
+| `rax` | `eax` | `ax` | `al` | Return value; syscall number |
+| `rbx` | `ebx` | `bx` | `bl` | Callee-saved |
+| `rcx` | `ecx` | `cx` | `cl` | 4th argument; `syscall` puts the return `rip` here |
+| `rdx` | `edx` | `dx` | `dl` | 3rd argument; second return value |
+| `rsi` | `esi` | `si` | `sil` | 2nd argument |
+| `rdi` | `edi` | `di` | `dil` | 1st argument |
+| `rbp` | `ebp` | `bp` | `bpl` | Callee-saved; frame pointer if used |
+| `rsp` | `esp` | `sp` | `spl` | Stack pointer |
+| `r8`–`r15` | `r8d`–`r15d` | `r8w`–`r15w` | `r8b`–`r15b` | `r8`, `r9`: 5th and 6th arguments; `r12`–`r15` callee-saved; `r11` gets `RFLAGS` on `syscall` |
+
+Writing a 32-bit register (for example `mov eax, 1`) **clears the upper 32 bits** of the 64-bit register. Writing an 8-bit or 16-bit register leaves the other bits alone. The full calling convention is on the [System V AMD64 ABI page](/reference/system-v-abi).
+
+Other registers: `rip` (instruction pointer), the segment registers `cs`, `ds`, `es`, `fs`, `gs`, `ss` (see [GDT and TSS layout](/reference/gdt-and-tss-layout)), and the descriptor table registers `GDTR`, `IDTR`, `LDTR` and `TR`.
+
+## RFLAGS
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| 0 | `CF` | Carry |
+| 1 | – | Always 1 |
+| 2 | `PF` | Parity |
+| 4 | `AF` | Auxiliary carry |
+| 6 | `ZF` | Zero |
+| 7 | `SF` | Sign |
+| 8 | `TF` | Trap: single-step, raises `#DB` after each instruction |
+| 9 | `IF` | Interrupt enable: maskable interrupts are taken only when set (`sti` / `cli`) |
+| 10 | `DF` | Direction: string instructions count down when set. The ABI requires it clear at function calls |
+| 11 | `OF` | Overflow |
+| 12–13 | `IOPL` | I/O privilege level: code with CPL ≤ IOPL may use `in`/`out`/`cli`/`sti` |
+| 14 | `NT` | Nested task (legacy task switching) |
+| 16 | `RF` | Resume: suppresses instruction breakpoints for one instruction |
+| 17 | `VM` | Virtual-8086 mode (not available in 64-bit mode) |
+| 18 | `AC` | Alignment check; with `CR4.SMAP`, allows kernel access to user pages (`stac` / `clac`) |
+| 19 | `VIF` | Virtual interrupt flag |
+| 20 | `VIP` | Virtual interrupt pending |
+| 21 | `ID` | Writable only if the CPU supports `cpuid` |
+
+A new user thread usually starts with `RFLAGS = 0x202`: bit 1 (always set) plus `IF`.
+
+## Control registers
+
+### CR0
+
+| Bit | Name | Meaning when set |
+| --- | --- | --- |
+| 0 | `PE` | Protected mode enable |
+| 1 | `MP` | Monitor coprocessor (with `TS`, controls `#NM` on `wait`) |
+| 2 | `EM` | x87 emulation: FPU instructions raise `#NM`. Clear it to use the FPU or SSE |
+| 3 | `TS` | Task switched: the next FPU/SSE instruction raises `#NM` (used for lazy FPU saving) |
+| 4 | `ET` | Extension type; always 1 on modern CPUs |
+| 5 | `NE` | Native x87 error reporting through `#MF` |
+| 16 | `WP` | Write protect: the kernel also obeys read-only pages |
+| 18 | `AM` | Alignment mask: with `RFLAGS.AC`, enables `#AC` in ring 3 |
+| 29 | `NW` | Not write-through |
+| 30 | `CD` | Cache disable |
+| 31 | `PG` | Paging enable |
+
+### CR2 and CR3
+
+- `CR2` holds the virtual address that caused the last **page fault**.
+- `CR3` holds the physical address of the top-level page table (PML4 or PML5) in bits 12 and up. With `CR4.PCIDE` clear, bit 3 is `PWT` and bit 4 is `PCD` for the top-level table. With `CR4.PCIDE` set, bits 11–0 are the process-context identifier, and setting bit 63 on a write keeps the old TLB entries for that PCID. See the [paging reference](/reference/x86-64-paging).
+
+### CR4
+
+| Bit | Name | Meaning when set |
+| --- | --- | --- |
+| 0 | `VME` | Virtual-8086 mode extensions |
+| 1 | `PVI` | Protected-mode virtual interrupts |
+| 2 | `TSD` | `rdtsc` only in ring 0 |
+| 3 | `DE` | Debugging extensions |
+| 4 | `PSE` | Page size extensions (32-bit paging only) |
+| 5 | `PAE` | Physical address extension; required for long mode |
+| 6 | `MCE` | Machine-check exception enable |
+| 7 | `PGE` | Global pages |
+| 8 | `PCE` | `rdpmc` allowed in ring 3 |
+| 9 | `OSFXSR` | OS supports `fxsave`/`fxrstor`; required for SSE |
+| 10 | `OSXMMEXCPT` | OS handles SIMD exceptions (`#XM`) |
+| 11 | `UMIP` | `sgdt`, `sidt`, `sldt`, `smsw`, `str` fault in ring 3 |
+| 12 | `LA57` | 5-level paging |
+| 13 | `VMXE` | Intel VMX enable |
+| 14 | `SMXE` | Safer mode extensions |
+| 16 | `FSGSBASE` | `rdfsbase`, `wrfsbase`, `rdgsbase`, `wrgsbase` instructions |
+| 17 | `PCIDE` | Process-context identifiers |
+| 18 | `OSXSAVE` | `xsave` and `xgetbv`; required for AVX |
+| 20 | `SMEP` | The kernel faults if it executes from a user page |
+| 21 | `SMAP` | The kernel faults if it reads or writes a user page while `RFLAGS.AC` is clear |
+| 22 | `PKE` | Protection keys for user pages |
+| 23 | `CET` | Control-flow enforcement |
+
+To use SSE in your kernel or user programs: clear `CR0.EM`, set `CR0.MP`, set `CR4.OSFXSR` and `CR4.OSXMMEXCPT`. Many kernels are instead built with `-mno-sse -mno-mmx -mno-80387` so the compiler never emits these instructions.
+
+## Model-specific registers (MSRs)
+
+MSRs are read with `rdmsr` and written with `wrmsr`. Both take the MSR number in `ecx` and the value in `edx:eax` (high and low 32 bits), and both only work in ring 0.
+
+```c
+#include <stdint.h>
+
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
+}
+```
+
+| Number | Name | Use |
+| --- | --- | --- |
+| `0x1B` | `IA32_APIC_BASE` | Local APIC base address (bits 12 and up), bit 8 = this is the bootstrap processor, bit 11 = APIC global enable. See [APIC registers](/reference/apic) |
+| `0x174`–`0x176` | `IA32_SYSENTER_CS/ESP/EIP` | Targets for `sysenter` |
+| `0x277` | `IA32_PAT` | Page attribute table: eight memory types selected by the `PAT`, `PCD` and `PWT` page bits |
+| `0x6E0` | `IA32_TSC_DEADLINE` | APIC timer deadline in TSC-deadline mode |
+| `0xC0000080` | `IA32_EFER` | Extended features, below |
+| `0xC0000081` | `STAR` | Segment selectors for `syscall` and `sysret` |
+| `0xC0000082` | `LSTAR` | 64-bit `syscall` entry point |
+| `0xC0000083` | `CSTAR` | Compatibility-mode `syscall` entry (AMD only) |
+| `0xC0000084` | `SFMASK` (`FMASK`) | `RFLAGS` bits to clear on `syscall` |
+| `0xC0000100` | `FS.base` | Base of `fs` in 64-bit mode (often thread-local storage) |
+| `0xC0000101` | `GS.base` | Base of `gs` |
+| `0xC0000102` | `KernelGSbase` | Swapped with `GS.base` by `swapgs` |
+
+### IA32_EFER
+
+| Bit | Name | Meaning when set |
+| --- | --- | --- |
+| 0 | `SCE` | `syscall` / `sysret` enabled |
+| 8 | `LME` | Long mode enable |
+| 10 | `LMA` | Long mode active (read only) |
+| 11 | `NXE` | The `XD`/`NX` page bit is honoured |
+| 12 | `SVME` | AMD SVM enable |
+
+### syscall and sysret
+
+`syscall` (from ring 3) does the following: saves `rip` in `rcx` and `RFLAGS` in `r11`, clears every `RFLAGS` bit that is set in `SFMASK`, loads `CS` from `STAR[47:32]` and `SS` from `STAR[47:32] + 8`, and jumps to `LSTAR`. It does **not** switch stacks: the entry code must do that itself, usually with `swapgs` to reach per-CPU data.
+
+`sysret` (64-bit operand size) returns: `rip` from `rcx`, `RFLAGS` from `r11`, `CS` from `STAR[63:48] + 16` and `SS` from `STAR[63:48] + 8`, both with RPL 3. So the GDT must hold the user data descriptor directly before the user code descriptor. The [system calls lesson](/learn/user-mode-and-system-calls) compares this with `int 0x80`, which the [build guide](/build/add-system-calls) uses.
+
+## Reading CPU features
+
+`cpuid` takes a leaf in `eax` (and sometimes a subleaf in `ecx`) and returns data in `eax`, `ebx`, `ecx`, `edx`. A few bits kernels check often:
+
+| Leaf | Register | Bit | Feature |
+| --- | --- | --- | --- |
+| `1` | `edx` | 9 | On-chip local APIC |
+| `1` | `ecx` | 21 | x2APIC |
+| `1` | `ecx` | 24 | TSC-deadline timer |
+| `7`, subleaf 0 | `ebx` | 7 | SMEP |
+| `7`, subleaf 0 | `ebx` | 20 | SMAP |
+| `7`, subleaf 0 | `ecx` | 16 | 5-level paging (LA57) |
+| `0x80000001` | `edx` | 11 | `syscall` / `sysret` in 64-bit mode |
+| `0x80000001` | `edx` | 20 | NX (execute disable) |
+| `0x80000001` | `edx` | 26 | 1 GiB pages |
+| `0x80000001` | `edx` | 29 | Long mode |
+| `0x80000008` | `eax` | 7–0 / 15–8 | Physical / linear address width in bits |

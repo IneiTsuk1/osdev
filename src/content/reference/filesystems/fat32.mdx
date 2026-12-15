@@ -1,0 +1,202 @@
+---
+title: FAT32 on-disk format
+description: The boot sector and BPB, FSInfo, the file allocation table, directory entries, long file names and the formulas that connect them.
+type: reference
+difficulty: intermediate
+category: filesystems
+order: 2
+estimatedTime: 15
+architecture: generic
+origin: adapted
+prerequisites:
+  - file-systems
+related:
+  - file-systems
+  - read-files-from-a-fat32-disk
+  - add-a-virtual-file-system
+  - partition-tables
+sources:
+  - title: Microsoft, FAT – General Overview of On-Disk Format, version 1.02 (copy hosted by the University of Miami)
+    url: https://www.cs.miami.edu/home/burt/learning/Csc521.071/docs/FatFormat.pdf
+  - title: Linux kernel – include/uapi/linux/msdos_fs.h
+    url: https://github.com/torvalds/linux/blob/master/include/uapi/linux/msdos_fs.h
+  - title: OSDev Wiki – FAT
+    url: https://wiki.osdev.org/FAT
+---
+
+**FAT32** is the simple file system used on USB sticks, SD cards and every UEFI system partition. A volume has four areas: the **reserved sectors** (boot sector, FSInfo, backup), the **FATs** (one or more copies of the cluster chain table), and the **data area** of clusters, which holds both files and directories. The [file systems lesson](/learn/file-systems) explains the idea, and [build step 16](/build/read-files-from-a-fat32-disk) reads files with it.
+
+All multi-byte values are little-endian. Sector offsets below are relative to the start of the partition (or of the disk if there is no partition table).
+
+## Boot sector and BIOS parameter block (sector 0)
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | 3 | Jump instruction | `EB xx 90` or `E9 xx xx` |
+| `0x03` | 8 | OEM name | Informational |
+| `0x0B` | 2 | `BytsPerSec` | 512, 1024, 2048 or 4096 (almost always 512) |
+| `0x0D` | 1 | `SecPerClus` | Power of two, 1 to 128 |
+| `0x0E` | 2 | `RsvdSecCnt` | Reserved sectors before the first FAT (often 32 on FAT32) |
+| `0x10` | 1 | `NumFATs` | Usually 2 |
+| `0x11` | 2 | `RootEntCnt` | 0 on FAT32 (the root is a cluster chain) |
+| `0x13` | 2 | `TotSec16` | 0 on FAT32 |
+| `0x15` | 1 | `Media` | `0xF8` for fixed disks |
+| `0x16` | 2 | `FATSz16` | 0 on FAT32 |
+| `0x18` | 2 | `SecPerTrk` | CHS geometry (ignore) |
+| `0x1A` | 2 | `NumHeads` | CHS geometry (ignore) |
+| `0x1C` | 4 | `HiddSec` | Sectors before this partition |
+| `0x20` | 4 | `TotSec32` | Total sectors in the volume |
+| `0x24` | 4 | `FATSz32` | Sectors per FAT |
+| `0x28` | 2 | `ExtFlags` | Bits 3–0: active FAT if bit 7 is set (mirroring off) |
+| `0x2A` | 2 | `FSVer` | 0 |
+| `0x2C` | 4 | `RootClus` | First cluster of the root directory (usually 2) |
+| `0x30` | 2 | `FSInfo` | Sector number of the FSInfo structure (usually 1) |
+| `0x32` | 2 | `BkBootSec` | Sector of the backup boot sector (usually 6) |
+| `0x34` | 12 | Reserved | |
+| `0x40` | 1 | `DrvNum` | `0x80` for hard disks |
+| `0x41` | 1 | Reserved | |
+| `0x42` | 1 | `BootSig` | `0x29` if the next three fields are present |
+| `0x43` | 4 | `VolID` | Volume serial number |
+| `0x47` | 11 | `VolLab` | Volume label |
+| `0x52` | 8 | `FilSysType` | `"FAT32   "`. Informational only: **do not** use it to detect the FAT type |
+| `0x1FE` | 2 | Signature | `0x55`, `0xAA` |
+
+## FSInfo sector
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| `0x000` | 4 | Lead signature | `0x41615252` |
+| `0x1E4` | 4 | Structure signature | `0x61417272` |
+| `0x1E8` | 4 | Free cluster count | `0xFFFFFFFF` if unknown. A hint only |
+| `0x1EC` | 4 | Next free cluster | Where to start searching. A hint only |
+| `0x1FC` | 4 | Trail signature | `0xAA550000` |
+
+## Layout formulas
+
+```c
+uint32_t fat_start   = RsvdSecCnt;                        /* first sector of FAT #0 */
+uint32_t data_start  = RsvdSecCnt + NumFATs * FATSz32;    /* first sector of cluster 2 */
+uint32_t cluster_lba(uint32_t n) { return data_start + (n - 2) * SecPerClus; }
+uint32_t data_clusters = (TotSec32 - data_start) / SecPerClus;
+```
+
+Cluster numbers start at **2**; entries 0 and 1 of the FAT are reserved.
+
+### Which FAT type is it?
+
+The type depends only on the number of data clusters:
+
+| Data clusters | Type |
+| --- | --- |
+| fewer than 4085 | FAT12 |
+| 4085 to 65524 | FAT16 |
+| 65525 or more | FAT32 |
+
+(FAT12 and FAT16 also keep a fixed-size root directory between the FATs and the data area; FAT32 does not.)
+
+## The file allocation table
+
+The FAT is an array of 32-bit entries, one per cluster. Each entry says what follows that cluster in its chain. Only the **low 28 bits** are the value; keep the top 4 bits unchanged when writing.
+
+| Value (masked with `0x0FFFFFFF`) | Meaning |
+| --- | --- |
+| `0x0000000` | Free cluster |
+| `0x0000002`–`0xFFFFFEF` | Next cluster in the chain |
+| `0xFFFFFF7` | Bad cluster |
+| `0xFFFFFF8`–`0xFFFFFFF` | End of chain (the last cluster of a file) |
+
+```c
+uint32_t fat_next(uint32_t cluster) {
+    uint32_t byte_offset = cluster * 4;
+    uint32_t sector = fat_start + byte_offset / BytsPerSec;
+    uint32_t offset = byte_offset % BytsPerSec;
+    uint8_t buf[512];
+    read_sector(sector, buf);
+    return *(uint32_t *)&buf[offset] & 0x0FFFFFFF;
+}
+```
+
+When writing, update every FAT copy (`NumFATs` of them).
+
+## Directory entries (32 bytes)
+
+A directory is a cluster chain filled with 32-byte entries.
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | 11 | `Name` | 8.3 name, space-padded, upper case, no dot (`"README  TXT"`) |
+| `0x0B` | 1 | `Attr` | Attribute bits, below |
+| `0x0C` | 1 | `NTRes` | Windows uses bits 3 and 4 for lower-case base name and extension |
+| `0x0D` | 1 | `CrtTimeTenth` | Creation time, 0–199 hundredths of a second |
+| `0x0E` | 2 | `CrtTime` | Creation time |
+| `0x10` | 2 | `CrtDate` | Creation date |
+| `0x12` | 2 | `LstAccDate` | Last access date |
+| `0x14` | 2 | `FstClusHI` | High 16 bits of the first cluster |
+| `0x16` | 2 | `WrtTime` | Last write time |
+| `0x18` | 2 | `WrtDate` | Last write date |
+| `0x1A` | 2 | `FstClusLO` | Low 16 bits of the first cluster |
+| `0x1C` | 4 | `FileSize` | Size in bytes (0 for directories) |
+
+First byte of `Name`:
+
+| Value | Meaning |
+| --- | --- |
+| `0x00` | This entry and all following entries are free: stop |
+| `0xE5` | Deleted entry: skip |
+| `0x05` | The name really starts with byte `0xE5` (a Japanese lead byte) |
+| `0x2E` | `.` or `..` entry (every directory except the root starts with these) |
+
+| Attribute bit | Value | Meaning |
+| --- | --- | --- |
+| `READ_ONLY` | `0x01` | |
+| `HIDDEN` | `0x02` | |
+| `SYSTEM` | `0x04` | |
+| `VOLUME_ID` | `0x08` | Volume label entry (root directory only) |
+| `DIRECTORY` | `0x10` | Entry is a subdirectory |
+| `ARCHIVE` | `0x20` | Changed since last backup |
+| `LONG_NAME` | `0x0F` | All four low bits set: a long-name entry |
+
+A `..` entry that points to the root directory stores cluster **0**, not `RootClus`.
+
+### Dates and times
+
+| Field | Bits 15–9 | Bits 8–5 | Bits 4–0 |
+| --- | --- | --- | --- |
+| Date | Year − 1980 | Month (1–12) | Day (1–31) |
+
+| Field | Bits 15–11 | Bits 10–5 | Bits 4–0 |
+| --- | --- | --- | --- |
+| Time | Hours (0–23) | Minutes (0–59) | Seconds ÷ 2 (0–29) |
+
+## Long file names (VFAT)
+
+A long name is stored in extra 32-byte entries **before** the 8.3 entry they belong to, last part first. Each holds 13 UTF-16 characters.
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| `0x00` | 1 | `Ord` | Sequence number 1, 2, …; the last part (stored first) has bit `0x40` set |
+| `0x01` | 10 | `Name1` | Characters 1–5 |
+| `0x0B` | 1 | `Attr` | `0x0F` |
+| `0x0C` | 1 | `Type` | 0 |
+| `0x0D` | 1 | `Chksum` | Checksum of the 8.3 name |
+| `0x0E` | 12 | `Name2` | Characters 6–11 |
+| `0x1A` | 2 | `FstClusLO` | 0 |
+| `0x1C` | 4 | `Name3` | Characters 12–13 |
+
+The name ends with `0x0000`, and unused characters after it are `0xFFFF`. Check that `Chksum` matches the following 8.3 entry; if it does not, the long name is stale and should be ignored.
+
+```c
+uint8_t lfn_checksum(const uint8_t name[11]) {
+    uint8_t sum = 0;
+    for (int i = 0; i < 11; i++)
+        sum = ((sum & 1) ? 0x80 : 0) + (sum >> 1) + name[i];
+    return sum;
+}
+```
+
+## Reading a file, step by step
+
+1. Read sector 0 and check the `0x55AA` signature and `BytsPerSec`.
+2. Compute `fat_start`, `data_start` and the cluster count; check it is FAT32.
+3. Read the root directory chain from `RootClus`; split the path at `/` and find each name.
+4. Take the first cluster from `FstClusHI:FstClusLO`, then follow the FAT chain, reading `SecPerClus` sectors per cluster, until `FileSize` bytes are read.

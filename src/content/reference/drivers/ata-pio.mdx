@@ -1,0 +1,191 @@
+---
+title: ATA PIO registers and commands
+description: Legacy IDE port addresses, task-file registers, status and error bits, IDENTIFY DEVICE, and 28-bit and 48-bit LBA read and write sequences.
+type: reference
+difficulty: intermediate
+category: drivers
+order: 2
+estimatedTime: 14
+architecture: x86
+origin: adapted
+prerequisites:
+  - storage
+related:
+  - storage
+  - read-and-write-the-disk
+  - pci-configuration-space
+  - partition-tables
+sources:
+  - title: T13 – ATA/ATAPI Command Set (ACS) drafts and archive
+    url: https://www.t13.org/
+  - title: Linux kernel – include/linux/ata.h
+    url: https://github.com/torvalds/linux/blob/master/include/linux/ata.h
+  - title: OSDev Wiki – ATA PIO Mode
+    url: https://wiki.osdev.org/ATA_PIO_Mode
+  - title: OSDev Wiki – PCI IDE Controller
+    url: https://wiki.osdev.org/PCI_IDE_Controller
+---
+
+**PIO** (programmed I/O) is the simplest way to use an IDE/ATA disk: the CPU writes the sector address to a few I/O ports, sends a command and copies each sector 16 bits at a time. It is slow and holds the CPU, but needs no DMA setup. QEMU's IDE controller and many emulators support it. The [storage lesson](/learn/storage) introduces disks, and [build step 15](/build/read-and-write-the-disk) uses this page's sequences.
+
+## Ports (compatibility mode)
+
+| Channel | Command block | Control block | IRQ |
+| --- | --- | --- | --- |
+| Primary | `0x1F0`–`0x1F7` | `0x3F6` | 14 |
+| Secondary | `0x170`–`0x177` | `0x376` | 15 |
+
+In PCI native mode the addresses come from the IDE controller's BARs instead; see [PCI configuration space](/reference/pci-configuration-space). Each channel holds up to two drives, called master (device 0) and slave (device 1).
+
+## Command block registers (base + offset)
+
+| Offset | Read | Write | Width |
+| --- | --- | --- | --- |
+| 0 | Data | Data | 16 bits |
+| 1 | Error | Features | 8 |
+| 2 | Sector count | Sector count | 8 |
+| 3 | LBA low (bits 7–0) | LBA low | 8 |
+| 4 | LBA mid (bits 15–8) | LBA mid | 8 |
+| 5 | LBA high (bits 23–16) | LBA high | 8 |
+| 6 | Drive / head | Drive / head | 8 |
+| 7 | Status | Command | 8 |
+
+## Control block register
+
+| Port | Read | Write |
+| --- | --- | --- |
+| `0x3F6` / `0x376` | Alternate status (same as status, but reading it does not acknowledge an interrupt) | Device control |
+
+| Device control bit | Name | Meaning |
+| --- | --- | --- |
+| 1 | `nIEN` | 1 = the drive does not raise interrupts (use when polling) |
+| 2 | `SRST` | Software reset of both drives on the channel: set, wait 5 µs, clear |
+| 7 | `HOB` | Read back the high-order bytes of a 48-bit address |
+
+## Drive / head register
+
+| Bit | Meaning |
+| --- | --- |
+| 7, 5 | Obsolete; set to 1 for compatibility |
+| 6 | `LBA`: 1 = LBA addressing |
+| 4 | `DRV`: 0 = master, 1 = slave |
+| 3–0 | LBA bits 27–24 (28-bit mode only) |
+
+So `0xE0 | ((lba >> 24) & 0x0F)` selects the master in 28-bit LBA mode, and `0xF0 | …` the slave. For 48-bit commands write `0x40` or `0x50`.
+
+## Status register
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| 7 | `BSY` | Busy: no other bit is valid while set |
+| 6 | `DRDY` | Drive ready |
+| 5 | `DF` | Drive fault |
+| 4 | `DSC` / `SRV` | Seek complete (obsolete) |
+| 3 | `DRQ` | Ready to transfer one sector of data |
+| 2 | `CORR` | Corrected data (obsolete) |
+| 1 | `IDX` | Index (obsolete) |
+| 0 | `ERR` | Error: details in the error register |
+
+## Error register
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| 7 | `ICRC` / `BBK` | Interface CRC error (bad block on very old drives) |
+| 6 | `UNC` | Uncorrectable data error |
+| 5 | `MC` | Media changed |
+| 4 | `IDNF` | Sector ID not found (address out of range) |
+| 3 | `MCR` | Media change requested |
+| 2 | `ABRT` | Command aborted (unsupported command or bad parameters) |
+| 1 | `TK0NF` | Track 0 not found |
+| 0 | `AMNF` | Address mark not found |
+
+## Commands
+
+| Code | Command | Notes |
+| --- | --- | --- |
+| `0x20` | READ SECTORS | 28-bit LBA, PIO |
+| `0x24` | READ SECTORS EXT | 48-bit LBA, PIO |
+| `0x30` | WRITE SECTORS | 28-bit LBA, PIO |
+| `0x34` | WRITE SECTORS EXT | 48-bit LBA, PIO |
+| `0xC8` / `0x25` | READ DMA / READ DMA EXT | Bus-master DMA |
+| `0xCA` / `0x35` | WRITE DMA / WRITE DMA EXT | Bus-master DMA |
+| `0xE7` | FLUSH CACHE | Send after writes |
+| `0xEA` | FLUSH CACHE EXT | 48-bit version |
+| `0xEC` | IDENTIFY DEVICE | 512 bytes of drive information |
+| `0xA1` | IDENTIFY PACKET DEVICE | For ATAPI (CD-ROM) drives |
+| `0xA0` | PACKET | Send a SCSI command to an ATAPI drive |
+| `0xEF` | SET FEATURES | |
+
+A sector count of 0 means 256 sectors (28-bit) or 65536 sectors (48-bit).
+
+## Delays
+
+After selecting a drive or sending a command, wait about 400 ns before trusting the status. The usual trick is to read the alternate status port four times and ignore the results.
+
+## IDENTIFY DEVICE
+
+1. Select the drive: write `0xA0` (master) or `0xB0` (slave) to the drive register, then wait 400 ns.
+2. Write 0 to sector count and the three LBA registers.
+3. Write `0xEC` to the command port.
+4. Read status. If it is `0`, no drive is present.
+5. Poll until `BSY` clears. If LBA mid and LBA high are now non-zero, the device is not ATA: `0x14`, `0xEB` means ATAPI, `0x3C`, `0xC3` means SATA in native mode.
+6. Poll until `DRQ` or `ERR` is set. On `DRQ`, read 256 16-bit words from the data port.
+
+Useful words of the result:
+
+| Word | Contents |
+| --- | --- |
+| 10–19 | Serial number (ASCII, bytes swapped in each word) |
+| 23–26 | Firmware revision (ASCII, swapped) |
+| 27–46 | Model number (ASCII, swapped) |
+| 49 | Bit 9: LBA supported |
+| 60–61 | Total sectors addressable with 28-bit LBA |
+| 83 | Bit 10: 48-bit LBA supported |
+| 100–103 | Total sectors with 48-bit LBA |
+| 106 | Physical / logical sector size information |
+| 117–118 | Logical sector size in words, if word 106 says it is not 256 words |
+
+## Reading sectors with 28-bit LBA (polling)
+
+```c
+#define ATA_BASE 0x1F0
+#define ATA_CTRL 0x3F6
+
+static int ata_wait_drq(void) {
+    for (;;) {
+        uint8_t s = inb(ATA_BASE + 7);
+        if (s & 0x80) continue;          /* BSY */
+        if (s & 0x21) return -1;         /* ERR or DF */
+        if (s & 0x08) return 0;          /* DRQ */
+    }
+}
+
+int ata_read28(uint32_t lba, uint8_t count, uint16_t *buf) {
+    while (inb(ATA_BASE + 7) & 0x80) { }
+    outb(ATA_BASE + 6, 0xE0 | ((lba >> 24) & 0x0F));   /* master, LBA */
+    for (int i = 0; i < 4; i++) inb(ATA_CTRL);         /* 400 ns */
+    outb(ATA_BASE + 2, count);
+    outb(ATA_BASE + 3, lba & 0xFF);
+    outb(ATA_BASE + 4, (lba >> 8) & 0xFF);
+    outb(ATA_BASE + 5, (lba >> 16) & 0xFF);
+    outb(ATA_BASE + 7, 0x20);                          /* READ SECTORS */
+    int sectors = count ? count : 256;
+    for (int s = 0; s < sectors; s++) {
+        for (int i = 0; i < 4; i++) inb(ATA_CTRL);
+        if (ata_wait_drq() < 0) return -1;
+        for (int i = 0; i < 256; i++) *buf++ = inw(ATA_BASE);
+    }
+    return 0;
+}
+```
+
+Writing is the same with command `0x30` and `outw` instead of `inw`, followed by FLUSH CACHE (`0xE7`) and a wait for `BSY` to clear.
+
+## 48-bit LBA
+
+Each of the sector count and LBA registers holds two bytes: write the **high** byte first, then the low byte.
+
+1. Drive register: `0x40` (master) or `0x50` (slave).
+2. Sector count high byte, then LBA bits 31–24, 39–32, 47–40 to ports 3, 4, 5.
+3. Sector count low byte, then LBA bits 7–0, 15–8, 23–16 to ports 3, 4, 5.
+4. Command `0x24` (read) or `0x34` (write).

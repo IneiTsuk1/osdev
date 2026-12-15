@@ -1,0 +1,153 @@
+---
+title: 16550 UART serial port
+description: COM port addresses, the eight UART registers, line and modem control bits, baud rate divisors and a polling driver.
+type: reference
+difficulty: beginner
+category: drivers
+order: 5
+estimatedTime: 8
+architecture: x86
+origin: adapted
+prerequisites:
+  - basic-output
+related:
+  - basic-output
+  - print-to-serial
+  - emulators-and-debugging
+sources:
+  - title: National Semiconductor PC16550D UART with FIFOs datasheet (copy hosted by MIT 6.828)
+    url: https://pdos.csail.mit.edu/6.828/2018/readings/hardware/PC16550D.pdf
+  - title: Linux kernel – include/uapi/linux/serial_reg.h
+    url: https://github.com/torvalds/linux/blob/master/include/uapi/linux/serial_reg.h
+  - title: OSDev Wiki – Serial Ports
+    url: https://wiki.osdev.org/Serial_Ports
+---
+
+A **serial port** is the first output device most kernels use: it needs no graphics, and QEMU can send it straight to your terminal with `-serial stdio`. PCs implement it with a UART compatible with the National Semiconductor **16550**. The [basic output lesson](/learn/basic-output) explains why serial output is so useful, and [build step 3](/build/print-to-serial) writes this driver.
+
+## Port addresses
+
+| Port | Base I/O address (usual) | IRQ |
+| --- | --- | --- |
+| COM1 | `0x3F8` | 4 |
+| COM2 | `0x2F8` | 3 |
+| COM3 | `0x3E8` | 4 |
+| COM4 | `0x2E8` | 3 |
+
+COM1 and COM2 are almost always at these addresses; COM3 and COM4 vary. The BIOS data area stores the detected addresses at physical `0x400`.
+
+## Registers (base + offset)
+
+| Offset | DLAB = 0, read | DLAB = 0, write | DLAB = 1 |
+| --- | --- | --- | --- |
+| 0 | Receive buffer (RBR) | Transmit holding (THR) | Divisor latch, low byte |
+| 1 | Interrupt enable (IER) | Interrupt enable (IER) | Divisor latch, high byte |
+| 2 | Interrupt identification (IIR) | FIFO control (FCR) | |
+| 3 | Line control (LCR) | Line control (LCR) | |
+| 4 | Modem control (MCR) | Modem control (MCR) | |
+| 5 | Line status (LSR) | | |
+| 6 | Modem status (MSR) | | |
+| 7 | Scratch | Scratch | |
+
+DLAB is bit 7 of the line control register.
+
+## Bits
+
+### Interrupt enable (IER, offset 1)
+
+| Bit | Interrupt when |
+| --- | --- |
+| 0 | Data received |
+| 1 | Transmit holding register empty |
+| 2 | Receiver line status changes (errors, break) |
+| 3 | Modem status changes |
+
+### FIFO control (FCR, offset 2, write)
+
+| Bits | Meaning |
+| --- | --- |
+| 0 | Enable FIFOs |
+| 1 | Clear receive FIFO |
+| 2 | Clear transmit FIFO |
+| 7–6 | Receive interrupt trigger level: `00` 1 byte, `01` 4, `10` 8, `11` 14 |
+
+### Line control (LCR, offset 3)
+
+| Bits | Meaning |
+| --- | --- |
+| 1–0 | Data bits: `00` 5, `01` 6, `10` 7, `11` 8 |
+| 2 | Stop bits: 0 = 1, 1 = 2 (1.5 for 5-bit data) |
+| 5–3 | Parity: `xx0` none, `001` odd, `011` even, `101` mark, `111` space |
+| 6 | Break |
+| 7 | DLAB: divisor latch access |
+
+`0x03` means 8 data bits, no parity, 1 stop bit ("8N1").
+
+### Modem control (MCR, offset 4)
+
+| Bit | Meaning |
+| --- | --- |
+| 0 | DTR (data terminal ready) |
+| 1 | RTS (request to send) |
+| 2 | OUT1 |
+| 3 | OUT2: on PCs, must be set for the UART's IRQ to reach the interrupt controller |
+| 4 | Loopback: output is fed back to input (for self-tests) |
+
+### Line status (LSR, offset 5)
+
+| Bit | Meaning when set |
+| --- | --- |
+| 0 | Data ready: a byte can be read |
+| 1 | Overrun error |
+| 2 | Parity error |
+| 3 | Framing error |
+| 4 | Break received |
+| 5 | Transmit holding register empty: you may write a byte |
+| 6 | Transmitter fully empty |
+| 7 | Error in the receive FIFO |
+
+## Baud rate divisor
+
+The UART divides 115200 by the divisor:
+
+| Divisor | Baud rate |
+| --- | --- |
+| 1 | 115200 |
+| 2 | 57600 |
+| 3 | 38400 |
+| 6 | 19200 |
+| 12 | 9600 |
+
+QEMU ignores the speed, but real hardware and the other end of the cable must agree.
+
+## Polling driver
+
+```c
+#define COM1 0x3F8
+
+int serial_init(void) {
+    outb(COM1 + 1, 0x00);   /* IER: no interrupts */
+    outb(COM1 + 3, 0x80);   /* LCR: DLAB on */
+    outb(COM1 + 0, 0x03);   /* divisor low: 38400 baud */
+    outb(COM1 + 1, 0x00);   /* divisor high */
+    outb(COM1 + 3, 0x03);   /* LCR: 8N1, DLAB off */
+    outb(COM1 + 2, 0xC7);   /* FCR: enable and clear FIFOs, 14-byte trigger */
+    outb(COM1 + 4, 0x1E);   /* MCR: loopback, OUT1, OUT2, RTS */
+    outb(COM1 + 0, 0xAE);   /* send a test byte */
+    if (inb(COM1 + 0) != 0xAE) return -1;   /* no working UART */
+    outb(COM1 + 4, 0x0F);   /* MCR: normal mode, DTR, RTS, OUT1, OUT2 */
+    return 0;
+}
+
+void serial_putc(char c) {
+    while ((inb(COM1 + 5) & 0x20) == 0) { }  /* wait for THR empty */
+    outb(COM1 + 0, (uint8_t)c);
+}
+
+int serial_getc(void) {
+    if ((inb(COM1 + 5) & 0x01) == 0) return -1;  /* nothing received */
+    return inb(COM1 + 0);
+}
+```
+
+Terminals expect `\r\n` line endings, so send `\r` before each `\n`.

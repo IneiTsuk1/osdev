@@ -1,0 +1,173 @@
+---
+title: PS/2 controller and keyboard scan codes
+description: The 8042 controller's ports, status and configuration bits, controller and keyboard commands, and the scan code set 1 table.
+type: reference
+difficulty: beginner
+category: drivers
+order: 3
+estimatedTime: 12
+architecture: x86
+origin: adapted
+prerequisites:
+  - keyboard
+related:
+  - keyboard
+  - read-the-keyboard
+  - edit-the-command-line
+  - pic-8259
+sources:
+  - title: OSDev Wiki – "8042" PS/2 Controller
+    url: https://wiki.osdev.org/I8042_PS/2_Controller
+  - title: OSDev Wiki – PS/2 Keyboard
+    url: https://wiki.osdev.org/PS/2_Keyboard
+  - title: Andries Brouwer – Keyboard scancodes, ordinary scancodes
+    url: https://aeb.win.tue.nl/linux/kbd/scancodes-1.html
+---
+
+The **PS/2 controller** (historically the Intel 8042) sits between the CPU and the keyboard and mouse. USB keyboards usually appear as PS/2 too, thanks to firmware emulation, and QEMU emulates a real controller. Each key press sends **scan codes** on IRQ 1. The [keyboard lesson](/learn/keyboard) explains scan codes and layouts; [build step 13](/build/read-the-keyboard) writes the driver.
+
+## Ports
+
+| Port | Read | Write |
+| --- | --- | --- |
+| `0x60` | Data from the keyboard, mouse or controller | Data to the keyboard (or a parameter for a controller command) |
+| `0x64` | Status register | Command to the controller |
+
+Before reading `0x60`, wait for status bit 0. Before writing `0x60` or `0x64`, wait for status bit 1 to clear.
+
+## Status register (read `0x64`)
+
+| Bit | Meaning when set |
+| --- | --- |
+| 0 | Output buffer full: a byte is waiting at `0x60` |
+| 1 | Input buffer full: do not write yet |
+| 2 | System flag (set by firmware after POST) |
+| 3 | The last write was a command (to `0x64`) rather than data |
+| 4 | Chipset specific (keyboard lock on old machines) |
+| 5 | Chipset specific: often "byte is from the mouse" (second port) |
+| 6 | Timeout error |
+| 7 | Parity error |
+
+## Controller configuration byte
+
+Read it with command `0x20` (then read `0x60`); write it with command `0x60` (then write the byte to `0x60`).
+
+| Bit | Meaning when set |
+| --- | --- |
+| 0 | First port (keyboard) interrupt, IRQ 1, enabled |
+| 1 | Second port (mouse) interrupt, IRQ 12, enabled |
+| 2 | System flag |
+| 3 | Zero |
+| 4 | First port clock **disabled** |
+| 5 | Second port clock **disabled** |
+| 6 | First port translation: the controller converts set 2 codes to set 1 |
+| 7 | Zero |
+
+## Controller commands (write `0x64`)
+
+| Command | Effect | Response at `0x60` |
+| --- | --- | --- |
+| `0x20` | Read configuration byte | The byte |
+| `0x60` | Write configuration byte (next byte to `0x60`) | None |
+| `0xA7` | Disable second port | None |
+| `0xA8` | Enable second port | None |
+| `0xA9` | Test second port | `0x00` = passed |
+| `0xAA` | Controller self-test (may reset the controller) | `0x55` = passed, `0xFC` = failed |
+| `0xAB` | Test first port | `0x00` = passed |
+| `0xAD` | Disable first port | None |
+| `0xAE` | Enable first port | None |
+| `0xD4` | Send the next byte written to `0x60` to the second port (mouse) | Depends on device |
+| `0xFE` | Pulse the CPU reset line: reboots the machine | None |
+
+## Keyboard commands (write `0x60`)
+
+| Byte | Command | Notes |
+| --- | --- | --- |
+| `0xED` | Set LEDs | Next byte: bit 0 Scroll Lock, bit 1 Num Lock, bit 2 Caps Lock |
+| `0xEE` | Echo | Replies `0xEE` |
+| `0xF0` | Get or set scan code set | Next byte: 0 = get, 1, 2 or 3 = set |
+| `0xF2` | Identify | Replies with 0–2 ID bytes |
+| `0xF3` | Set repeat rate and delay | Next byte holds both |
+| `0xF4` | Enable scanning | |
+| `0xF5` | Disable scanning | |
+| `0xFF` | Reset and self-test | Replies `0xFA`, then `0xAA` on success |
+
+| Reply | Meaning |
+| --- | --- |
+| `0xFA` | ACK: command accepted |
+| `0xFE` | Resend: send the command again |
+| `0xAA` | Self-test passed |
+| `0x00`, `0xFF` | Key detection error or buffer overrun |
+
+## Scan code set 1
+
+With translation on (the default on PCs), the keyboard driver receives **set 1** codes. A key press sends the **make code**; releasing the key sends the **break code**, which is the make code with bit 7 set (`make | 0x80`).
+
+| Code | Key | Code | Key | Code | Key | Code | Key |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `0x01` | Esc | `0x02` | 1 | `0x03` | 2 | `0x04` | 3 |
+| `0x05` | 4 | `0x06` | 5 | `0x07` | 6 | `0x08` | 7 |
+| `0x09` | 8 | `0x0A` | 9 | `0x0B` | 0 | `0x0C` | - |
+| `0x0D` | = | `0x0E` | Backspace | `0x0F` | Tab | `0x10` | Q |
+| `0x11` | W | `0x12` | E | `0x13` | R | `0x14` | T |
+| `0x15` | Y | `0x16` | U | `0x17` | I | `0x18` | O |
+| `0x19` | P | `0x1A` | [ | `0x1B` | ] | `0x1C` | Enter |
+| `0x1D` | Left Ctrl | `0x1E` | A | `0x1F` | S | `0x20` | D |
+| `0x21` | F | `0x22` | G | `0x23` | H | `0x24` | J |
+| `0x25` | K | `0x26` | L | `0x27` | ; | `0x28` | ' |
+| `0x29` | \` | `0x2A` | Left Shift | `0x2B` | \\ | `0x2C` | Z |
+| `0x2D` | X | `0x2E` | C | `0x2F` | V | `0x30` | B |
+| `0x31` | N | `0x32` | M | `0x33` | , | `0x34` | . |
+| `0x35` | / | `0x36` | Right Shift | `0x37` | Keypad * | `0x38` | Left Alt |
+| `0x39` | Space | `0x3A` | Caps Lock | `0x3B` | F1 | `0x3C` | F2 |
+| `0x3D` | F3 | `0x3E` | F4 | `0x3F` | F5 | `0x40` | F6 |
+| `0x41` | F7 | `0x42` | F8 | `0x43` | F9 | `0x44` | F10 |
+| `0x45` | Num Lock | `0x46` | Scroll Lock | `0x47` | Keypad 7 / Home | `0x48` | Keypad 8 / Up |
+| `0x49` | Keypad 9 / PgUp | `0x4A` | Keypad - | `0x4B` | Keypad 4 / Left | `0x4C` | Keypad 5 |
+| `0x4D` | Keypad 6 / Right | `0x4E` | Keypad + | `0x4F` | Keypad 1 / End | `0x50` | Keypad 2 / Down |
+| `0x51` | Keypad 3 / PgDn | `0x52` | Keypad 0 / Ins | `0x53` | Keypad . / Del | `0x56` | Extra key on ISO keyboards (\\ \| on UK) |
+| `0x57` | F11 | `0x58` | F12 | | | | |
+
+Codes are positions, not letters: the key labelled Q on a US keyboard is A on a French one. Map positions to characters with a layout table.
+
+### Extended keys (prefix `0xE0`)
+
+Some keys send `0xE0` first, then a code that overlaps the keypad. Remember the prefix and look the next byte up in a second table.
+
+| Sequence | Key |
+| --- | --- |
+| `0xE0 0x1C` | Keypad Enter |
+| `0xE0 0x1D` | Right Ctrl |
+| `0xE0 0x35` | Keypad / |
+| `0xE0 0x38` | Right Alt (AltGr) |
+| `0xE0 0x47` | Home |
+| `0xE0 0x48` | Up |
+| `0xE0 0x49` | Page Up |
+| `0xE0 0x4B` | Left |
+| `0xE0 0x4D` | Right |
+| `0xE0 0x4F` | End |
+| `0xE0 0x50` | Down |
+| `0xE0 0x51` | Page Down |
+| `0xE0 0x52` | Insert |
+| `0xE0 0x53` | Delete |
+| `0xE0 0x5B` | Left Windows key |
+| `0xE0 0x5C` | Right Windows key |
+| `0xE0 0x5D` | Menu |
+
+Releases add `0x80` to the second byte (for example `0xE0 0xC8` for Up released). Print Screen and Pause send longer sequences; most hobby kernels ignore them.
+
+## IRQ handler outline
+
+```c
+void keyboard_irq(void) {
+    static int extended = 0;
+    uint8_t code = inb(0x60);               /* reading also clears the IRQ in the controller */
+    if (code == 0xE0) { extended = 1; goto done; }
+    int released = code & 0x80;
+    code &= 0x7F;
+    /* look up (extended ? ext_table : table)[code], update Shift/Ctrl/Alt state on make and break */
+    extended = 0;
+done:
+    pic_send_eoi(1);
+}
+```

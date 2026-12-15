@@ -1,0 +1,117 @@
+---
+title: 8259A PIC registers and commands
+description: Ports, the initialisation sequence, IRQ numbers, end of interrupt, masks, IRR and ISR, and spurious IRQs for the two cascaded 8259A PICs.
+type: reference
+difficulty: intermediate
+category: interrupts
+order: 2
+estimatedTime: 8
+architecture: x86
+origin: adapted
+prerequisites:
+  - interrupt-controllers
+related:
+  - interrupt-controllers
+  - handle-hardware-interrupts
+  - idt-and-exceptions
+  - apic
+sources:
+  - title: Intel 8259A Programmable Interrupt Controller datasheet (copy hosted by MIT 6.828)
+    url: https://pdos.csail.mit.edu/6.828/2018/readings/hardware/8259A.pdf
+  - title: OSDev Wiki – 8259 PIC
+    url: https://wiki.osdev.org/8259_PIC
+  - title: Linux kernel – arch/x86/include/asm/i8259.h
+    url: https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/i8259.h
+---
+
+PCs have two **8259A** programmable interrupt controllers: a primary (master) for IRQs 0–7 and a secondary (slave) for IRQs 8–15, chained through IRQ 2. Modern machines emulate them, and most kernels either use them only at first or mask them and switch to the [APIC](/reference/apic). The [interrupt controllers lesson](/learn/interrupt-controllers) explains the history.
+
+## Ports
+
+| Port | PIC | Read | Write |
+| --- | --- | --- | --- |
+| `0x20` | Primary | IRR or ISR (chosen by OCW3) | ICW1, OCW2, OCW3 |
+| `0x21` | Primary | Interrupt mask (IMR) | ICW2–ICW4, then IMR |
+| `0xA0` | Secondary | IRR or ISR | ICW1, OCW2, OCW3 |
+| `0xA1` | Secondary | Interrupt mask (IMR) | ICW2–ICW4, then IMR |
+
+## Standard IRQ lines
+
+| IRQ | Usual device |
+| --- | --- |
+| 0 | PIT channel 0 (system timer) |
+| 1 | PS/2 keyboard |
+| 2 | Cascade from the secondary PIC (never raised itself) |
+| 3 | COM2 / COM4 |
+| 4 | COM1 / COM3 |
+| 5 | LPT2 or sound card |
+| 6 | Floppy controller |
+| 7 | LPT1, or a spurious interrupt from the primary |
+| 8 | CMOS real-time clock |
+| 9 | Free (often ACPI SCI) |
+| 10, 11 | Free (PCI devices) |
+| 12 | PS/2 mouse |
+| 13 | FPU / coprocessor |
+| 14 | Primary ATA channel |
+| 15 | Secondary ATA channel, or a spurious interrupt from the secondary |
+
+## Remapping (initialisation)
+
+At power-on, the BIOS maps IRQs 0–7 to vectors 8–15, which clash with CPU exceptions. Reprogram both PICs before enabling interrupts:
+
+| Step | Primary (`0x20`/`0x21`) | Secondary (`0xA0`/`0xA1`) | Meaning |
+| --- | --- | --- | --- |
+| ICW1 | `0x11` → `0x20` | `0x11` → `0xA0` | Start initialisation (bit 4), ICW4 will follow (bit 0), edge-triggered, cascade mode |
+| ICW2 | `0x20` → `0x21` | `0x28` → `0xA1` | Vector offset: IRQ 0 → 32, IRQ 8 → 40 (must be a multiple of 8) |
+| ICW3 | `0x04` → `0x21` | `0x02` → `0xA1` | Primary: bit mask of the line with a secondary (IRQ 2). Secondary: its cascade identity (2) |
+| ICW4 | `0x01` → `0x21` | `0x01` → `0xA1` | 8086/88 mode |
+| Mask | write `0x21` | write `0xA1` | Restore or set the masks |
+
+```c
+#define PIC1_CMD  0x20
+#define PIC1_DATA 0x21
+#define PIC2_CMD  0xA0
+#define PIC2_DATA 0xA1
+
+void pic_remap(uint8_t offset1, uint8_t offset2) {
+    outb(PIC1_CMD, 0x11);  io_wait();
+    outb(PIC2_CMD, 0x11);  io_wait();
+    outb(PIC1_DATA, offset1); io_wait();
+    outb(PIC2_DATA, offset2); io_wait();
+    outb(PIC1_DATA, 0x04); io_wait();
+    outb(PIC2_DATA, 0x02); io_wait();
+    outb(PIC1_DATA, 0x01); io_wait();
+    outb(PIC2_DATA, 0x01); io_wait();
+    outb(PIC1_DATA, 0xFF);   /* mask everything; unmask lines as drivers start */
+    outb(PIC2_DATA, 0xFF);
+}
+```
+
+`outb`, `inb` and `io_wait` are in the [inline assembly reference](/reference/inline-assembly).
+
+## Masking
+
+Each bit of the IMR masks one line: bit *n* of `0x21` is IRQ *n*, bit *n* of `0xA1` is IRQ *n + 8*. A 1 means masked. To use any secondary IRQ, IRQ 2 must be unmasked on the primary. To disable the PICs completely (when using the APIC), remap them away from the exception vectors, then write `0xFF` to both data ports.
+
+## End of interrupt (EOI)
+
+Send **OCW2 `0x20`** (non-specific EOI) at the end of every IRQ handler:
+
+- IRQ 0–7: write `0x20` to port `0x20`.
+- IRQ 8–15: write `0x20` to port `0xA0` **and** to port `0x20`.
+
+Until the EOI arrives, the PIC will not deliver that IRQ or any of lower priority (IRQ 0 is highest; the secondary's lines all sit at IRQ 2's priority).
+
+## Reading IRR and ISR
+
+| OCW3 written to the command port | Next read of the command port returns |
+| --- | --- |
+| `0x0A` | Interrupt request register (IRR): lines raised but not yet delivered |
+| `0x0B` | In-service register (ISR): lines delivered but not yet acknowledged with EOI |
+
+## Spurious IRQs
+
+If a line drops before the CPU acknowledges it, the PIC reports IRQ 7 (primary) or IRQ 15 (secondary) anyway. To detect this, read the ISR in the IRQ 7 or 15 handler:
+
+- IRQ 7 with ISR bit 7 clear: spurious. Do **not** send an EOI.
+- IRQ 15 with secondary ISR bit 7 clear: spurious. Send an EOI to the **primary** only (it did see a real IRQ 2).

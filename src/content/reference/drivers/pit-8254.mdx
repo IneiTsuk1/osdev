@@ -1,0 +1,113 @@
+---
+title: 8253/8254 programmable interval timer
+description: PIT ports, the mode/command byte, operating modes, divisor arithmetic, reading the counter, and channel 2 with the PC speaker.
+type: reference
+difficulty: beginner
+category: drivers
+order: 4
+estimatedTime: 8
+architecture: x86
+origin: adapted
+prerequisites:
+  - timers
+related:
+  - timers
+  - count-time-with-a-timer
+  - schedule-threads-with-the-timer
+  - apic
+sources:
+  - title: Intel 8254 Programmable Interval Timer datasheet (copy hosted by Stanford CS140)
+    url: https://www.scs.stanford.edu/10wi-cs140/pintos/specs/8254.pdf
+  - title: OSDev Wiki – Programmable Interval Timer
+    url: https://wiki.osdev.org/Programmable_Interval_Timer
+  - title: Linux kernel – include/linux/i8253.h
+    url: https://github.com/torvalds/linux/blob/master/include/linux/i8253.h
+---
+
+The **PIT** has three 16-bit down-counters driven by a fixed clock of about **1.193182 MHz**. Channel 0 is wired to IRQ 0 and is the classic system timer; channel 2 drives the PC speaker. The [timers lesson](/learn/timers) compares the PIT with the APIC timer and HPET, and [build step 12](/build/count-time-with-a-timer) runs it at 100 Hz.
+
+## Ports
+
+| Port | Use |
+| --- | --- |
+| `0x40` | Channel 0 data (IRQ 0) |
+| `0x41` | Channel 1 data (historically DRAM refresh; do not use) |
+| `0x42` | Channel 2 data (PC speaker) |
+| `0x43` | Mode/command register (write only) |
+| `0x61` | Not part of the PIT: bit 0 = channel 2 gate, bit 1 = speaker data enable, bit 5 = channel 2 output (read) |
+
+## Mode/command byte (port `0x43`)
+
+| Bits | Field | Values |
+| --- | --- | --- |
+| 7–6 | Channel | `00` channel 0, `01` channel 1, `10` channel 2, `11` read-back command |
+| 5–4 | Access mode | `00` latch count, `01` low byte only, `10` high byte only, `11` low byte then high byte |
+| 3–1 | Operating mode | Below |
+| 0 | BCD | 0 = binary (use this), 1 = BCD |
+
+| Mode | Name | Typical use |
+| --- | --- | --- |
+| 0 | Interrupt on terminal count | One-shot: output goes high when the count reaches 0 |
+| 1 | Hardware re-triggerable one-shot | Needs a gate input (channel 2 only) |
+| 2 | Rate generator | Periodic IRQs: one short pulse every *divisor* ticks |
+| 3 | Square wave generator | Periodic IRQs or speaker tones |
+| 4 | Software triggered strobe | |
+| 5 | Hardware triggered strobe | |
+
+Mode values 6 and 7 behave as modes 2 and 3.
+
+## Divisor arithmetic
+
+```c
+#define PIT_HZ 1193182u        /* 3.579545 MHz ÷ 3 */
+
+/* Periodic interrupt at `hz` on channel 0, mode 2 (rate generator). */
+void pit_set_frequency(uint32_t hz) {
+    uint32_t divisor = PIT_HZ / hz;           /* 11931 for 100 Hz */
+    if (divisor > 65535) divisor = 0;         /* 0 means 65536 */
+    outb(0x43, 0x34);                         /* channel 0, lo/hi, mode 2, binary */
+    outb(0x40, divisor & 0xFF);
+    outb(0x40, (divisor >> 8) & 0xFF);
+}
+```
+
+| Divisor | Frequency | Period |
+| --- | --- | --- |
+| 0 (= 65536) | about 18.2065 Hz | about 54.9 ms (the BIOS default) |
+| 11931 | about 100.007 Hz | about 10 ms |
+| 1193 | about 1000.15 Hz | about 1 ms |
+
+The real interrupt rate is `1193182 / divisor`, so 100 Hz is never exact; keep time with the actual period if accuracy matters.
+
+## Reading the current count
+
+Latch the count, then read low and high bytes:
+
+```c
+uint16_t pit_read_count(void) {
+    outb(0x43, 0x00);                 /* channel 0, latch command */
+    uint8_t lo = inb(0x40);
+    uint8_t hi = inb(0x40);
+    return (uint16_t)(hi << 8 | lo);
+}
+```
+
+Disable interrupts around the latch and reads, so an IRQ handler cannot use the PIT in between.
+
+## Channel 2 and the speaker
+
+```c
+void speaker_tone(uint32_t hz) {
+    uint32_t divisor = PIT_HZ / hz;
+    outb(0x43, 0xB6);                 /* channel 2, lo/hi, mode 3 */
+    outb(0x42, divisor & 0xFF);
+    outb(0x42, divisor >> 8);
+    outb(0x61, inb(0x61) | 0x03);     /* gate on, speaker on */
+}
+
+void speaker_off(void) {
+    outb(0x61, inb(0x61) & ~0x03);
+}
+```
+
+Channel 2 with the speaker disabled (gate on, bit 1 clear) and mode 0 is a common way to measure a fixed delay when calibrating the [APIC timer](/reference/apic) or the TSC: poll port `0x61` bit 5 until the output goes high.

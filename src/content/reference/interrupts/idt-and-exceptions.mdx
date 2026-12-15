@@ -1,0 +1,156 @@
+---
+title: IDT gates and CPU exceptions
+description: The 64-bit IDT gate format, the exception vector table with error codes, the interrupt stack frame and the selector error code.
+type: reference
+difficulty: intermediate
+category: interrupts
+order: 1
+estimatedTime: 12
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - interrupts-and-exceptions
+related:
+  - interrupts-and-exceptions
+  - catch-cpu-exceptions
+  - handle-hardware-interrupts
+  - gdt-and-tss-layout
+  - x86-64-paging
+sources:
+  - title: Intel SDM Volume 3A, chapter 6 (Interrupt and exception handling)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Interrupt Descriptor Table
+    url: https://wiki.osdev.org/Interrupt_Descriptor_Table
+  - title: OSDev Wiki – Exceptions
+    url: https://wiki.osdev.org/Exceptions
+  - title: Linux kernel – arch/x86/include/asm/trapnr.h
+    url: https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/trapnr.h
+---
+
+The **Interrupt Descriptor Table** (IDT) tells the CPU which handler to run for each of the 256 interrupt vectors. Vectors 0–31 are reserved for CPU exceptions; 32–255 are free for hardware interrupts and software interrupts such as `int 0x80`. See the [interrupts lesson](/learn/interrupts-and-exceptions) for the concepts and [build step 6](/build/catch-cpu-exceptions) for a working table.
+
+## IDTR
+
+`lidt` loads a 10-byte structure: a 2-byte limit (table size − 1, so `4095` for 256 entries) followed by the 8-byte virtual address of the table.
+
+## Gate descriptor (16 bytes)
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 0–1 | Offset 15–0 | Handler address, low bits |
+| 2–3 | Selector | Code segment to run the handler in (the kernel code selector, such as `0x08`) |
+| 4 | IST | Bits 2–0: interrupt stack table index (0 = do not switch via IST); other bits zero |
+| 5 | Type and attributes | Bit 7 `P` present, bits 6–5 `DPL`, bit 4 zero, bits 3–0 gate type |
+| 6–7 | Offset 31–16 | |
+| 8–11 | Offset 63–32 | |
+| 12–15 | Reserved | Zero |
+
+| Gate type | Value | Type byte with P=1 | Behaviour |
+| --- | --- | --- | --- |
+| Interrupt gate | `0xE` | `0x8E` (DPL 0), `0xEE` (DPL 3) | Clears `RFLAGS.IF` on entry |
+| Trap gate | `0xF` | `0x8F`, `0xEF` | Leaves `IF` unchanged |
+
+**DPL** only matters for software interrupts (`int n`, `int3`, `into`): the CPU checks CPL ≤ DPL and raises `#GP` otherwise. So a system call gate such as vector `0x80` needs DPL 3, and hardware interrupts and exceptions can use DPL 0.
+
+```c
+#include <stdint.h>
+
+struct __attribute__((packed)) idt_gate {
+    uint16_t offset_low;
+    uint16_t selector;
+    uint8_t  ist;
+    uint8_t  type_attr;
+    uint16_t offset_mid;
+    uint32_t offset_high;
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct idt_gate) == 16, "IDT gates are 16 bytes");
+
+static void idt_set(struct idt_gate *g, uint64_t handler, uint8_t type_attr, uint8_t ist) {
+    g->offset_low  = handler & 0xFFFF;
+    g->selector    = 0x08;
+    g->ist         = ist & 7;
+    g->type_attr   = type_attr;
+    g->offset_mid  = (handler >> 16) & 0xFFFF;
+    g->offset_high = handler >> 32;
+    g->reserved    = 0;
+}
+```
+
+## Exception vectors
+
+| Vector | Mnemonic | Name | Class | Error code |
+| --- | --- | --- | --- | --- |
+| 0 | `#DE` | Divide error | Fault | No |
+| 1 | `#DB` | Debug | Fault or trap | No |
+| 2 | – | Non-maskable interrupt | Interrupt | No |
+| 3 | `#BP` | Breakpoint (`int3`) | Trap | No |
+| 4 | `#OF` | Overflow (`into`, 32-bit only) | Trap | No |
+| 5 | `#BR` | Bound range exceeded (32-bit only) | Fault | No |
+| 6 | `#UD` | Invalid opcode | Fault | No |
+| 7 | `#NM` | Device not available (FPU) | Fault | No |
+| 8 | `#DF` | Double fault | Abort | Yes (always 0) |
+| 9 | – | Coprocessor segment overrun (legacy, not raised by modern CPUs) | Fault | No |
+| 10 | `#TS` | Invalid TSS | Fault | Yes |
+| 11 | `#NP` | Segment not present | Fault | Yes |
+| 12 | `#SS` | Stack-segment fault | Fault | Yes |
+| 13 | `#GP` | General protection | Fault | Yes |
+| 14 | `#PF` | Page fault | Fault | Yes |
+| 15 | – | Reserved | | |
+| 16 | `#MF` | x87 floating-point error | Fault | No |
+| 17 | `#AC` | Alignment check | Fault | Yes (always 0) |
+| 18 | `#MC` | Machine check | Abort | No |
+| 19 | `#XM` / `#XF` | SIMD floating-point | Fault | No |
+| 20 | `#VE` | Virtualization exception | Fault | No |
+| 21 | `#CP` | Control protection (CET) | Fault | Yes |
+| 22–27 | – | Reserved | | |
+| 28 | `#HV` | Hypervisor injection (AMD) | | No |
+| 29 | `#VC` | VMM communication (AMD SEV-ES) | | Yes |
+| 30 | `#SX` | Security exception (AMD) | | Yes |
+| 31 | – | Reserved | | |
+
+- A **fault** saves the address of the faulting instruction, so returning retries it. A **trap** saves the address of the next instruction. An **abort** may not have a usable return address.
+- If an exception happens while the CPU is delivering another exception, it may become a **double fault**. A fault during double-fault delivery is a **triple fault**, which resets the machine. Give `#DF` its own IST stack so a kernel stack overflow can still be reported.
+- The page fault error code and `CR2` are described in the [paging reference](/reference/x86-64-paging).
+
+## Selector error code
+
+`#TS`, `#NP`, `#SS` and `#GP` push an error code that names a segment selector or IDT entry (or 0 when no selector is involved):
+
+| Bits | Field | Meaning |
+| --- | --- | --- |
+| 0 | `EXT` | The exception was caused by an event external to the program |
+| 1 | `IDT` | The index refers to an IDT gate |
+| 2 | `TI` | When `IDT` is 0: 0 = GDT, 1 = LDT |
+| 15–3 | Index | Selector or vector index |
+
+A `#GP` with error code `0x402` means IDT entry `0x80` (`0x402 >> 3`): typically an `int 0x80` whose gate has DPL 0.
+
+## Interrupt stack frame (64-bit mode)
+
+On every interrupt or exception in 64-bit mode the CPU:
+
+1. Switches stack if the privilege level changes (to `TSS.RSP0`) or if the gate names an IST entry.
+2. Aligns `rsp` down to 16 bytes.
+3. Pushes, in this order: `SS`, `RSP`, `RFLAGS`, `CS`, `RIP`, and then the error code for vectors that have one.
+
+| Offset from `rsp` at handler entry (with error code) | Value |
+| --- | --- |
+| `+0` | Error code |
+| `+8` | `RIP` |
+| `+16` | `CS` |
+| `+24` | `RFLAGS` |
+| `+32` | `RSP` |
+| `+40` | `SS` |
+
+`SS` and `RSP` are pushed even when there is no privilege change. Most kernels push a dummy 0 for vectors without an error code so every handler sees the same layout, then save the general-purpose registers. `iretq` pops `RIP`, `CS`, `RFLAGS`, `RSP` and `SS`; remove the error code with `add rsp, 8` first.
+
+## Vector ranges in practice
+
+| Vectors | Common use |
+| --- | --- |
+| 0–31 | CPU exceptions |
+| 32–47 | Legacy PIC IRQs 0–15 after remapping (see [8259 PIC](/reference/pic-8259)) |
+| 48–254 | I/O APIC, MSI and inter-processor interrupts |
+| `0x80` | System calls with `int` in many hobby kernels |
+| 255 (`0xFF`) | APIC spurious interrupt, by convention |

@@ -1,0 +1,162 @@
+---
+title: GDT, segment descriptors and the 64-bit TSS
+description: Segment selectors, the 8-byte code and data descriptor, the 16-byte TSS descriptor, the 64-bit TSS layout and the instructions that load them.
+type: reference
+difficulty: intermediate
+category: cpu
+order: 2
+estimatedTime: 12
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - gdt-and-tss
+related:
+  - gdt-and-tss
+  - load-your-own-gdt
+  - run-code-in-user-mode
+  - idt-and-exceptions
+sources:
+  - title: Intel SDM Volume 3A, chapter 3 (Protected-mode memory management) and chapter 9 (Task management)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Global Descriptor Table
+    url: https://wiki.osdev.org/Global_Descriptor_Table
+  - title: OSDev Wiki – Task State Segment
+    url: https://wiki.osdev.org/Task_State_Segment
+  - title: OSDev Wiki – Segment Selector
+    url: https://wiki.osdev.org/Segment_Selector
+---
+
+In 64-bit mode segmentation is mostly switched off, but the CPU still needs a **Global Descriptor Table** (GDT) to know which code runs in ring 0 or ring 3, and a **Task State Segment** (TSS) to find a kernel stack when an interrupt arrives from user mode. The [GDT and TSS lesson](/learn/gdt-and-tss) explains why; [build step 5](/build/load-your-own-gdt) loads a working table.
+
+## Segment selectors
+
+A value loaded into `cs`, `ds`, `ss` and the other segment registers is a 16-bit **selector**, not an address.
+
+| Bits | Field | Meaning |
+| --- | --- | --- |
+| 15–3 | Index | Entry number in the table (byte offset ÷ 8) |
+| 2 | `TI` | 0 = GDT, 1 = LDT |
+| 1–0 | `RPL` | Requested privilege level |
+
+So selector `0x08` is GDT entry 1 with RPL 0, and `0x23` is entry 4 (`0x20`) with RPL 3. The privilege the CPU is running at, the **CPL**, is the low two bits of `cs`.
+
+## GDTR
+
+`lgdt` loads the GDT register from a 10-byte structure in memory:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 2 bytes | Limit: size of the table in bytes, minus 1 |
+| 2 | 8 bytes | Linear (virtual) address of the table |
+
+Entry 0 must be the **null descriptor** (all zero). Loading a null selector into `cs` or `ss` in ring 3 faults.
+
+## Code and data descriptors (8 bytes)
+
+| Bits | Field |
+| --- | --- |
+| 15–0 | Limit, bits 15–0 |
+| 39–16 | Base, bits 23–0 |
+| 47–40 | Access byte |
+| 51–48 | Limit, bits 19–16 |
+| 55–52 | Flags |
+| 63–56 | Base, bits 31–24 |
+
+In 64-bit mode the base and limit of `cs`, `ds`, `es` and `ss` are ignored (treated as 0 and no limit). `fs` and `gs` bases come from MSRs instead; see [x86-64 registers](/reference/x86-64-registers).
+
+### Access byte
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| 7 | `P` | Present. Must be 1 for a usable entry |
+| 6–5 | `DPL` | Descriptor privilege level: 0 = kernel, 3 = user |
+| 4 | `S` | 1 = code or data segment, 0 = system segment (TSS, LDT) |
+| 3 | `E` | Executable: 1 = code, 0 = data |
+| 2 | `DC` | Data: grows down. Code: conforming (callable from lower privilege) |
+| 1 | `RW` | Code: readable. Data: writable |
+| 0 | `A` | Accessed; the CPU sets it. Set it yourself to avoid a write to the GDT |
+
+### Flags
+
+| Bit (of the nibble) | Name | Meaning |
+| --- | --- | --- |
+| 3 | `G` | Granularity: limit counts 4 KiB pages instead of bytes |
+| 2 | `DB` | 1 = 32-bit segment. Must be **0** when `L` is set |
+| 1 | `L` | 64-bit code segment |
+| 0 | – | Reserved (available to software) |
+
+### The usual 64-bit table
+
+| Selector | Entry | Value | Access | Flags |
+| --- | --- | --- | --- | --- |
+| `0x00` | Null | `0x0000000000000000` | – | – |
+| `0x08` | Kernel code | `0x00AF9A000000FFFF` | `0x9A`: present, ring 0, code, readable | `0xA`: `G`, `L` |
+| `0x10` | Kernel data | `0x00CF92000000FFFF` | `0x92`: present, ring 0, data, writable | `0xC`: `G`, `DB` |
+| `0x18` | User data | `0x00CFF2000000FFFF` | `0xF2`: as above, ring 3 | `0xC` |
+| `0x20` | User code | `0x00AFFA000000FFFF` | `0xFA`: as above, ring 3 | `0xA` |
+| `0x28` | TSS (16 bytes) | see below | `0x89` | – |
+
+User data comes before user code because `sysret` requires that order. Ring 3 code then uses selectors `0x23` (code) and `0x1B` (data), with RPL 3. This is the layout the [build guide](/build/load-your-own-gdt) uses.
+
+## TSS descriptor (16 bytes)
+
+The TSS descriptor is a system descriptor (`S` = 0) that takes **two** GDT slots.
+
+| Bits | Field |
+| --- | --- |
+| 15–0 | Limit 15–0 (`sizeof(tss) - 1`, so `103` for the basic TSS) |
+| 39–16 | Base 23–0 |
+| 47–40 | Access: `0x89` (present, DPL 0, type 9) |
+| 51–48 | Limit 19–16 |
+| 55–52 | Flags (usually 0) |
+| 63–56 | Base 31–24 |
+| 95–64 | Base 63–32 |
+| 127–96 | Reserved, zero |
+
+| Type | Meaning |
+| --- | --- |
+| `0x2` | LDT |
+| `0x9` | 64-bit TSS, available |
+| `0xB` | 64-bit TSS, busy (set by the CPU after `ltr`) |
+
+`ltr` with the TSS selector (for example `0x28`) loads the task register. It faults if the descriptor is already marked busy, so reloading the same TSS needs the type set back to 9 first.
+
+## 64-bit TSS layout (104 bytes)
+
+| Offset | Size | Field | Use |
+| --- | --- | --- | --- |
+| `0x00` | 4 | Reserved | |
+| `0x04` | 8 | `RSP0` | Stack loaded when an interrupt or call enters ring 0 from a lower privilege |
+| `0x0C` | 8 | `RSP1` | Same for ring 1 (unused by most kernels) |
+| `0x14` | 8 | `RSP2` | Same for ring 2 (unused) |
+| `0x1C` | 8 | Reserved | |
+| `0x24` | 8 | `IST1` | Interrupt stack table entry 1 |
+| `0x2C`–`0x54` | 8 each | `IST2`–`IST7` | Entries 2 to 7 |
+| `0x5C` | 8 | Reserved | |
+| `0x64` | 2 | Reserved | |
+| `0x66` | 2 | I/O map base | Offset of the I/O permission bitmap. Set it to `104` (the TSS size) for no bitmap |
+
+```c
+#include <stdint.h>
+
+struct __attribute__((packed)) tss {
+    uint32_t reserved0;
+    uint64_t rsp[3];
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iopb_offset;
+};
+_Static_assert(sizeof(struct tss) == 104, "TSS must be 104 bytes");
+```
+
+- **RSP0** must be updated on every switch to a user thread, so each thread enters the kernel on its own kernel stack. See [build step 20](/build/run-code-in-user-mode).
+- An **IST** entry is chosen in an IDT gate (bits 0–2 of byte 4). The CPU then always switches to that stack, even when already in ring 0. Use one for double faults and NMIs so a broken kernel stack can still be reported. See the [IDT reference](/reference/idt-and-exceptions).
+
+## Loading the table
+
+1. `lgdt [gdtr]`.
+2. Reload the data segment registers with `mov` (`ds`, `es`, `ss` = kernel data; `fs` and `gs` may be null in 64-bit mode).
+3. Reload `cs` with a far return: push the new selector and a return address, then `lretq` (or `retfq`). `mov` cannot write `cs`.
+4. `ltr` with the TSS selector.

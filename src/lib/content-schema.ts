@@ -19,6 +19,8 @@ const difficulties: Difficulty[] = ['beginner', 'intermediate', 'advanced', 'exp
 const types: ContentType[] = ['tutorial', 'reference', 'guide']
 const architectures: Architecture[] = ['generic', 'x86', 'x86-64', 'arm64', 'riscv']
 const origins: ContentOrigin[] = ['original', 'adapted']
+/** Must match CalloutType in src/components/ui/Callout.tsx. */
+const calloutTypes = ['note', 'tip', 'warning', 'danger', 'remember']
 
 export class ContentError extends Error {}
 
@@ -184,6 +186,8 @@ export function buildIndex(docs: RawDocument[]): ContentEntry[] {
       if (!seen.has(ref)) problems.push(`${e.file}: links to unknown document "${ref}"`)
   }
   for (const d of docs) {
+    for (const m of withoutCode(d.body).matchAll(/<Callout[^>]*\btype="([^"]*)"/g))
+      if (!calloutTypes.includes(m[1])) problems.push(`${d.file}: <Callout type="${m[1]}"> is not one of ${calloutTypes.join(', ')}`)
     for (const ref of bodyLinks(d.body))
       if (!seen.has(ref.slug)) problems.push(`${d.file}: ${ref.where} points to unknown document "${ref.slug}"`)
   }

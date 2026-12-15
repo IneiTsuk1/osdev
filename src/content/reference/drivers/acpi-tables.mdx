@@ -1,0 +1,188 @@
+---
+title: ACPI tables (RSDP, XSDT, MADT, FADT, MCFG)
+description: Finding the RSDP, the common table header and checksum, walking the RSDT or XSDT, and the fields of the MADT, FADT, MCFG and HPET tables a kernel reads first.
+type: reference
+difficulty: advanced
+category: drivers
+order: 7
+estimatedTime: 15
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - interrupt-controllers
+related:
+  - interrupt-controllers
+  - multiprocessing
+  - apic
+  - pci-configuration-space
+  - limine-protocol
+sources:
+  - title: ACPI Specification 6.5, chapter 5 (ACPI software programming model)
+    url: https://uefi.org/specs/ACPI/6.5/05_ACPI_Software_Programming_Model.html
+  - title: Linux kernel – include/acpi/actbl.h and actbl2.h (ACPICA table definitions)
+    url: https://github.com/torvalds/linux/blob/master/include/acpi/actbl2.h
+  - title: OSDev Wiki – RSDP
+    url: https://wiki.osdev.org/RSDP
+  - title: OSDev Wiki – MADT
+    url: https://wiki.osdev.org/MADT
+  - title: OSDev Wiki – FADT
+    url: https://wiki.osdev.org/FADT
+---
+
+**ACPI** tables are how firmware describes the machine: how many CPUs there are, where the interrupt controllers live, how PCI Express configuration space is mapped, and how to reboot or power off. Simple kernels only need to read a few fixed-format tables; the bytecode tables (DSDT, SSDT) need an interpreter such as ACPICA or uACPI. The [interrupt controllers lesson](/learn/interrupt-controllers) and the [multiprocessing lesson](/learn/multiprocessing) show what the tables are used for.
+
+All tables are little-endian and found by **physical** address. Map them (or use the bootloader's direct map) before reading.
+
+## Finding the RSDP
+
+- **Limine:** the [RSDP feature](/reference/limine-protocol) gives its address.
+- **UEFI:** the configuration table entry with the ACPI 2.0 GUID `8868E871-E4F1-11D3-BC22-0080C73C8881`.
+- **BIOS:** search on 16-byte boundaries for the signature `"RSD PTR "` in the first 1 KiB of the EBDA and in `0xE0000`–`0xFFFFF`.
+
+### RSDP structure
+
+| Offset | Size | Field | Notes |
+| --- | --- | --- | --- |
+| 0 | 8 | Signature | `"RSD PTR "` (with the trailing space) |
+| 8 | 1 | Checksum | Bytes 0–19 sum to 0 |
+| 9 | 6 | OEM ID | |
+| 15 | 1 | Revision | 0 = ACPI 1.0 (only the first 20 bytes exist), 2 = ACPI 2.0 and later |
+| 16 | 4 | RSDT address | 32-bit physical |
+| 20 | 4 | Length | Whole structure (36) — revision 2 and later |
+| 24 | 8 | XSDT address | 64-bit physical — revision 2 and later |
+| 32 | 1 | Extended checksum | All 36 bytes sum to 0 |
+| 33 | 3 | Reserved | |
+
+Use the XSDT when revision ≥ 2 and its address is not 0; otherwise use the RSDT.
+
+## Common table header (36 bytes)
+
+Every other table starts with this header:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | Signature, such as `"APIC"` |
+| 4 | 4 | Length of the whole table, header included |
+| 8 | 1 | Revision |
+| 9 | 1 | Checksum: all `Length` bytes sum to 0 (mod 256) |
+| 10 | 6 | OEM ID |
+| 16 | 8 | OEM table ID |
+| 24 | 4 | OEM revision |
+| 28 | 4 | Creator ID |
+| 32 | 4 | Creator revision |
+
+```c
+#include <stdint.h>
+#include <stddef.h>
+
+struct __attribute__((packed)) sdt_header {
+    char     signature[4];
+    uint32_t length;
+    uint8_t  revision, checksum;
+    char     oem_id[6], oem_table_id[8];
+    uint32_t oem_revision, creator_id, creator_revision;
+};
+
+static int acpi_checksum_ok(const void *table, size_t length) {
+    uint8_t sum = 0;
+    for (size_t i = 0; i < length; i++) sum += ((const uint8_t *)table)[i];
+    return sum == 0;
+}
+```
+
+## RSDT and XSDT
+
+After the header comes an array of physical addresses of the other tables: 32-bit entries in the RSDT, 64-bit in the XSDT. Number of entries = `(length − 36) / 4` or `/ 8`. XSDT entries are only 4-byte aligned, so read them with `memcpy` or a packed struct.
+
+| Signature | Table | Use |
+| --- | --- | --- |
+| `APIC` | MADT | CPUs, I/O APICs, interrupt overrides |
+| `FACP` | FADT | Power management registers, DSDT address, boot flags |
+| `MCFG` | MCFG | PCI Express configuration space (ECAM) |
+| `HPET` | HPET | High precision event timer |
+| `DSDT`, `SSDT` | Differentiated / secondary description | AML bytecode (needs an interpreter) |
+| `FACS` | FACS | Firmware control (found from the FADT, not the XSDT) |
+| `SRAT`, `SLIT` | Resource affinity / locality | NUMA topology |
+| `DMAR` / `IVRS` | | Intel VT-d / AMD IOMMU |
+| `BGRT` | Boot graphics resource | Boot logo |
+
+## MADT (signature `APIC`)
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 36 | 4 | Local APIC physical address (usually `0xFEE00000`) |
+| 40 | 4 | Flags: bit 0 = the machine also has dual 8259 PICs (mask them when using the APIC) |
+| 44 | … | Variable-length entries until `length` |
+
+Each entry starts with a 1-byte **type** and a 1-byte **length**; always skip by `length`.
+
+| Type | Entry | Fields after type and length |
+| --- | --- | --- |
+| 0 | Processor local APIC | `u8` ACPI processor UID, `u8` APIC ID, `u32` flags (bit 0 enabled, bit 1 online capable) |
+| 1 | I/O APIC | `u8` I/O APIC ID, `u8` reserved, `u32` physical address, `u32` global system interrupt base |
+| 2 | Interrupt source override | `u8` bus (0 = ISA), `u8` source IRQ, `u32` global system interrupt, `u16` flags |
+| 3 | NMI source | `u16` flags, `u32` global system interrupt |
+| 4 | Local APIC NMI | `u8` ACPI processor UID (`0xFF` = all), `u16` flags, `u8` LINT number (0 or 1) |
+| 5 | Local APIC address override | `u16` reserved, `u64` 64-bit local APIC address |
+| 9 | Processor local x2APIC | `u16` reserved, `u32` x2APIC ID, `u32` flags, `u32` ACPI processor UID |
+| 10 | Local x2APIC NMI | `u16` flags, `u32` ACPI processor UID, `u8` LINT number, 3 reserved |
+
+A CPU can be started if flag bit 0 (enabled) is set, or bit 1 (online capable) is set.
+
+### MPS INTI flags (types 2, 3, 4 and 10)
+
+| Bits | Field | Values |
+| --- | --- | --- |
+| 1–0 | Polarity | `00` bus default, `01` active high, `11` active low |
+| 3–2 | Trigger mode | `00` bus default, `01` edge, `11` level |
+
+For ISA, "bus default" means active high and edge triggered. Program the [I/O APIC](/reference/apic) redirection entry for each ISA IRQ from these overrides. On QEMU and most PCs, IRQ 0 (the PIT) is overridden to global interrupt 2.
+
+## FADT (signature `FACP`) — selected fields
+
+| Offset | Size | Field | Use |
+| --- | --- | --- | --- |
+| 36 | 4 | `FIRMWARE_CTRL` | 32-bit FACS address |
+| 40 | 4 | `DSDT` | 32-bit DSDT address |
+| 46 | 2 | `SCI_INT` | Interrupt used for ACPI events |
+| 48 | 4 | `SMI_CMD` | I/O port to write `ACPI_ENABLE` to, if ACPI is not yet enabled |
+| 52 | 1 | `ACPI_ENABLE` | |
+| 64 | 4 | `PM1a_CNT_BLK` | Power management control port (used to enter sleep states) |
+| 76 | 4 | `PM_TMR_BLK` | Port of the 3.579545 MHz ACPI power management timer |
+| 108 | 1 | `CENTURY` | CMOS index of the century register, 0 if none (see [CMOS RTC](/reference/cmos-rtc)) |
+| 109 | 2 | `IAPC_BOOT_ARCH` | Bit 0: legacy devices. Bit 1: 8042 [PS/2 controller](/reference/ps2-keyboard) present. Bit 2: do not probe VGA. Bit 5: no CMOS RTC |
+| 112 | 4 | `Flags` | Bit 10: `RESET_REG` supported |
+| 116 | 12 | `RESET_REG` | Generic address of the reset register |
+| 128 | 1 | `RESET_VALUE` | Write this value to `RESET_REG` to reboot |
+| 140 | 8 | `X_DSDT` | 64-bit DSDT address (prefer it when non-zero) |
+
+A generic address structure (12 bytes) is: `u8` address space (0 = memory, 1 = I/O port, 2 = PCI configuration), `u8` register width in bits, `u8` bit offset, `u8` access size, `u64` address.
+
+Powering off (entering sleep state S5) needs the `\_S5` package from the DSDT, which is AML: either use an AML interpreter or, on QEMU only, write `0x2000` to port `0x604`.
+
+## MCFG
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 36 | 8 | Reserved |
+| 44 | 16 each | Allocation entries until `length` |
+
+| Entry offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | ECAM base address |
+| 8 | 2 | PCI segment group |
+| 10 | 1 | Start bus number |
+| 11 | 1 | End bus number |
+| 12 | 4 | Reserved |
+
+The configuration space of bus *b*, device *d*, function *f* starts at `base + ((b − start) << 20) + (d << 15) + (f << 12)`. See [PCI configuration space](/reference/pci-configuration-space).
+
+## HPET
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 36 | 4 | Event timer block ID (vendor, number of comparators, counter size) |
+| 40 | 12 | Base address (generic address structure; memory space) |
+| 52 | 1 | HPET number |
+| 53 | 2 | Minimum clock tick in periodic mode |
+| 55 | 1 | Page protection and OEM attributes |

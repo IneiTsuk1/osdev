@@ -1,0 +1,179 @@
+---
+title: Local APIC and I/O APIC registers
+description: Local APIC register offsets, the spurious vector, LVT entries, the APIC timer, inter-processor interrupts and I/O APIC redirection entries.
+type: reference
+difficulty: advanced
+category: interrupts
+order: 3
+estimatedTime: 15
+architecture: x86-64
+origin: adapted
+prerequisites:
+  - interrupt-controllers
+related:
+  - interrupt-controllers
+  - multiprocessing
+  - handle-hardware-interrupts
+  - acpi-tables
+  - pic-8259
+sources:
+  - title: Intel SDM Volume 3A, chapter 11 (Advanced programmable interrupt controller)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: Intel 82093AA I/O APIC datasheet (copy hosted by MIT 6.828)
+    url: https://pdos.csail.mit.edu/6.828/2018/readings/ia32/ioapic.pdf
+  - title: OSDev Wiki – APIC
+    url: https://wiki.osdev.org/APIC
+  - title: OSDev Wiki – IOAPIC
+    url: https://wiki.osdev.org/IOAPIC
+  - title: Linux kernel – arch/x86/include/asm/apicdef.h
+    url: https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/apicdef.h
+---
+
+Every CPU core has a **local APIC** that receives interrupts, runs a timer and sends inter-processor interrupts (IPIs). One or more **I/O APICs** route device interrupt lines to local APICs. Together they replace the [8259 PIC](/reference/pic-8259) on multi-core machines. Find the I/O APICs and any IRQ overrides in the [ACPI MADT](/reference/acpi-tables). The [interrupt controllers lesson](/learn/interrupt-controllers) explains the design.
+
+## Finding and enabling the local APIC
+
+- `cpuid` leaf 1, `edx` bit 9: an APIC is present.
+- MSR `IA32_APIC_BASE` (`0x1B`): bits 12 and up hold the physical base (normally `0xFEE00000`), bit 11 enables the APIC, bit 8 is set on the bootstrap processor.
+- Map the 4 KiB register page **uncached** (set `PCD` in the page table entry) and access each register with an aligned **32-bit** read or write.
+- Software-enable the APIC by setting bit 8 of the spurious interrupt vector register.
+
+In x2APIC mode (enabled with bit 10 of `IA32_APIC_BASE`) the same registers are MSRs at `0x800 + offset / 16` instead of memory.
+
+## Local APIC registers (offset from the base)
+
+| Offset | Register | Access |
+| --- | --- | --- |
+| `0x020` | Local APIC ID (bits 31–24 in xAPIC mode) | R/W |
+| `0x030` | Version: bits 7–0 version, bits 23–16 highest LVT entry index | R |
+| `0x080` | Task priority (TPR) | R/W |
+| `0x0A0` | Processor priority (PPR) | R |
+| `0x0B0` | End of interrupt (EOI) | W |
+| `0x0D0` | Logical destination | R/W |
+| `0x0E0` | Destination format | R/W |
+| `0x0F0` | Spurious interrupt vector (SVR) | R/W |
+| `0x100`–`0x170` | In-service register (ISR), 256 bits | R |
+| `0x180`–`0x1F0` | Trigger mode register (TMR) | R |
+| `0x200`–`0x270` | Interrupt request register (IRR) | R |
+| `0x280` | Error status | R/W |
+| `0x2F0` | LVT corrected machine check (CMCI) | R/W |
+| `0x300` | Interrupt command, low 32 bits (ICR) | R/W |
+| `0x310` | Interrupt command, high 32 bits (destination) | R/W |
+| `0x320` | LVT timer | R/W |
+| `0x330` | LVT thermal sensor | R/W |
+| `0x340` | LVT performance counter | R/W |
+| `0x350` | LVT LINT0 | R/W |
+| `0x360` | LVT LINT1 | R/W |
+| `0x370` | LVT error | R/W |
+| `0x380` | Timer initial count | R/W |
+| `0x390` | Timer current count | R |
+| `0x3E0` | Timer divide configuration | R/W |
+
+The 256-bit ISR, TMR and IRR are each eight 32-bit registers, 16 bytes apart.
+
+### Spurious interrupt vector register (`0x0F0`)
+
+| Bits | Meaning |
+| --- | --- |
+| 7–0 | Vector used for spurious interrupts (commonly `0xFF`) |
+| 8 | APIC software enable |
+| 12 | EOI broadcast suppression (if supported) |
+
+A spurious interrupt needs no EOI.
+
+### EOI
+
+Write **0** to the EOI register (`0x0B0`) at the end of every handler for an interrupt delivered by the local APIC (except spurious and NMI).
+
+## Local vector table (LVT) entries
+
+| Bits | Field | Meaning |
+| --- | --- | --- |
+| 7–0 | Vector | IDT vector to raise |
+| 10–8 | Delivery mode | `000` fixed, `010` SMI, `100` NMI, `101` INIT, `111` ExtINT (not for the timer) |
+| 12 | Delivery status | 1 = send pending (read only) |
+| 13 | Polarity | LINT0/LINT1 only: 0 = active high, 1 = active low |
+| 14 | Remote IRR | LINT0/LINT1 only (read only) |
+| 15 | Trigger mode | LINT0/LINT1 only: 0 = edge, 1 = level |
+| 16 | Mask | 1 = masked |
+| 18–17 | Timer mode | Timer only: `00` one-shot, `01` periodic, `10` TSC-deadline |
+
+On PCs LINT0 is usually wired to the legacy PIC (ExtINT) and LINT1 to NMI. That is how [build step 11](/build/handle-hardware-interrupts) receives PIC interrupts through the local APIC.
+
+## APIC timer
+
+1. Write the divide configuration (`0x3E0`).
+2. Write the LVT timer entry (`0x320`): vector, mode, mask clear.
+3. Write the initial count (`0x380`). This starts the timer.
+
+| Divide value | Divides the bus clock by |
+| --- | --- |
+| `0xB` | 1 |
+| `0x0` | 2 |
+| `0x1` | 4 |
+| `0x2` | 8 |
+| `0x3` | 16 |
+| `0x8` | 32 |
+| `0x9` | 64 |
+| `0xA` | 128 |
+
+The timer frequency differs between machines, so calibrate it once against a known clock such as the [PIT](/reference/pit-8254) or the HPET: start the APIC timer with a large count, wait a known time, and read the current count (`0x390`).
+
+## Inter-processor interrupts (ICR)
+
+Write the high half (`0x310`) first, then the low half (`0x300`); the write to the low half sends the IPI.
+
+| Bits (low half) | Field | Values |
+| --- | --- | --- |
+| 7–0 | Vector | For fixed IPIs; for startup IPIs, the start page (`vector × 0x1000` is the real-mode start address) |
+| 10–8 | Delivery mode | `000` fixed, `001` lowest priority, `010` SMI, `100` NMI, `101` INIT, `110` start-up (SIPI) |
+| 11 | Destination mode | 0 = physical, 1 = logical |
+| 12 | Delivery status | 1 = previous IPI still being sent (wait for 0) |
+| 14 | Level | 1 = assert (0 only for INIT level de-assert) |
+| 15 | Trigger mode | 0 = edge, 1 = level |
+| 19–18 | Destination shorthand | `00` use the destination field, `01` self, `10` all including self, `11` all excluding self |
+
+High half bits 31–24: destination APIC ID (xAPIC mode).
+
+To start another core without a bootloader's help: send INIT, wait 10 ms, then send a start-up IPI (and a second if the core did not respond). Limine's MP feature does this for you.
+
+## I/O APIC
+
+Each I/O APIC has two memory-mapped registers at the address given in the MADT (often `0xFEC00000`):
+
+| Offset | Register |
+| --- | --- |
+| `0x00` | `IOREGSEL`: write the index of the register to access |
+| `0x10` | `IOWIN`: read or write the selected register |
+
+| Index | Register | Contents |
+| --- | --- | --- |
+| `0x00` | `IOAPICID` | Bits 27–24: I/O APIC ID |
+| `0x01` | `IOAPICVER` | Bits 7–0: version. Bits 23–16: **maximum redirection entry** (number of inputs − 1) |
+| `0x02` | `IOAPICARB` | Arbitration ID |
+| `0x10 + 2n`, `0x11 + 2n` | Redirection entry *n* | Low and high 32 bits |
+
+```c
+static volatile uint32_t *ioapic;   /* mapped uncached */
+
+static uint32_t ioapic_read(uint8_t reg)              { ioapic[0] = reg; return ioapic[4]; }
+static void     ioapic_write(uint8_t reg, uint32_t v) { ioapic[0] = reg; ioapic[4] = v; }
+```
+
+(`ioapic[4]` is offset `0x10` because the pointer counts 32-bit words.)
+
+### Redirection entry (64 bits)
+
+| Bits | Field | Meaning |
+| --- | --- | --- |
+| 7–0 | Vector | IDT vector |
+| 10–8 | Delivery mode | `000` fixed, `001` lowest priority, `010` SMI, `100` NMI, `101` INIT, `111` ExtINT |
+| 11 | Destination mode | 0 = physical (APIC ID), 1 = logical |
+| 12 | Delivery status | Read only |
+| 13 | Polarity | 0 = active high, 1 = active low |
+| 14 | Remote IRR | Read only, level-triggered only |
+| 15 | Trigger mode | 0 = edge, 1 = level |
+| 16 | Mask | 1 = masked |
+| 63–56 | Destination | APIC ID (physical mode) |
+
+ISA IRQs are edge-triggered and active high, and normally map to the I/O APIC input with the same number, **unless** the MADT has an interrupt source override. On most PCs the PIT's IRQ 0 is overridden to input 2. PCI interrupts are level-triggered and active low.
