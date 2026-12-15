@@ -93,6 +93,8 @@ export interface BuildPart {
   summary: string
   /** What the reader's OS can do at the end of the part. */
   result: string
+  /** An optional add-on, listed under "Extra features" after the main parts. */
+  extra?: boolean
 }
 
 /** Parts of the "Build your own OS" guide. A build step's `category` must be one of these ids. */
@@ -145,4 +147,17 @@ export const buildParts: BuildPart[] = [
     summary: 'A virtual file system, a second disk formatted with ext2, writing files, and file system calls for programs.',
     result: 'Your kernel reads and writes a real ext2 disk, and programs can open, read and write files.',
   },
+  {
+    id: 'better-terminal',
+    title: 'A better terminal',
+    summary: 'A line editor with history and Tab completion, a working directory, everyday file and text commands, and a small shell language with pipes and redirection.',
+    result: 'Your shell feels like a real terminal: cd, ls -l, cp, mv, find, grep, &&, |, > and wildcards all work.',
+    extra: true,
+  },
 ]
+
+/** "Part 3" for a main part, "Extra 1" for an extra one. */
+export function buildPartLabel(part: BuildPart): string {
+  const same = buildParts.filter((p) => !!p.extra === !!part.extra)
+  return `${part.extra ? 'Extra' : 'Part'} ${same.indexOf(part) + 1}`
+}

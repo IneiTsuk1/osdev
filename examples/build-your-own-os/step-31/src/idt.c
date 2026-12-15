@@ -1,0 +1,129 @@
+#include <stdint.h>
+#include "idt.h"
+#include "gdt.h"
+#include "print.h"
+#include "irq.h"
+#include "thread.h"
+#include "syscall.h"
+
+/* One IDT entry: where a handler is and how to call it. 16 bytes. */
+struct __attribute__((packed)) idt_entry {
+    uint16_t offset_low;     /* handler address, bits 0-15                    */
+    uint16_t selector;       /* code segment to run it in                     */
+    uint8_t  ist;            /* interrupt stack table slot, 0 = don't switch  */
+    uint8_t  type_attr;      /* present, privilege level and gate type        */
+    uint16_t offset_mid;     /* bits 16-31                                    */
+    uint32_t offset_high;    /* bits 32-63                                    */
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct idt_entry) == 16, "IDT entries are 16 bytes");
+
+struct __attribute__((packed)) idt_pointer {
+    uint16_t limit;
+    uint64_t base;
+};
+
+#define INTERRUPT_GATE 0x8E  /* present, ring 0, interrupts off in the handler */
+#define SYSCALL_GATE   0xEE  /* the same, but user mode (ring 3) may use int on it */
+
+static struct idt_entry idt[256];
+
+/* The 48 stub addresses from interrupts.asm. */
+extern uint64_t interrupt_stubs[48];
+extern char stub_128[];          /* the system call entry */
+
+/* A separate stack for double faults, in case the normal stack is broken. */
+static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
+
+static const char *exception_names[32] = {
+    "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
+    "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
+    "Double fault", "Coprocessor segment overrun", "Invalid TSS", "Segment not present",
+    "Stack-segment fault", "General protection fault", "Page fault", "Reserved",
+    "x87 floating-point error", "Alignment check", "Machine check", "SIMD floating-point error",
+    "Virtualization exception", "Control protection exception", "Reserved", "Reserved",
+    "Reserved", "Reserved", "Reserved", "Reserved",
+    "Hypervisor injection exception", "VMM communication exception", "Security exception", "Reserved",
+};
+
+static void idt_set(int vector, uint64_t handler, uint8_t ist, uint8_t type) {
+    idt[vector] = (struct idt_entry){
+        .offset_low  = handler & 0xFFFF,
+        .selector    = KERNEL_CODE,
+        .ist         = ist,
+        .type_attr   = type,
+        .offset_mid  = (handler >> 16) & 0xFFFF,
+        .offset_high = handler >> 32,
+        .reserved    = 0,
+    };
+}
+
+void idt_init(void) {
+    tss_set_ist(1, (uint64_t)double_fault_stack + sizeof(double_fault_stack));
+
+    for (int vector = 0; vector < 48; vector++) {
+        uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
+        idt_set(vector, interrupt_stubs[vector], ist, INTERRUPT_GATE);
+    }
+    idt_set(0x80, (uint64_t)stub_128, 0, SYSCALL_GATE);   /* system calls */
+
+    struct idt_pointer pointer = { sizeof(idt) - 1, (uint64_t)idt };
+    __asm__ volatile ("lidt %0" : : "m"(pointer));
+}
+
+static void halt_forever(void) {
+    for (;;) {
+        __asm__ volatile ("cli; hlt");
+    }
+}
+
+/* Called by common_stub in interrupts.asm for every interrupt. */
+void interrupt_dispatch(struct interrupt_frame *frame) {
+    /* Vectors 32-47 are hardware interrupts, not errors. */
+    if (frame->vector >= 32 && frame->vector < 48) {
+        irq_dispatch(frame->vector - 32);
+        thread_preempt();       /* time slice used up? run another thread */
+        return;
+    }
+
+    /* int 0x80: a user program asking the kernel for something. */
+    if (frame->vector == 0x80) {
+        syscall_dispatch(frame);
+        return;
+    }
+
+    /* An exception in user mode is the program's fault, not the kernel's:
+       report it and end that thread, but keep the kernel running. */
+    if ((frame->cs & 3) == 3) {
+        kprintf("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
+                thread_current()->id, exception_names[frame->vector],
+                (void *)frame->rip, frame->error_code);
+        if (frame->vector == 14) {
+            uint64_t cr2;
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+            kprintf("[user] it touched %p\n", (void *)cr2);
+        }
+        kprintf("[user] ending the thread.\n");
+        thread_exit();
+    }
+
+    /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */
+    if (frame->vector == 3) {
+        kprintf("Breakpoint at %p, continuing.\n", (void *)frame->rip);
+        return;
+    }
+
+    kprintf("\n*** KERNEL PANIC: %s (vector %lu) ***\n",
+            exception_names[frame->vector], frame->vector);
+    kprintf("Error code: 0x%lx\n", frame->error_code);
+    if (frame->vector == 14) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        kprintf("Bad address (CR2): %p\n", (void *)cr2);
+    }
+    kprintf("RIP=%p  RSP=%p  RFLAGS=0x%lx\n", (void *)frame->rip, (void *)frame->rsp, frame->rflags);
+    kprintf("RAX=%016lx RBX=%016lx RCX=%016lx RDX=%016lx\n", frame->rax, frame->rbx, frame->rcx, frame->rdx);
+    kprintf("RSI=%016lx RDI=%016lx RBP=%016lx\n", frame->rsi, frame->rdi, frame->rbp);
+    kprintf("System halted.\n");
+    halt_forever();
+}

@@ -2,7 +2,7 @@ import { CheckCircle2, ChevronRight, Circle } from 'lucide-react'
 import { useState } from 'react'
 import { NavLink, useLocation } from 'react-router'
 import { useProgress } from '@/app/providers/ProgressProvider'
-import { buildParts, referenceCategories, stages } from '@/config/curriculum'
+import { buildPartLabel, buildParts, referenceCategories, stages } from '@/config/curriculum'
 import { hrefFor, lessonsInStage, referenceIn, stepsInPart } from '@/lib/content'
 import { cx, difficultyLabel, sectionInfo } from '@/lib/labels'
 import type { ContentEntry } from '@/types/content'
@@ -77,7 +77,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
     section === 'learn'
       ? stages.map((s, i) => ({ id: s.id, title: `${i + 1}. ${s.title}`, hint: difficultyLabel[s.difficulty], items: lessonsInStage(s.id) }))
       : section === 'build'
-        ? buildParts.map((p, i) => ({ id: p.id, title: `Part ${i + 1}: ${p.title}`, empty: 'Steps coming soon', items: stepsInPart(p.id) }))
+        ? buildParts.map((p) => ({ id: p.id, title: `${buildPartLabel(p)}: ${p.title}`, empty: 'Steps coming soon', items: stepsInPart(p.id) }))
         : referenceCategories.map((c) => ({ id: c.id, title: c.title, items: referenceIn(c.id) }))
 
   const label = section === 'learn' ? 'Learning path' : section === 'build' ? 'Build your own OS' : 'Reference library'

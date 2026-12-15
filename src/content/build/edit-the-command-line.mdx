@@ -1,0 +1,1655 @@
+---
+title: "Step 28: Edit the command line"
+description: Teach the keyboard driver arrow keys and Ctrl, then write a line editor with history, Tab completion and reverse search, and turn the shell into a table of commands.
+type: guide
+difficulty: intermediate
+category: better-terminal
+order: 28
+estimatedTime: 50
+architecture: x86-64
+prerequisites:
+  - let-programs-use-files
+  - read-the-keyboard
+related:
+  - keyboard
+  - interrupts-and-exceptions
+sources:
+  - title: OSDev Wiki – PS/2 Keyboard
+    url: https://wiki.osdev.org/PS/2_Keyboard
+  - title: GNU Readline Library – Command Line Editing
+    url: https://tiswww.case.edu/php/chet/readline/rluserman.html
+  - title: Linux manual page – bash(1), History Expansion
+    url: https://man7.org/linux/man-pages/man1/bash.1.html
+---
+
+<LearningObjectives title="In this step you will">
+- Read the arrow keys, Home, End, Delete and Ctrl from the PS/2 keyboard.
+- Draw a block cursor on the framebuffer console.
+- Write a **line editor**: move around the line, recall old lines with Up and Down, complete names with Tab, and search the history with Ctrl+R.
+- Let Ctrl+C stop a running program.
+- Split the shell into a **table of commands**, so adding a command is one line.
+</LearningObjectives>
+
+## A better terminal
+
+This is the first **extra** part of the guide. The main parts gave you a kernel that runs programs from an ext2 disk. Its shell works, but it is hard to use: you cannot fix a typing mistake in the middle of a line, there is no history, and every path must be typed in full. Over four steps, the shell turns into something that feels like a real terminal:
+
+| Step | What you add |
+| --- | --- |
+| 28 (this one) | Arrow keys, history, Tab, Ctrl+C, Ctrl+L, Ctrl+R, Ctrl+D, `help COMMAND`, `history` and `!N` |
+| 29 | A working directory: `pwd`, `cd`, `ls -alr`, `touch`, `date`, `whoami` |
+| 30 | `cp`, `mv`, `rm -r`, `find`, `cat -n`, `head`, `tail`, `grep` and `less` |
+| 31 | Quotes, `&&`, `>` and `>>`, pipes with `\|`, wildcards, `file-{001..100}.txt`, `man` and `--help` |
+
+Each step starts from the code of the step before, so start this one from your step 27 code.
+
+## What a line editor does
+
+When you type in a terminal, the program that runs your commands does not see each key. A **line editor** sits in between. It collects keys into a line, lets you move around in it and change it, and only hands over the finished line when you press Enter. On Linux the best known one is GNU Readline, which bash uses. Ours is much smaller, but it has the same ideas:
+
+- The line lives in a buffer, with a **cursor position** in it. Typing inserts at the cursor; Backspace removes the character before it.
+- After every key, the editor **redraws** the line: the prompt, the text, then it moves the screen cursor back to where the editing cursor is.
+- A **history** keeps the last lines. Up and Down copy an old line into the buffer, where you can change it.
+- **Tab** asks the shell which words could finish the one you are typing.
+
+<Diagram
+  caption="Keys go through the line editor. The shell only sees finished lines."
+  chart={`flowchart LR
+  K["keyboard IRQ<br/>scan codes"] --> D["keyboard driver<br/>keys: 'a', KEY_UP, Ctrl+C"]
+  D --> L["line editor<br/>buffer, cursor, history"]
+  L -- "Tab: which words fit?" --> S["shell"]
+  L -- "Enter: the finished line" --> S
+  S --> T["table of commands"]`}
+/>
+
+<LearnMore slugs={['keyboard', 'interrupts-and-exceptions']} />
+
+## Arrow keys and Ctrl: src/keyboard.h and src/keyboard.c
+
+So far the keyboard driver ignored every key that starts with the extra byte `0xE0`: the arrows, Home, End and Delete. It also did not track Ctrl. Keys without a character now get codes from `0x80` up, and Ctrl with a letter gives the letter's **control code**, as real terminals do: Ctrl+A is 1, Ctrl+C is 3, Ctrl+D is 4. Replace `keyboard.h`:
+
+```c title="src/keyboard.h"
+#pragma once
+
+/* Keys that have no character get codes above 127. */
+#define KEY_UP     0x80
+#define KEY_DOWN   0x81
+#define KEY_LEFT   0x82
+#define KEY_RIGHT  0x83
+#define KEY_HOME   0x84
+#define KEY_END    0x85
+#define KEY_DELETE 0x86
+
+/* Ctrl + a letter gives the letter's control code, as on a real terminal:
+   Ctrl+A is 1, Ctrl+C is 3, and so on. */
+#define CTRL(letter) ((letter) & 0x1F)
+
+/* Start handling key presses from the PS/2 keyboard (IRQ 1). */
+void keyboard_init(void);
+
+/* Wait for the next key and return it: a character, a control code,
+   or one of the KEY_ codes above. */
+int keyboard_getchar(void);
+
+/* Like keyboard_getchar, but returns -1 at once if no key is waiting. */
+int keyboard_poll(void);
+```
+
+And replace `keyboard.c`:
+
+```c title="src/keyboard.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "keyboard.h"
+#include "io.h"
+#include "irq.h"
+#include "thread.h"
+#include "lock.h"
+
+#define KEYBOARD_DATA 0x60
+
+/* Scan code set 1, as sent by the PC keyboard controller: the character for
+   each key, without and with Shift (US layout). 0 means "no character". */
+static const char normal_map[58] = {
+    0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
+    '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
+    0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+    0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
+    '*', 0,   ' ',
+};
+static const char shift_map[58] = {
+    0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
+    0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
+    '*', 0,   ' ',
+};
+
+#define LEFT_SHIFT  0x2A
+#define RIGHT_SHIFT 0x36
+#define CONTROL     0x1D   /* left Ctrl; right Ctrl is 0xE0 then 0x1D */
+#define CAPS_LOCK   0x3A
+#define RELEASED    0x80   /* bit 7 set: the key was let go */
+#define EXTENDED    0xE0   /* prefix for extra keys such as the arrows */
+
+static bool shift_held, ctrl_held, caps_lock, extended;
+
+/* The second byte of each extended key we know, and the code we give it. */
+static int extended_key(uint8_t key) {
+    switch (key) {
+    case 0x48: return KEY_UP;
+    case 0x50: return KEY_DOWN;
+    case 0x4B: return KEY_LEFT;
+    case 0x4D: return KEY_RIGHT;
+    case 0x47: return KEY_HOME;
+    case 0x4F: return KEY_END;
+    case 0x53: return KEY_DELETE;
+    default:   return 0;
+    }
+}
+
+/* A ring buffer: the interrupt handler adds characters at `head`,
+   keyboard_getchar takes them from `tail`. */
+#define BUFFER_SIZE 128
+static uint8_t buffer[BUFFER_SIZE];
+static volatile uint32_t head, tail;
+static struct thread *waiting;     /* a thread blocked in keyboard_getchar */
+
+static void buffer_put(uint8_t c) {
+    uint32_t next = (head + 1) % BUFFER_SIZE;
+    if (next == tail) return;          /* full: drop the key rather than overwrite */
+    buffer[head] = c;
+    head = next;
+}
+
+/* Put a key in the buffer, and wake the thread waiting for one. */
+static void key_typed(uint8_t c) {
+    buffer_put(c);
+    if (waiting) {
+        thread_unblock(waiting);
+        waiting = NULL;
+    }
+}
+
+static void keyboard_irq(void) {
+    uint8_t code = inb(KEYBOARD_DATA);
+
+    if (code == EXTENDED) { extended = true; return; }
+
+    bool released = code & RELEASED;
+    uint8_t key = code & ~RELEASED;
+
+    if (extended) {                     /* the second byte of an extended key */
+        extended = false;
+        if (key == CONTROL) { ctrl_held = !released; return; }   /* right Ctrl */
+        int special = extended_key(key);
+        if (special && !released) key_typed(special);
+        return;
+    }
+    if (key == LEFT_SHIFT || key == RIGHT_SHIFT) { shift_held = !released; return; }
+    if (key == CONTROL) { ctrl_held = !released; return; }
+    if (released) return;
+    if (key == CAPS_LOCK) { caps_lock = !caps_lock; return; }
+    if (key >= sizeof(normal_map)) return;
+
+    char c = shift_held ? shift_map[key] : normal_map[key];
+    /* Caps Lock flips the case of letters only. */
+    if (caps_lock && c >= 'a' && c <= 'z') c -= 32;
+    else if (caps_lock && c >= 'A' && c <= 'Z') c += 32;
+    /* Ctrl + letter: the letter's control code. */
+    if (ctrl_held && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = CTRL(c);
+    if (c) key_typed(c);
+}
+
+void keyboard_init(void) {
+    while (inb(0x64) & 1) inb(KEYBOARD_DATA);   /* throw away any old bytes */
+    irq_register(1, keyboard_irq);              /* IRQ 1 is the keyboard */
+}
+
+int keyboard_getchar(void) {
+    /* Interrupts off, so a key cannot arrive between checking the buffer
+       and blocking: it would wake nobody and we would wait forever. */
+    uint64_t flags = interrupts_off();
+    while (head == tail) {
+        waiting = thread_current();
+        thread_block();             /* the keyboard interrupt will wake us */
+    }
+    int c = buffer[tail];
+    tail = (tail + 1) % BUFFER_SIZE;
+    interrupts_restore(flags);
+    return c;
+}
+
+int keyboard_poll(void) {
+    uint64_t flags = interrupts_off();
+    int c = -1;
+    if (head != tail) {
+        c = buffer[tail];
+        tail = (tail + 1) % BUFFER_SIZE;
+    }
+    interrupts_restore(flags);
+    return c;
+}
+```
+
+<CodeInfo>
+<What>
+- `KEY_UP` to `KEY_DELETE` are the codes for the keys that have no character. `CTRL('c')` is 3.
+- When an extended key arrives (`0xE0`, then a second byte), `extended_key` turns the second byte into a `KEY_` code.
+- `ctrl_held` follows both Ctrl keys, the left one (`0x1D`) and the right one (`0xE0 0x1D`).
+- The buffer now holds `uint8_t`, and `keyboard_getchar` returns an `int`, so codes above 127 come through unchanged.
+- `keyboard_poll` is the same as `keyboard_getchar`, but returns -1 at once when no key is waiting.
+</What>
+<Why>
+- **Codes above 127.** Plain text only uses 32 to 126, so 128 and up can never be mistaken for a typed character.
+- **`& 0x1F` is how control codes were made.** On old terminals, holding Ctrl cleared the top bits of the letter's ASCII code. `'c'` is `0x63`, and `0x63 & 0x1F` is 3. Upper and lower case give the same code.
+- **A `char` could be negative.** On x86-64, `char` is signed, so 128 would come out as -128. `uint8_t` and `int` keep it as 128.
+- **Why poll?** While a program runs, the shell waits for it. With `keyboard_poll` it can look for Ctrl+C now and then without blocking until a key is pressed.
+</Why>
+</CodeInfo>
+
+## A cursor: src/console.h and src/console.c
+
+To edit in the middle of a line, you need to see where you are. The console draws a **block cursor** by swapping the two colours of the cell where the next character goes. Replace `console.h`:
+
+```c title="src/console.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "limine.h"
+
+void console_init(struct limine_framebuffer *fb);
+void console_putc(char c);
+void console_clear(void);
+
+/* How many characters fit on one line. */
+uint64_t console_columns(void);
+
+/* Show or hide a block cursor where the next character will go. */
+void console_show_cursor(bool show);
+```
+
+And replace `console.c`:
+
+```c title="src/console.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include "console.h"
+#include "string.h"
+#include "font8x8_basic.h"
+
+/* Each character in the font is 8 x 8 pixels. We draw every font pixel
+   as a SCALE x SCALE square, so characters are big enough to read. */
+#define SCALE   2
+#define CHAR_W  (8 * SCALE)
+#define CHAR_H  (8 * SCALE)
+
+#define FOREGROUND 0x00E5E7EB   /* light grey */
+#define BACKGROUND 0x001E3A8A   /* dark blue  */
+
+static struct limine_framebuffer *screen;
+static uint64_t columns, rows;      /* how many characters fit         */
+static uint64_t cursor_x, cursor_y; /* where the next character goes   */
+static bool ready = false;
+static bool cursor_wanted;          /* console_show_cursor(true) was called */
+static bool cursor_drawn;           /* the cursor's cell is inverted now    */
+
+/* Address of the first pixel of row y. */
+static uint32_t *pixel_row(uint64_t y) {
+    return (uint32_t *)((uint8_t *)screen->address + y * screen->pitch);
+}
+
+static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t colour) {
+    for (uint64_t row = y; row < y + h; row++) {
+        uint32_t *line = pixel_row(row);
+        for (uint64_t col = x; col < x + w; col++) line[col] = colour;
+    }
+}
+
+/* Draw character c in the text cell at (cx, cy). */
+static void draw_char(char c, uint64_t cx, uint64_t cy) {
+    const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)c & 0x7F];
+    for (int gy = 0; gy < 8; gy++) {
+        for (int gx = 0; gx < 8; gx++) {
+            /* Bit 0 of each byte is the leftmost pixel of that row. */
+            bool on = (glyph[gy] >> gx) & 1;
+            fill_rect(cx * CHAR_W + gx * SCALE, cy * CHAR_H + gy * SCALE,
+                      SCALE, SCALE, on ? FOREGROUND : BACKGROUND);
+        }
+    }
+}
+
+/* Swap the two colours in the cell at (cx, cy). Doing it twice puts the
+   cell back exactly, so the cursor never needs to know which character
+   is under it. */
+static void invert_cell(uint64_t cx, uint64_t cy) {
+    for (uint64_t y = cy * CHAR_H; y < (cy + 1) * CHAR_H; y++) {
+        uint32_t *line = pixel_row(y);
+        for (uint64_t x = cx * CHAR_W; x < (cx + 1) * CHAR_W; x++) {
+            line[x] = line[x] == FOREGROUND ? BACKGROUND : FOREGROUND;
+        }
+    }
+}
+
+static void hide_cursor(void) {
+    if (cursor_drawn) invert_cell(cursor_x, cursor_y);
+    cursor_drawn = false;
+}
+
+static void draw_cursor(void) {
+    if (cursor_wanted && !cursor_drawn) {
+        invert_cell(cursor_x, cursor_y);
+        cursor_drawn = true;
+    }
+}
+
+/* Move every line of text up by one and clear the bottom line. */
+static void scroll(void) {
+    uint64_t line_bytes = CHAR_H * screen->pitch;
+    memmove(pixel_row(0), pixel_row(CHAR_H), (rows - 1) * line_bytes);
+    fill_rect(0, (rows - 1) * CHAR_H, columns * CHAR_W, CHAR_H, BACKGROUND);
+}
+
+static void new_line(void) {
+    cursor_x = 0;
+    if (cursor_y + 1 < rows) {
+        cursor_y++;
+    } else {
+        scroll();
+    }
+}
+
+void console_clear(void) {
+    if (!ready) return;
+    fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
+    cursor_x = cursor_y = 0;
+    cursor_drawn = false;
+    draw_cursor();
+}
+
+uint64_t console_columns(void) {
+    return ready ? columns : 80;
+}
+
+void console_show_cursor(bool show) {
+    if (!ready) return;
+    cursor_wanted = show;
+    if (show) draw_cursor();
+    else hide_cursor();
+}
+
+void console_init(struct limine_framebuffer *fb) {
+    /* We only know how to draw 32-bit pixels. */
+    if (fb->bpp != 32) return;
+    screen = fb;
+    columns = fb->width / CHAR_W;
+    rows = fb->height / CHAR_H;
+    ready = true;
+    console_clear();
+}
+
+static void put(char c) {
+    switch (c) {
+    case '\n':
+        new_line();
+        return;
+    case '\r':
+        cursor_x = 0;
+        return;
+    case '\b':                       /* move back one character */
+        if (cursor_x > 0) cursor_x--;
+        return;
+    case '\t':
+        do put(' '); while (cursor_x % 4 != 0);
+        return;
+    }
+    draw_char(c, cursor_x, cursor_y);
+    if (++cursor_x == columns) new_line();
+}
+
+void console_putc(char c) {
+    if (!ready) return;
+    hide_cursor();                   /* never draw over (or scroll) the cursor */
+    put(c);
+    draw_cursor();
+}
+```
+
+<CodeInfo>
+<What>
+- `invert_cell` swaps the foreground and background colour of every pixel in one character cell.
+- `console_putc` hides the cursor, prints the character with the old code (now called `put`), then draws the cursor again at its new place.
+- `console_show_cursor(true)` turns the cursor on; the line editor does this while it waits for keys.
+- `console_columns` says how many characters fit on a row, so the editor knows how long a line may get.
+</What>
+<Why>
+- **Inverting twice puts the cell back.** The cursor never needs to remember which character is under it, or redraw the font.
+- **Hide before printing.** If the cursor were still inverted when the screen scrolled, the inverted cell would move up with the text and stay there.
+- **Only while editing.** While a command prints, the cursor is off, so output looks the same as before.
+</Why>
+</CodeInfo>
+
+## Stopping a program: src/thread.h and src/thread.c
+
+Ctrl+C will stop the program the shell is waiting for. Replace `thread.h`, which adds `thread_kill`:
+
+```c title="src/thread.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+#define MAX_FILES 8              /* open files per thread         */
+#define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+
+struct open_file;                /* defined in syscall.c          */
+
+enum thread_state {
+    THREAD_READY,       /* waiting for its turn on the CPU */
+    THREAD_RUNNING,     /* on the CPU right now            */
+    THREAD_SLEEPING,    /* waiting for a time to pass      */
+    THREAD_BLOCKED,     /* waiting for an event, such as a key press */
+    THREAD_DEAD,        /* finished, waiting to be cleaned up */
+};
+
+struct thread {
+    uint64_t rsp;               /* saved stack pointer while not running */
+    int id;
+    char name[16];
+    enum thread_state state;
+    uint64_t cpu_ticks;         /* timer ticks spent running */
+    uint64_t wake_tick;         /* when a sleeping thread wakes up */
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    void (*entry)(void *);      /* the function the thread runs */
+    void *arg;
+    void *stack;                /* its stack, from kmalloc */
+    struct open_file *files[MAX_FILES];   /* a user program's open files */
+    char args[ARGS_MAX];        /* the text after the program's name */
+    struct thread *next;        /* all threads form a ring */
+};
+
+/* Turn the code that is running now (kmain) into thread 0, "main",
+   and start the idle thread. */
+void threads_init(void);
+
+/* The thread that is running now. */
+struct thread *thread_current(void);
+
+/* Let other threads run for at least `ms` milliseconds. */
+void thread_sleep(uint64_t ms);
+
+/* Stop running until thread_unblock is called. Call with interrupts off,
+   after recording somewhere that this thread is waiting. */
+void thread_block(void);
+
+/* Make a blocked thread ready to run again. Safe to call from interrupts. */
+void thread_unblock(struct thread *t);
+
+/* Start a new thread that runs entry(arg). Returns NULL if out of memory. */
+struct thread *thread_create(const char *name, void (*entry)(void *), void *arg);
+
+/* Give the CPU to the next ready thread. Returns when it is our turn again. */
+void thread_yield(void);
+
+/* End the running thread. Called automatically when its function returns. */
+__attribute__((noreturn)) void thread_exit(void);
+
+/* Called by the timer on every tick: counts CPU time and decides when
+   the running thread's time slice is used up. */
+void scheduler_tick(uint64_t now);
+
+/* Called at the end of every hardware interrupt: switch threads if the
+   time slice is used up. */
+void thread_preempt(void);
+
+/* Is the thread with this id still alive (not finished)? */
+bool thread_exists(int id);
+
+/* Stop the user program running in thread `id` (as Ctrl+C does).
+   False if there is no such user thread. */
+bool thread_kill(int id);
+
+/* How many threads have not finished yet. */
+int threads_alive(void);
+
+/* Print a line for every thread. */
+void thread_list(void);
+```
+
+Add `thread_kill` to `thread.c`, after `thread_exists`:
+
+```c title="src/thread.c (add after thread_exists)"
+bool thread_kill(int id) {
+    uint64_t flags = interrupts_off();
+    bool killed = false;
+    struct thread *t = current->next;            /* never the running thread */
+    while (t != current) {
+        /* Only user programs: kernel threads may be holding things that
+           would never be given back. A user thread that is not running is
+           ready, asleep in a system call, or waiting for its turn, and
+           holds no locks (spinlocks keep interrupts off), so it is safe
+           to stop it where it is. */
+        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD) {
+            t->state = THREAD_DEAD;              /* the idle thread frees it */
+            killed = true;
+            break;
+        }
+        t = t->next;
+    }
+    interrupts_restore(flags);
+    return killed;
+}
+```
+
+<CodeInfo>
+<What>
+`thread_kill` looks for a thread with the given id that runs a user program, and marks it `THREAD_DEAD`. The scheduler never picks a dead thread again, and the idle thread frees it, as it does for programs that exit.
+</What>
+<Why>
+- **Only user programs.** A kernel thread could be stopped while it holds the heap's lock or is halfway through writing to the disk, and that lock would never be released. A user program is never in that state while it is not running: the kernel code it calls runs with interrupts off, or holds a spinlock that keeps them off, and finishes before another thread can run.
+- **Never the running thread.** The shell is the one calling `thread_kill`, so the loop starts at `current->next`.
+- **Its pages are freed too.** Reaping a user thread frees its address space (step 23) and its open files (step 27), so nothing leaks.
+</Why>
+</CodeInfo>
+
+## The line editor: src/line.h and src/line.c
+
+This is the heart of the step. Create `line.h`:
+
+```c title="src/line.h"
+#pragma once
+#include <stddef.h>
+
+/* A line editor: arrow keys, history, Tab completion and Ctrl keys. */
+
+#define LINE_MAX 128                /* longest line, with the '\0'          */
+#define HISTORY_SIZE 50             /* how many old lines are remembered    */
+#define MATCH_MAX 64                /* longest word that Tab can complete   */
+
+/* What line_read ended with. */
+enum line_result {
+    LINE_OK,                        /* Enter: the line is in `out`          */
+    LINE_CANCELLED,                 /* Ctrl+C: forget the line              */
+    LINE_END,                       /* Ctrl+D on an empty line              */
+};
+
+/* Tab completion. line_read finds the word the cursor is at the end of,
+   and calls the completer with it; the completer calls `add` once for
+   every complete word that could be meant. */
+typedef void (*line_add_fn)(const char *candidate);
+typedef void (*line_completer)(const char *word, size_t length, int word_number,
+                               line_add_fn add);
+
+/* Show `prompt` and read a line into `out` (LINE_MAX bytes). */
+enum line_result line_read(const char *prompt, char *out, line_completer complete);
+
+/* Remember a line in the history (empty lines and repeats are skipped). */
+void line_history_add(const char *line);
+
+/* History entries are numbered from 1, oldest first, as `history` shows. */
+int line_history_first(void);       /* the oldest number still kept         */
+int line_history_last(void);        /* the newest number (0 if none)        */
+const char *line_history_get(int number);   /* NULL if it is not kept       */
+```
+
+And `line.c`:
+
+```c title="src/line.c"
+#include <stdbool.h>
+#include "line.h"
+#include "keyboard.h"
+#include "console.h"
+#include "print.h"
+#include "serial.h"
+#include "string.h"
+
+/* ---- History ------------------------------------------------------------ */
+
+/* A ring of the last HISTORY_SIZE lines. Line number n is in slot
+   (n - 1) % HISTORY_SIZE, while n is one of the newest HISTORY_SIZE. */
+static char history[HISTORY_SIZE][LINE_MAX];
+static int history_total;           /* how many lines were ever added */
+
+int line_history_last(void) {
+    return history_total;
+}
+
+int line_history_first(void) {
+    return history_total > HISTORY_SIZE ? history_total - HISTORY_SIZE + 1 : 1;
+}
+
+const char *line_history_get(int number) {
+    if (number < line_history_first() || number > history_total) return NULL;
+    return history[(number - 1) % HISTORY_SIZE];
+}
+
+void line_history_add(const char *line) {
+    if (line[0] == '\0') return;
+    const char *last = line_history_get(history_total);
+    if (last && strcmp(last, line) == 0) return;     /* the same again */
+    size_t length = strlen(line);
+    if (length >= LINE_MAX) length = LINE_MAX - 1;
+    char *slot = history[history_total % HISTORY_SIZE];
+    memcpy(slot, line, length);
+    slot[length] = '\0';
+    history_total++;
+}
+
+/* ---- The line being edited ---------------------------------------------- */
+
+static const char *prompt;
+static char text[LINE_MAX];
+static size_t length;               /* characters in text                     */
+static size_t cursor;               /* where the next typed character goes    */
+static size_t shown;                /* characters drawn after the prompt      */
+static size_t limit;                /* longest line that fits on one row      */
+
+/* While a line is being edited, it is drawn on the screen only. The
+   serial port gets the finished line once, when Enter is pressed, so a
+   log of the session stays readable. */
+static void put(char c) {
+    console_putc(c);
+}
+
+static void put_string(const char *s) {
+    while (*s) put(*s++);
+}
+
+static void serial_string(const char *s) {
+    while (*s) serial_putc(*s++);
+}
+
+/* Draw the prompt and the line again, and put the cursor back where it
+   belongs. Simple, and fast enough: a line is at most one row. */
+static void redraw(void) {
+    put('\r');
+    put_string(prompt);
+    for (size_t i = 0; i < length; i++) put(text[i]);
+    size_t drawn = length;
+    while (drawn < shown) { put(' '); drawn++; }     /* rub out leftovers */
+    while (drawn > cursor) { put('\b'); drawn--; }   /* back to the cursor */
+    shown = length;
+}
+
+/* Put `s` (n characters) into the line at the cursor. */
+static void insert(const char *s, size_t n) {
+    if (length + n > limit) n = limit - length;
+    memmove(text + cursor + n, text + cursor, length - cursor);
+    memcpy(text + cursor, s, n);
+    length += n;
+    cursor += n;
+}
+
+/* Remove the character at position `at`. */
+static void erase(size_t at) {
+    memmove(text + at, text + at + 1, length - at - 1);
+    length--;
+}
+
+/* Replace the whole line with `s`. */
+static void set_text(const char *s) {
+    length = cursor = 0;
+    insert(s, strlen(s));
+}
+
+/* ---- Tab completion ----------------------------------------------------- */
+
+static char matches[32][MATCH_MAX];
+static int match_count;
+static const char *match_word;
+static size_t match_length;
+
+static void add_match(const char *candidate) {
+    if (match_count == 32 || strlen(candidate) >= MATCH_MAX) return;
+    if (strncmp(candidate, match_word, match_length) != 0) return;
+    for (int i = 0; i < match_count; i++) {
+        if (strcmp(matches[i], candidate) == 0) return;   /* already there */
+    }
+    memcpy(matches[match_count++], candidate, strlen(candidate) + 1);
+}
+
+static void complete(line_completer completer) {
+    if (completer == NULL) return;
+    /* The word ends at the cursor and starts after the last space before it. */
+    size_t start = cursor;
+    while (start > 0 && text[start - 1] != ' ') start--;
+    int word_number = 0;                       /* 0: the command's name */
+    for (size_t i = 0; i < start; i++) {
+        if (text[i] != ' ' && (i == 0 || text[i - 1] == ' ')) word_number++;
+    }
+    char word[MATCH_MAX];
+    match_length = cursor - start;
+    if (match_length >= MATCH_MAX) return;
+    memcpy(word, text + start, match_length);
+    word[match_length] = '\0';
+    match_word = word;
+    match_count = 0;
+    completer(word, match_length, word_number, add_match);
+    if (match_count == 0) return;
+
+    /* How much do all the matches have in common? */
+    size_t common = strlen(matches[0]);
+    for (int i = 1; i < match_count; i++) {
+        size_t j = 0;
+        while (j < common && matches[i][j] == matches[0][j]) j++;
+        common = j;
+    }
+    if (common > match_length) {
+        insert(matches[0] + match_length, common - match_length);
+        /* One match that is not a directory: the word is finished. */
+        if (match_count == 1 && matches[0][common - 1] != '/') insert(" ", 1);
+        redraw();
+    } else if (match_count > 1) {
+        /* Nothing more in common: show the choices, then the line again. */
+        put('\n');
+        for (int i = 0; i < match_count; i++) {
+            put_string(matches[i]);
+            put_string("  ");
+        }
+        put('\n');
+        shown = 0;
+        redraw();
+    }
+}
+
+/* ---- Ctrl+R: search the history ------------------------------------------ */
+
+static bool contains(const char *haystack, const char *needle) {
+    size_t n = strlen(needle);
+    for (; *haystack; haystack++) {
+        if (strncmp(haystack, needle, n) == 0) return true;
+    }
+    return n == 0;
+}
+
+/* The newest history line at or before `from` that contains `query`. */
+static int search_from(int from, const char *query) {
+    for (int n = from; n >= line_history_first(); n--) {
+        if (contains(line_history_get(n), query)) return n;
+    }
+    return 0;
+}
+
+/* Returns true if the found line should be run straight away. */
+static bool reverse_search(void) {
+    char query[32];
+    size_t query_length = 0;
+    query[0] = '\0';
+    int found = 0;
+    size_t drawn = 0;
+    for (;;) {
+        const char *match = found ? line_history_get(found) : "";
+        /* Draw "(search) 'query': match" over the current row. */
+        put_string("\r(search) '");
+        put_string(query);
+        put_string("': ");
+        put_string(match);
+        size_t now = 13 + query_length + strlen(match);
+        for (size_t i = now; i < drawn; i++) put(' ');
+        for (size_t i = now; i < drawn; i++) put('\b');
+        drawn = now;
+
+        int key = keyboard_getchar();
+        if (key >= ' ' && key <= '~' && query_length < sizeof(query) - 1) {
+            query[query_length++] = key;
+            query[query_length] = '\0';
+            found = search_from(found ? found : line_history_last(), query);
+        } else if (key == '\b' && query_length > 0) {
+            query[--query_length] = '\0';
+            found = search_from(line_history_last(), query);
+        } else if (key == CTRL('r') && found) {
+            int older = search_from(found - 1, query);
+            if (older) found = older;              /* stay on the last match */
+        } else if (key == '\n' || key == CTRL('c') || key == 27 || key >= 0x80) {
+            /* Leave search mode: Enter runs the match, Ctrl+C and Esc
+               forget it, any other key keeps it for editing. */
+            bool cancel = key == CTRL('c') || key == 27;
+            set_text(cancel || !found ? "" : line_history_get(found));
+            put('\r');
+            for (size_t i = 0; i < drawn; i++) put(' ');
+            shown = 0;
+            redraw();
+            return key == '\n' && found;
+        }
+    }
+}
+
+/* ---- Reading a line ----------------------------------------------------- */
+
+enum line_result line_read(const char *the_prompt, char *out, line_completer completer) {
+    prompt = the_prompt;
+    length = cursor = shown = 0;
+    size_t columns = console_columns();
+    size_t prompt_length = strlen(prompt);
+    limit = columns > prompt_length + 2 ? columns - prompt_length - 2 : 10;
+    if (limit > LINE_MAX - 1) limit = LINE_MAX - 1;
+
+    int browsing = line_history_last() + 1;    /* history line shown; last+1 is "new" */
+    char draft[LINE_MAX];                      /* what was typed before pressing Up */
+    draft[0] = '\0';
+
+    put_string(prompt);
+    console_show_cursor(true);
+    enum line_result result;
+    for (;;) {
+        int key = keyboard_getchar();
+        if (key == '\n') {
+            result = LINE_OK;
+            break;
+        } else if (key >= ' ' && key <= '~') {
+            char c = key;
+            insert(&c, 1);
+        } else if (key == '\b') {
+            if (cursor > 0) erase(--cursor);
+        } else if (key == KEY_DELETE || key == CTRL('d')) {
+            if (key == CTRL('d') && length == 0) {
+                result = LINE_END;
+                break;
+            }
+            if (cursor < length) erase(cursor);
+        } else if (key == KEY_LEFT) {
+            if (cursor > 0) cursor--;
+        } else if (key == KEY_RIGHT) {
+            if (cursor < length) cursor++;
+        } else if (key == KEY_HOME || key == CTRL('a')) {
+            cursor = 0;
+        } else if (key == KEY_END || key == CTRL('e')) {
+            cursor = length;
+        } else if (key == CTRL('u')) {                 /* clear the line */
+            length = cursor = 0;
+        } else if (key == KEY_UP || key == KEY_DOWN) {
+            int next = browsing + (key == KEY_UP ? -1 : 1);
+            if (next < line_history_first() || next > line_history_last() + 1) continue;
+            if (browsing == line_history_last() + 1) {           /* leaving the new line */
+                memcpy(draft, text, length);
+                draft[length] = '\0';
+            }
+            browsing = next;
+            set_text(browsing == line_history_last() + 1 ? draft : line_history_get(browsing));
+        } else if (key == '\t') {
+            complete(completer);
+            continue;                                  /* complete() redraws */
+        } else if (key == CTRL('l')) {
+            console_clear();
+            shown = 0;
+        } else if (key == CTRL('c')) {
+            put_string("^C");
+            result = LINE_CANCELLED;
+            break;
+        } else if (key == CTRL('r')) {
+            if (reverse_search()) {
+                result = LINE_OK;
+                break;
+            }
+            continue;
+        } else {
+            continue;                                  /* a key we do not use */
+        }
+        redraw();
+    }
+    console_show_cursor(false);
+    put('\n');
+    text[length] = '\0';
+    serial_string(prompt);                       /* the finished line, for the log */
+    serial_string(text);
+    serial_string(result == LINE_CANCELLED ? "^C\n" : "\n");
+    memcpy(out, text, length);
+    out[result == LINE_OK ? length : 0] = '\0';
+    return result;
+}
+```
+
+<ExampleFile path="step-28/src/line.c" />
+
+<CodeInfo>
+<What>
+- **History.** `history` is a ring of 50 lines. Lines are numbered from 1 forever; number `n` lives in slot `(n - 1) % 50` while it is one of the newest 50. Empty lines and a repeat of the line before are not stored.
+- **Editing.** `text`, `length` and `cursor` are the line. `insert` and `erase` move the rest of the line with `memmove`. After each key, `redraw` prints `\r`, the prompt and the line, blanks out anything left from a longer line, then prints `\b` until the screen cursor is back at `cursor`.
+- **Up and Down.** `browsing` is the history number on show; one past the newest means "the line you were typing". That line is saved in `draft` when you first press Up, so Down brings it back.
+- **Tab.** `complete` finds the word that ends at the cursor and counts which word it is (0 is the command). The shell's completer calls `add` for every word that could be meant. If they all share more letters, those are added. If only one fits, a space follows. If several fit and share nothing more, they are listed under the line.
+- **Ctrl+R.** `reverse_search` shows `(search) 'query': match` and finds the newest history line that contains the query. Ctrl+R again finds an older one, Enter runs it, an arrow key keeps it for editing, and Esc or Ctrl+C gives up.
+- **The other keys.** Ctrl+A and Home go to the start, Ctrl+E and End to the end, Ctrl+U clears the line, Ctrl+L clears the screen, Delete removes the character under the cursor, and Ctrl+D does too, unless the line is empty: then it means "end of input" (`LINE_END`). Ctrl+C gives up on the line (`LINE_CANCELLED`).
+</What>
+<Why>
+- **Redraw everything.** Working out the smallest change to the screen for every kind of edit is fiddly and easy to get wrong. A line is at most one row, so drawing all of it again is instant, and the screen is always right.
+- **`\r` and `\b` instead of positions.** The console already knows how to go back to the start of a row and one character left. The editor never needs to know the cursor's x and y.
+- **One row only.** `limit` stops the line before it would wrap. Handling lines that wrap means tracking which row each character is on, which is a good exercise for later.
+- **The serial log stays clean.** If every redraw went to the serial port too, the log would be full of half-typed lines. The editor only draws on the screen, and sends the finished line to the serial port once.
+- **The editor knows nothing about files.** Completion goes through a function the shell passes in, so the same editor could be used to read a name or a password.
+</Why>
+</CodeInfo>
+
+<Callout type="tip" title="How bash numbers its history">
+`history` prints the numbers, and `!N` runs line `N` again. `!!` runs the last line. The numbers keep counting up even after old lines fall out of the ring, so a number always means the same line.
+</Callout>
+
+## A table of commands: src/shell.h and src/shell.c
+
+The shell's `run_line` had grown into a long chain of `if (strcmp(...))`. From now on every command is an entry in a table: its name, how to type it, one line about what it does, what it needs, and the function that runs it. The function gets the words of the line as `argc` and `argv`, as a C program's `main` does. Replace `shell.h`:
+
+```c title="src/shell.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+
+/* What a command needs before it can run. */
+enum needs { NEEDS_NOTHING, NEEDS_DISK, NEEDS_FILES };
+
+/* One shell command. argv[0] is the command's own name. */
+struct command {
+    const char *name;
+    const char *usage;              /* how to type it, for help and errors */
+    const char *about;              /* what it does, in one line           */
+    enum needs needs;
+    void (*run)(int argc, char **argv);
+};
+
+/* The command tables, each ending with an entry whose name is NULL. */
+extern const struct command system_commands[];   /* cmd_system.c */
+extern const struct command file_commands[];     /* cmd_files.c  */
+
+#define MAX_ARGS 16
+
+/* Print "Usage: ..." for the command called `name`. */
+void shell_usage(const char *name);
+
+/* Join argv[from] to argv[argc - 1] with spaces, into `out` (`size` bytes). */
+void shell_join(int argc, char **argv, int from, char *out, size_t size);
+
+/* Read commands from the keyboard and run them. Never returns.
+   `have_disk` and `have_files` say whether the disk and file commands can be used. */
+void shell_run(bool have_disk, bool have_files);
+```
+
+And replace `shell.c`:
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "line.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+
+static bool disk_ready;
+static bool files_ready;
+
+/* ---- The commands the shell itself provides ----------------------------- */
+
+static void cmd_help(int argc, char **argv);
+static void cmd_history(int argc, char **argv);
+
+static void cmd_clear(int argc, char **argv) {
+    (void)argc; (void)argv;
+    console_clear();
+}
+
+static const struct command shell_commands[] = {
+    { "help",    "help [COMMAND]", "list the commands, or explain one", NEEDS_NOTHING, cmd_help },
+    { "history", "history",        "list the commands you typed, numbered for !N", NEEDS_NOTHING, cmd_history },
+    { "clear",   "clear",          "clear the screen (or press Ctrl+L)", NEEDS_NOTHING, cmd_clear },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = { shell_commands, system_commands, file_commands };
+#define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
+
+static const struct command *find_command(const char *name) {
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            if (strcmp(c->name, name) == 0) return c;
+        }
+    }
+    return NULL;
+}
+
+static void cmd_help(int argc, char **argv) {
+    if (argc > 1) {
+        const struct command *c = find_command(argv[1]);
+        if (c == NULL) kprintf("help: no command called %s\n", argv[1]);
+        else kprintf("%s\n  %s\n", c->usage, c->about);
+        return;
+    }
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            kprintf("  %s", c->usage);
+            for (size_t i = strlen(c->usage); i < 22; i++) kprintf(" ");   /* line up */
+            kprintf("%s\n", c->about);
+        }
+    }
+    kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+}
+
+static void cmd_history(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int n = line_history_first(); n <= line_history_last(); n++) {
+        kprintf("%5d  %s\n", n, line_history_get(n));
+    }
+}
+
+void shell_usage(const char *name) {
+    const struct command *c = find_command(name);
+    if (c) kprintf("Usage: %s\n", c->usage);
+}
+
+void shell_join(int argc, char **argv, int from, char *out, size_t size) {
+    size_t used = 0;
+    for (int i = from; i < argc; i++) {
+        for (const char *p = argv[i]; *p && used + 1 < size; p++) out[used++] = *p;
+        if (i + 1 < argc && used + 1 < size) out[used++] = ' ';
+    }
+    out[used] = '\0';
+}
+
+/* ---- Tab completion ----------------------------------------------------- */
+
+static line_add_fn adding;          /* where completions go */
+static char completion_dir[LINE_MAX];   /* the "docs/" part of "docs/A-L" */
+
+static bool add_file(const struct vfs_node *entry, void *context) {
+    (void)context;
+    char candidate[MATCH_MAX];
+    size_t dir_length = strlen(completion_dir);
+    size_t name_length = strlen(entry->name);
+    if (dir_length + name_length + 2 > sizeof(candidate)) return true;
+    memcpy(candidate, completion_dir, dir_length);
+    memcpy(candidate + dir_length, entry->name, name_length);
+    size_t n = dir_length + name_length;
+    if (entry->is_directory) candidate[n++] = '/';
+    candidate[n] = '\0';
+    adding(candidate);
+    return true;
+}
+
+static void complete(const char *word, size_t length, int word_number, line_add_fn add) {
+    if (word_number == 0) {                      /* the first word: a command */
+        for (size_t t = 0; t < TABLE_COUNT; t++) {
+            for (const struct command *c = tables[t]; c->name; c++) add(c->name);
+        }
+        return;
+    }
+    if (!files_ready) return;
+    /* Any later word: a path. List the directory part, offer the names in it. */
+    size_t slash = length;
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    memcpy(completion_dir, word, slash);
+    completion_dir[slash] = '\0';
+    adding = add;
+    vfs_list(slash ? completion_dir : "/", add_file, NULL);
+}
+
+/* ---- Running a line ----------------------------------------------------- */
+
+/* Split `line` into words at spaces, in place. Returns how many. */
+static int split_words(char *line, char **argv) {
+    int argc = 0;
+    char *p = line;
+    while (*p) {
+        while (*p == ' ') *p++ = '\0';
+        if (*p == '\0') break;
+        if (argc == MAX_ARGS) {
+            kprintf("Too many words: at most %d\n", MAX_ARGS);
+            return 0;
+        }
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+    }
+    return argc;
+}
+
+/* "!!" is the last command, "!N" is command number N from `history`.
+   Returns false if there is no such command. */
+static bool expand_history(char *line) {
+    if (line[0] != '!') return true;
+    const char *found;
+    if (strcmp(line, "!!") == 0) {
+        found = line_history_get(line_history_last());
+    } else {
+        int n = 0;
+        for (const char *p = line + 1; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        found = line_history_get(n);
+    }
+    if (found == NULL) {
+        kprintf("%s: no such command in the history\n", line);
+        return false;
+    }
+    memcpy(line, found, strlen(found) + 1);
+    kprintf("%s\n", line);                       /* show what is being run */
+    return true;
+}
+
+static void run_line(char *line) {
+    char *argv[MAX_ARGS];
+    int argc = split_words(line, argv);
+    if (argc == 0) return;
+    const struct command *c = find_command(argv[0]);
+    if (c == NULL) {
+        kprintf("Unknown command: %s (type help)\n", argv[0]);
+    } else if (c->needs == NEEDS_DISK && !disk_ready) {
+        kprintf("No disk.\n");
+    } else if (c->needs == NEEDS_FILES && !files_ready) {
+        kprintf("No file system.\n");
+    } else {
+        c->run(argc, argv);
+    }
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    char copy[LINE_MAX];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        enum line_result result = line_read("> ", line, complete);
+        if (result == LINE_END) {
+            kprintf("(Ctrl+D ends a session, but this shell is all there is. Type reboot to restart.)\n");
+            continue;
+        }
+        size_t length = strlen(line);            /* Tab can leave a space at the end */
+        while (length > 0 && line[length - 1] == ' ') line[--length] = '\0';
+        if (result == LINE_CANCELLED || !expand_history(line)) continue;
+        line_history_add(line);
+        memcpy(copy, line, sizeof(copy));        /* split_words changes its line */
+        run_line(copy);
+    }
+}
+```
+
+<ExampleFile path="step-28/src/shell.c" />
+
+<CodeInfo>
+<What>
+- `struct command` describes a command. `shell_commands` holds the three the shell provides itself: `help`, `history` and `clear`.
+- `tables` lists every table: the shell's own, `system_commands` and `file_commands`. `find_command` looks through them by name.
+- `help` prints every command with its usage and its line about what it does. `help cat` explains one.
+- `complete` is the completer: for the first word, it offers every command name; for any later word, it lists the directory part of the word (`/bin/` in `/bin/tw`) and offers the names in it. Directories end in `/`, so Tab can carry on into them.
+- `split_words` cuts the line at spaces into `argv`. `expand_history` turns `!!` and `!N` into the line they stand for, and prints it so you can see what runs.
+- `shell_run` reads lines with `line_read`, adds each one to the history and runs it.
+</What>
+<Why>
+- **Data instead of code.** `help`, Tab completion and the "Usage:" messages all come from the table, so they can never forget a command. Adding a command is one function and one line.
+- **`needs` is checked in one place.** Without a disk, `ls` says "No file system." whichever command you typed.
+- **`argc` and `argv`.** Every command used to cut up its own part of the line. Splitting once, up front, makes the commands shorter, and step 31 can change how the line is split without touching them.
+- **Trailing spaces are trimmed.** Tab adds a space after a finished word, so `cat /readme.txt ` and `cat /readme.txt` would otherwise be two different history lines.
+</Why>
+</CodeInfo>
+
+## The commands: src/cmd_system.c and src/cmd_files.c
+
+The commands from earlier steps move out of `shell.c` into two files, one table each. Their code is the same as before, except that they take `argc` and `argv`. Create `cmd_system.c`:
+
+```c title="src/cmd_system.c"
+/* Commands about the machine, threads and programs. */
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+#include "line.h"
+
+/* Read a decimal number. False if `text` is not one. */
+static bool parse_number(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+static void cmd_echo(int argc, char **argv) {
+    char text[LINE_MAX];
+    shell_join(argc, argv, 1, text, sizeof(text));
+    kprintf("%s\n", text);
+}
+
+static void cmd_uptime(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t t = timer_ticks();
+    kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+}
+
+static void cmd_mem(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+}
+
+static void cmd_lspci(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pci_list();
+}
+
+static void cmd_disk(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                    ata_sector_count(d), ata_sector_count(d) / 2048);
+    }
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void cmd_sector(int argc, char **argv) {
+    uint32_t lba;
+    if (argc != 2 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        kprintf("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put some text at the start of a sector of disk 0, and zeros after it. */
+static void cmd_write(int argc, char **argv) {
+    uint32_t lba;
+    if (argc < 3 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else kprintf("Could not write sector %u\n", lba);
+}
+
+static void cmd_ps(int argc, char **argv) {
+    (void)argc; (void)argv;
+    thread_list();
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct thread *t = thread_create("primes", count_primes, NULL);
+    if (t) kprintf("Started thread %d\n", t->id);
+    else kprintf("Out of memory\n");
+}
+
+static void cmd_sleep(int argc, char **argv) {
+    uint32_t seconds;
+    if (argc != 2 || !parse_number(argv[1], &seconds)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    thread_sleep(seconds * 1000);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void cmd_race(int argc, char **argv) {
+    bool use_lock = argc == 2 && strcmp(argv[1], "lock") == 0;
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. argv[1] is its
+   path; the words after it are its arguments. If `wait` is true, wait
+   until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+static void run_program(int argc, char **argv, bool wait) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *path = argv[1];
+    char args[ARGS_MAX];
+    shell_join(argc, argv, 2, args, sizeof(args));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size, args);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    /* Wait for it without using the CPU, but look at the keyboard every
+       20 ms: Ctrl+C stops the program. Other keys are thrown away. */
+    while (thread_exists(id)) {
+        if (keyboard_poll() == CTRL('c')) {
+            thread_kill(id);
+            kprintf("^C\n");
+            break;
+        }
+        thread_sleep(20);
+    }
+}
+
+static void cmd_run(int argc, char **argv) {
+    run_program(argc, argv, true);
+}
+
+static void cmd_start(int argc, char **argv) {
+    run_program(argc, argv, false);
+}
+
+static void cmd_kill(int argc, char **argv) {
+    uint32_t id;
+    if (argc != 2 || !parse_number(argv[1], &id)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!thread_kill(id)) kprintf("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_reboot(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+const struct command system_commands[] = {
+    { "echo",   "echo TEXT",         "print TEXT",                               NEEDS_NOTHING, cmd_echo },
+    { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
+    { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
+    { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },
+    { "disk",   "disk",              "list the disks",                           NEEDS_DISK,    cmd_disk },
+    { "sector", "sector N",          "show sector N of disk 0",                  NEEDS_DISK,    cmd_sector },
+    { "write",  "write N TEXT",      "put TEXT in sector N of disk 0 (careful!)", NEEDS_DISK,   cmd_write },
+    { "ps",     "ps",                "list the threads",                         NEEDS_NOTHING, cmd_ps },
+    { "spawn",  "spawn",             "count primes in a background thread",      NEEDS_NOTHING, cmd_spawn },
+    { "sleep",  "sleep N",           "wait N seconds",                           NEEDS_NOTHING, cmd_sleep },
+    { "race",   "race [lock]",       "show a race between two threads",          NEEDS_NOTHING, cmd_race },
+    { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
+    { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
+    { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<ExampleFile path="step-28/src/cmd_system.c" />
+
+And `cmd_files.c`:
+
+```c title="src/cmd_files.c"
+/* Commands for files and directories. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "line.h"
+
+static void cmd_mounts(int argc, char **argv) {
+    (void)argc; (void)argv;
+    vfs_list_mounts();
+}
+
+/* Print one directory entry: called by vfs_list for each one. */
+static bool print_entry(const struct vfs_node *entry, void *context) {
+    (void)context;
+    if (entry->is_directory) kprintf("  %s/\n", entry->name);
+    else kprintf("  %s  (%lu bytes)\n", entry->name, entry->size);
+    return true;
+}
+
+static void cmd_ls(int argc, char **argv) {
+    const char *path = argc > 1 ? argv[1] : "/";
+    if (!vfs_list(path, print_entry, NULL)) kprintf("ls: no such directory: %s\n", path);
+}
+
+static void cmd_cat(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {             /* cat A B prints A, then B */
+        struct vfs_node file;
+        if (!vfs_find(argv[i], &file) || file.is_directory) {
+            kprintf("cat: no such file: %s\n", argv[i]);
+            continue;
+        }
+        uint8_t *data = vfs_read_file(&file);
+        if (data == NULL) {
+            kprintf("cat: could not read %s\n", argv[i]);
+            continue;
+        }
+        kprintf("%s", (char *)data);
+        if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
+        kfree(data);
+    }
+}
+
+/* "save FILE TEXT" and "append FILE TEXT": put a line of text in a file,
+   making the file if it does not exist. */
+static void save_text(int argc, char **argv, bool append) {
+    if (argc < 3) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *path = argv[1];
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file)) {
+        if (!vfs_create(path, false, &file)) {
+            kprintf("Could not create %s\n", path);
+            return;
+        }
+    } else if (file.is_directory) {
+        kprintf("%s is a directory\n", path);
+        return;
+    } else if (!append && !vfs_truncate(&file)) {
+        kprintf("Could not change %s (read-only?)\n", path);
+        return;
+    }
+    uint64_t offset = append ? file.size : 0;
+    size_t text_length = strlen(text);
+    if (vfs_write(&file, offset, text, text_length) != (int64_t)text_length ||
+        vfs_write(&file, offset + text_length, "\n", 1) != 1) {
+        kprintf("Could not write to %s\n", path);
+        return;
+    }
+    kprintf("%s is now %lu bytes\n", path, file.size);
+}
+
+static void cmd_save(int argc, char **argv) {
+    save_text(argc, argv, false);
+}
+
+static void cmd_append(int argc, char **argv) {
+    save_text(argc, argv, true);
+}
+
+static void cmd_mkdir(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    struct vfs_node dir;
+    for (int i = 1; i < argc; i++) {
+        if (!vfs_create(argv[i], true, &dir)) kprintf("mkdir: could not make %s\n", argv[i]);
+    }
+}
+
+static void cmd_rm(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (!vfs_remove(argv[i])) {
+            kprintf("rm: could not remove %s (missing, read-only, or a directory that is not empty)\n",
+                    argv[i]);
+        }
+    }
+}
+
+const struct command file_commands[] = {
+    { "mounts", "mounts",            "list the mounted file systems",            NEEDS_FILES, cmd_mounts },
+    { "ls",     "ls [DIR]",          "list a directory",                         NEEDS_FILES, cmd_ls },
+    { "cat",    "cat FILE...",       "print files",                              NEEDS_FILES, cmd_cat },
+    { "save",   "save FILE TEXT",    "make FILE hold one line, TEXT",            NEEDS_FILES, cmd_save },
+    { "append", "append FILE TEXT",  "add a line of TEXT to the end of FILE",    NEEDS_FILES, cmd_append },
+    { "mkdir",  "mkdir DIR...",      "make directories",                         NEEDS_FILES, cmd_mkdir },
+    { "rm",     "rm PATH...",        "remove files or empty directories",        NEEDS_FILES, cmd_rm },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<CodeInfo>
+<What>
+- Each command is a `static` function, listed in the table at the end of its file. The tables end with an entry whose name is `NULL`.
+- `run` and `start` take the program as `argv[1]`, and `shell_join` glues the remaining words back together as the program's arguments.
+- `run` waits for the program as before, but checks `keyboard_poll` every 20 ms. Ctrl+C kills the program with `thread_kill`.
+- `kill ID` stops a program that was started in the background with `start`.
+</What>
+<Why>
+- **`static` keeps names private.** Two files could both have a helper called `parse_number`; only the table is visible outside the file.
+- **Why throw other keys away while waiting?** The program does not read the keyboard (it has no system call for it), so keys typed while it runs would otherwise appear at the next prompt.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+The `Makefile` compiles every `.c` file in `src/`, so the new files are picked up. Run `make run`, then try the keys: type a line, press Left a few times and type in the middle; press Up to get an old line back; type `cat /rea` and press Tab.
+
+<Checkpoint>
+The serial log shows each line as it was when Enter was pressed:
+
+```text
+> echo first
+first
+> ls /bin/
+  cat  (8808 bytes)
+  copy  (8888 bytes)
+  crash  (8864 bytes)
+  hello  (8880 bytes)
+  twins  (12968 bytes)
+> cat /readme.txt 
+Welcome to the ext2 disk!
+This file is on disk 0, which your kernel mounts at /.
+> history
+    1  help
+    2  echo first
+    3  ls /bin/
+    4  cat /readme.txt
+    5  ls /bin/
+    6  history
+> !2
+echo first
+first
+> cat /nothing at all^C
+> cat /readme.txt
+Welcome to the ext2 disk!
+This file is on disk 0, which your kernel mounts at /.
+> help cat
+cat FILE...
+  print files
+> run /bin/twins
+Thread 2: I put my id in my_number, at address 0x0000000000402000
+^C
+> ps
+   0  running       1 ticks  main
+   1  ready       473 ticks  idle
+```
+
+`ls /b` and Tab became `ls /bin/`; `cat /rea` and Tab became `cat /readme.txt ` (with the space); Up twice brought back `ls /bin/`; Ctrl+R, then `rea` and Enter, ran `cat /readme.txt`; and Ctrl+C stopped `twins` in the middle of its five-second sleep.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Arrows type strange letters such as `H` and `P`**: those are the second bytes of the extended keys. Check that `extended` is set by `0xE0` and that `extended_key` is used for the byte after it.
+- **Ctrl+C prints `c`**: `ctrl_held` is never set. The left Ctrl key sends `0x1D` when pressed and `0x9D` when released.
+- **The cursor leaves inverted blocks behind**: something draws to the screen without going through `console_putc`, or `console_clear` does not reset `cursor_drawn`.
+- **Up shows nothing**: lines are added to the history after they run; check `line_history_add` is called in `shell_run`.
+- **Tab does nothing**: Tab arrives as `'\t'`. Check your scan code table has `'\t'` for scan code `0x0F`.
+- **Ctrl+C does not stop `run`**: `thread_kill` only stops threads that have an address space, so check that `user_run_program` sets `address_space` before the thread can run.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Extended keys arrive as two bytes, `0xE0` and a second byte. Giving them codes above 127 keeps them apart from text.
+- Ctrl with a letter is the letter's code with the top bits cleared, which is where names like "Ctrl+D is end of input" come from.
+- A line editor keeps the line in a buffer with a cursor, and redrawing the whole line after each key is simple and fast enough.
+- History is a ring buffer with ever-growing numbers; Tab completion asks the shell which words fit and adds the letters they share.
+- A table of commands lets `help`, Tab and error messages all come from one place.
+
+Next: [Step 29: Know where you are](/build/know-where-you-are) gives the shell a working directory, so you can `cd` around instead of typing full paths.
+</Summary>

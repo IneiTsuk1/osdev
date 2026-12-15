@@ -31,6 +31,10 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-25` | Step 25: Read an ext2 disk (`root/` holds the files for the ext2 disk) |
 | `step-26` | Step 26: Write files to ext2 |
 | `step-27` | Step 27: Let programs use files |
+| `step-28` | Step 28: Edit the command line (extra: a better terminal) |
+| `step-29` | Step 29: Know where you are |
+| `step-30` | Step 30: Work with files and text |
+| `step-31` | Step 31: Connect commands |
 
 Step 1 only installs tools, so it has no folder.
 

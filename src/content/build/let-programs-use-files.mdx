@@ -1147,4 +1147,6 @@ A program copied a file from the FAT32 disk to the ext2 disk through the VFS, th
 - The VFS made all of this file-system-agnostic: the same `copy` works between FAT32 and ext2.
 
 **Part 8 complete.** Your kernel has a virtual file system with two drivers, reads and writes a real ext2 disk that Linux's own tools agree with, and lets programs use files. From here, real systems add a file descriptor for the screen and keyboard, `fork` and `exec`, a block cache so the same block is not read from the disk again and again, and a journal for safe writes; the [file systems](/learn/file-systems) lesson covers them.
+
+Want a shell that feels like a real terminal? The first extra part starts with [Step 28: Edit the command line](/build/edit-the-command-line).
 </Summary>

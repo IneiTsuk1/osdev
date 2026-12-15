@@ -1,0 +1,1816 @@
+---
+title: "Step 29: Know where you are"
+description: Give the shell a working directory with pwd and cd, resolve relative paths, read the date from the CMOS clock, and make ls show hidden files, sizes, permissions and times.
+type: guide
+difficulty: intermediate
+category: better-terminal
+order: 29
+estimatedTime: 45
+architecture: x86-64
+prerequisites:
+  - edit-the-command-line
+related:
+  - file-systems
+  - timers
+sources:
+  - title: OSDev Wiki – CMOS
+    url: https://wiki.osdev.org/CMOS
+  - title: Linux manual page – path_resolution(7)
+    url: https://man7.org/linux/man-pages/man7/path_resolution.7.html
+  - title: Linux manual page – ls(1)
+    url: https://man7.org/linux/man-pages/man1/ls.1.html
+  - title: Howard Hinnant – chrono-Compatible Low-Level Date Algorithms
+    url: https://howardhinnant.github.io/date_algorithms.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn what a **working directory** is, and turn relative paths such as `../docs` into full ones.
+- Add `pwd` and `cd`, with `cd ..`, `cd -`, `cd ~` and plain `cd`.
+- Read the date and time from the **CMOS real-time clock**, and add `date` and `whoami`.
+- Keep each file's permissions, link count and time in the VFS, and show them with `ls -l`.
+- Show hidden files with `ls -a` and reverse the order with `ls -r`.
+</LearningObjectives>
+
+## Where am I?
+
+Every path you typed so far started at `/`. Real shells remember a **working directory** (also called the *current* directory), and a path that does not start with `/` is a **relative path**: it starts there. With the working directory at `/home`, `notes.txt` means `/home/notes.txt`.
+
+Two names are special in every directory: `.` is the directory itself, and `..` is the one above it. `~` is your **home directory**. Our shell has one user, so home is always `/home`.
+
+| You type | Working directory | Full path |
+| --- | --- | --- |
+| `notes.txt` | `/home` | `/home/notes.txt` |
+| `../bin/cat` | `/home` | `/bin/cat` |
+| `./work/../a.txt` | `/home` | `/home/a.txt` |
+| `~/x` | anywhere | `/home/x` |
+| `/readme.txt` | anywhere | `/readme.txt` |
+
+On Unix the working directory belongs to each **process**, not to the shell: a program started from `/home` opens `notes.txt` in `/home`. We do the same, so every thread gets a `cwd` of its own.
+
+<LearnMore slugs={['file-systems', 'timers']} />
+
+## Turning a path into a full path: src/path.h and src/path.c
+
+Create `path.h`:
+
+```c title="src/path.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+
+#define PATH_MAX 128
+#define HOME_DIR "/home"            /* where cd with no argument goes */
+
+/* Turn `input` into a full path with no ".", ".." or "//" in it.
+   A path that does not start with '/' is taken from `cwd`; "~" means
+   HOME_DIR. Writes PATH_MAX bytes at most. False if it is too long. */
+bool path_resolve(const char *cwd, const char *input, char *out);
+```
+
+And `path.c`:
+
+```c title="src/path.c"
+#include "path.h"
+#include "string.h"
+
+bool path_resolve(const char *cwd, const char *input, char *out) {
+    /* First glue together the whole path, unresolved. */
+    char joined[PATH_MAX * 2];
+    size_t length = 0;
+    const char *start;
+    if (input[0] == '~' && (input[1] == '\0' || input[1] == '/')) {
+        start = HOME_DIR;                         /* "~/x" is "/home/x" */
+        input++;
+    } else if (input[0] == '/') {
+        start = "";
+    } else {
+        start = cwd;
+    }
+    size_t start_length = strlen(start), input_length = strlen(input);
+    if (start_length + input_length + 2 > sizeof(joined)) return false;
+    memcpy(joined, start, start_length);
+    length = start_length;
+    joined[length++] = '/';
+    memcpy(joined + length, input, input_length + 1);
+
+    /* Then copy it name by name, dropping "." and taking a name off for "..". */
+    size_t used = 0;
+    const char *p = joined;
+    while (*p) {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        size_t n = 0;
+        while (p[n] && p[n] != '/') n++;
+        if (n == 1 && p[0] == '.') {
+            /* "." is where we are already */
+        } else if (n == 2 && p[0] == '.' && p[1] == '.') {
+            while (used > 0 && out[used - 1] != '/') used--;   /* back over the name */
+            if (used > 0) used--;                                /* and its '/' */
+        } else {
+            if (used + 1 + n + 1 > PATH_MAX) return false;
+            out[used++] = '/';
+            memcpy(out + used, p, n);
+            used += n;
+        }
+        p += n;
+    }
+    if (used == 0) out[used++] = '/';            /* everything cancelled out: the root */
+    out[used] = '\0';
+    return true;
+}
+```
+
+<CodeInfo>
+<What>
+- First the path is glued onto where it starts: the home directory for `~`, nothing for `/`, or the working directory. `docs/../a.txt` in `/home` becomes `/home/docs/../a.txt`.
+- Then it is copied one name at a time. `.` is skipped. `..` removes the last name already copied. Repeated slashes are skipped too.
+- If nothing is left, the answer is `/`.
+</What>
+<Why>
+- **Resolving in one place.** The shell, Tab completion, and the `open` system call all call `path_resolve`, so `..` works the same everywhere.
+- **`..` at the root stays at the root.** `/..` is `/`, as on every Unix system.
+- **No symbolic links.** Real systems resolve `..` while walking the disk, because a link can point somewhere else. We have no links, so doing it on the text is correct, and much simpler.
+- **`PATH_MAX` moves here.** Step 27 defined its own `PATH_MAX` in `syscall.c`. Now there is one, in `path.h`, used by everything.
+</Why>
+</CodeInfo>
+
+## A clock: src/rtc.h and src/rtc.c
+
+`ls -l` shows when a file was last changed, so the kernel needs to know the time. PCs have a **real-time clock** (RTC) in the CMOS chip, which keeps ticking on a small battery while the computer is off. QEMU gives it the host's time in UTC. Create `rtc.h`:
+
+```c title="src/rtc.h"
+#pragma once
+#include <stdint.h>
+
+/* A date and time, as the clock chip keeps it (UTC in QEMU). */
+struct date_time {
+    int year, month, day;           /* month 1-12, day 1-31   */
+    int hour, minute, second;
+};
+
+/* Read the battery-backed real-time clock in the CMOS chip. */
+void rtc_read(struct date_time *out);
+
+/* Seconds since 1 January 1970 (Unix time), as file systems store it. */
+uint32_t rtc_now(void);
+
+/* Convert between a date and Unix time. */
+uint32_t date_to_unix(const struct date_time *t);
+void unix_to_date(uint32_t seconds, struct date_time *out);
+
+/* 0 for Sunday, 1 for Monday, ... */
+int day_of_week(uint32_t seconds);
+```
+
+And `rtc.c`:
+
+```c title="src/rtc.c"
+#include <stdbool.h>
+#include "rtc.h"
+#include "io.h"
+
+/* The CMOS chip has 128 bytes of memory, read one at a time: write the
+   register number to port 0x70, then read its value from port 0x71. */
+#define CMOS_INDEX 0x70
+#define CMOS_DATA  0x71
+
+#define REG_SECONDS  0x00
+#define REG_MINUTES  0x02
+#define REG_HOURS    0x04
+#define REG_DAY      0x07
+#define REG_MONTH    0x08
+#define REG_YEAR     0x09
+#define REG_STATUS_A 0x0A           /* bit 7: an update is in progress   */
+#define REG_STATUS_B 0x0B           /* bit 2: binary, bit 1: 24-hour     */
+
+static uint8_t cmos_read(uint8_t reg) {
+    outb(CMOS_INDEX, reg | 0x80);   /* bit 7 set keeps NMIs switched off */
+    return inb(CMOS_DATA);
+}
+
+static void read_raw(struct date_time *t) {
+    while (cmos_read(REG_STATUS_A) & 0x80) { }   /* wait out an update */
+    t->second = cmos_read(REG_SECONDS);
+    t->minute = cmos_read(REG_MINUTES);
+    t->hour   = cmos_read(REG_HOURS);
+    t->day    = cmos_read(REG_DAY);
+    t->month  = cmos_read(REG_MONTH);
+    t->year   = cmos_read(REG_YEAR);
+}
+
+static bool same(const struct date_time *a, const struct date_time *b) {
+    return a->second == b->second && a->minute == b->minute && a->hour == b->hour &&
+           a->day == b->day && a->month == b->month && a->year == b->year;
+}
+
+/* Binary-coded decimal: 0x59 means 59. */
+static int from_bcd(int value) {
+    return (value & 0x0F) + (value >> 4) * 10;
+}
+
+void rtc_read(struct date_time *out) {
+    /* The clock can tick between two reads, giving 12:59:59 with the hour
+       from before and the minutes from after. Read until two reads agree. */
+    struct date_time last;
+    read_raw(out);
+    do {
+        last = *out;
+        read_raw(out);
+    } while (!same(out, &last));
+
+    uint8_t status_b = cmos_read(REG_STATUS_B);
+    bool pm = out->hour & 0x80;                  /* 12-hour clocks mark PM here */
+    out->hour &= 0x7F;
+    if (!(status_b & 0x04)) {                    /* the usual case: BCD */
+        out->second = from_bcd(out->second);
+        out->minute = from_bcd(out->minute);
+        out->hour   = from_bcd(out->hour);
+        out->day    = from_bcd(out->day);
+        out->month  = from_bcd(out->month);
+        out->year   = from_bcd(out->year);
+    }
+    if (!(status_b & 0x02)) {                    /* 12-hour clock */
+        out->hour %= 12;
+        if (pm) out->hour += 12;
+    }
+    out->year += 2000;                           /* the chip keeps two digits */
+}
+
+/* Days from 1 January 1970 to the given date, for any date after it.
+   This is the "days from civil" method, which treats March as the first
+   month so that the leap day comes last. */
+static int64_t days_from_date(int year, int month, int day) {
+    year -= month <= 2;
+    int64_t era = year / 400;
+    int64_t year_of_era = year - era * 400;
+    int64_t day_of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    return era * 146097 + day_of_era - 719468;
+}
+
+uint32_t date_to_unix(const struct date_time *t) {
+    int64_t days = days_from_date(t->year, t->month, t->day);
+    return days * 86400 + t->hour * 3600 + t->minute * 60 + t->second;
+}
+
+void unix_to_date(uint32_t seconds, struct date_time *out) {
+    int64_t days = seconds / 86400;
+    uint32_t rest = seconds % 86400;
+    out->hour = rest / 3600;
+    out->minute = rest / 60 % 60;
+    out->second = rest % 60;
+    /* The reverse of days_from_date. */
+    days += 719468;
+    int64_t era = days / 146097;
+    int64_t day_of_era = days - era * 146097;
+    int64_t year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    int64_t day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    int64_t mp = (5 * day_of_year + 2) / 153;
+    out->day = day_of_year - (153 * mp + 2) / 5 + 1;
+    out->month = mp < 10 ? mp + 3 : mp - 9;
+    out->year = year_of_era + era * 400 + (out->month <= 2);
+}
+
+uint32_t rtc_now(void) {
+    struct date_time t;
+    rtc_read(&t);
+    return date_to_unix(&t);
+}
+
+int day_of_week(uint32_t seconds) {
+    return (seconds / 86400 + 4) % 7;            /* 1 January 1970 was a Thursday */
+}
+```
+
+<CodeInfo>
+<What>
+- `cmos_read` writes a register number to port `0x70` and reads its value from port `0x71`.
+- `rtc_read` reads the seconds, minutes, hours, day, month and year, and reads them again until two reads agree.
+- Status register B says how the values are stored: bit 2 set means plain binary, clear means **BCD** (binary-coded decimal, where `0x59` means 59); bit 1 set means a 24-hour clock.
+- `date_to_unix` turns a date into **Unix time**, the seconds since 1 January 1970, and `unix_to_date` turns it back.
+- `day_of_week` counts from 1 January 1970, which was a Thursday.
+</What>
+<Why>
+- **Read until two reads agree.** The clock can tick between reading the minutes and the hours. Reading 12:59 then 13:00 halfway would give 13:59. Two equal reads in a row cannot have been split by a tick.
+- **Bit 7 of the index.** Port `0x70` also switches the CPU's non-maskable interrupt on and off with its top bit. Setting it keeps NMIs off, as the OSDev wiki advises while the CMOS is in use.
+- **Unix time on the disk.** ext2 stores times as Unix time, so the kernel can store `rtc_now()` straight in an inode.
+- **The date arithmetic.** Counting days with months that have different lengths and leap years is easy to get wrong. The "days from civil" method (see the sources) starts the year in March, so the leap day is the last day of the year, and every other month has a fixed length. It is short and has no loops.
+- **The year 2000 guess.** The chip only keeps two digits of the year. Adding 2000 is right until 2100. Some chips have a century register, but where it is differs between machines.
+</Why>
+</CodeInfo>
+
+## Times and permissions in the VFS: src/vfs.h
+
+`ls -l` shows more than a name and a size. Add three fields to `struct vfs_node`. Replace `vfs.h`:
+
+```c title="src/vfs.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* The virtual file system (VFS): one set of functions for files, whatever
+   file system they are stored in. Each file system driver fills in a
+   struct vfs_ops, and is "mounted" at a path such as "/" or "/fat". */
+
+#define VFS_NAME_MAX 64
+
+struct vfs_ops;
+
+/* One file or directory. */
+struct vfs_node {
+    char name[VFS_NAME_MAX];
+    bool is_directory;
+    uint64_t size;                  /* in bytes; 0 for directories         */
+    uint16_t mode;                  /* type and permissions, as in ext2    */
+    uint16_t links;                 /* how many names it has               */
+    uint32_t mtime;                 /* last changed, in Unix time          */
+    uint64_t id;                    /* the driver's own number for it      */
+    const struct vfs_ops *ops;      /* the driver that knows how to use it */
+};
+
+/* Called once for each entry when listing a directory.
+   Return false to stop early. */
+typedef bool (*vfs_visit)(const struct vfs_node *entry, void *context);
+
+/* What every file system driver provides. */
+struct vfs_ops {
+    const char *type;                                   /* such as "fat32" */
+    /* The root directory of the file system. */
+    void (*root)(struct vfs_node *out);
+    /* Find `name` (`length` characters, not '\0'-terminated) in a directory. */
+    bool (*lookup)(const struct vfs_node *dir, const char *name, size_t length,
+                   struct vfs_node *out);
+    /* Call `visit` for each entry in a directory. */
+    void (*list)(const struct vfs_node *dir, vfs_visit visit, void *context);
+    /* Copy up to `length` bytes, starting `offset` bytes into the file.
+       Returns how many bytes were copied (0 at the end), or -1 on error. */
+    int64_t (*read)(const struct vfs_node *file, uint64_t offset,
+                    void *buffer, uint64_t length);
+
+    /* The rest change the disk. A read-only driver leaves them NULL. */
+
+    /* Make a new, empty file or directory called `name` in `dir`. */
+    bool (*create)(const struct vfs_node *dir, const char *name, size_t length,
+                   bool directory, struct vfs_node *out);
+    /* Copy `length` bytes into the file at `offset`, growing it if needed.
+       Updates file->size. Returns bytes written, or -1 on error. */
+    int64_t (*write)(struct vfs_node *file, uint64_t offset,
+                     const void *buffer, uint64_t length);
+    /* Make the file empty, giving its blocks back. */
+    bool (*truncate)(struct vfs_node *file);
+    /* Delete `name` from `dir`. Directories must be empty. */
+    bool (*remove)(const struct vfs_node *dir, const char *name, size_t length);
+};
+
+/* Make a file system appear at `path`. Returns false if the table is full. */
+bool vfs_mount(const char *path, const struct vfs_ops *ops);
+
+/* Print the mount table. */
+void vfs_list_mounts(void);
+
+/* Find a file or directory by its path, such as "/docs/notes.txt".
+   A path without a leading '/' is treated as if it had one. */
+bool vfs_find(const char *path, struct vfs_node *out);
+
+/* List the directory at `path`. False if there is no such directory. */
+bool vfs_list(const char *path, vfs_visit visit, void *context);
+
+/* Read part of a file: see struct vfs_ops. */
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length);
+
+/* Read a whole file into memory from kmalloc, with a '\0' after the last
+   byte. The caller kfrees it. NULL on error. */
+uint8_t *vfs_read_file(const struct vfs_node *file);
+
+/* Make a new empty file (or directory) at `path`. Fails if it exists already,
+   if its directory does not exist, or if the file system is read-only. */
+bool vfs_create(const char *path, bool directory, struct vfs_node *out);
+
+/* Write to a file: see struct vfs_ops. -1 on error or if read-only. */
+int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length);
+
+/* Make a file empty. */
+bool vfs_truncate(struct vfs_node *file);
+
+/* Delete the file or empty directory at `path`. */
+bool vfs_remove(const char *path);
+```
+
+<CodeInfo>
+<What>
+- `mode` holds the type and permissions, in the same layout ext2 uses: `0x4000` for a directory, `0x8000` for a file, and nine permission bits.
+- `links` is how many names (directory entries) point at the file.
+- `mtime` is when the file last changed, in Unix time.
+</What>
+<Why>
+**ext2's layout for everyone.** Most file systems copy Unix's mode bits, and the ones that do not (like FAT) can make them up. Using one layout means `ls` never needs to know which file system a file is on.
+</Why>
+</CodeInfo>
+
+## ext2 fills them in: src/ext2.c
+
+The ext2 driver copies the three values from the inode. Add `#include "rtc.h"` at the top of `ext2.c`, then replace `make_node`:
+
+```c title="src/ext2.c (replace make_node)"
+static bool make_node(uint32_t number, const char *name, size_t length, struct vfs_node *out) {
+    struct inode in;
+    if (!read_inode(number, &in)) return false;
+    if (length >= VFS_NAME_MAX) length = VFS_NAME_MAX - 1;
+    memcpy(out->name, name, length);
+    out->name[length] = '\0';
+    out->is_directory = (in.mode & MODE_TYPE) == MODE_DIRECTORY;
+    out->size = out->is_directory ? 0 : in.size;
+    out->mode = in.mode;
+    out->links = in.links_count;
+    out->mtime = in.mtime;
+    out->id = number;
+    out->ops = &ext2_ops;
+    return true;
+}
+```
+
+In `ext2_create`, give the new inode the time it was made. Replace:
+
+```c title="src/ext2.c (in ext2_create, before)"
+    struct inode in;
+    memset(&in, 0, sizeof(in));
+    if (directory) {
+```
+
+with:
+
+```c title="src/ext2.c (in ext2_create, after)"
+    struct inode in;
+    memset(&in, 0, sizeof(in));
+    in.atime = in.ctime = in.mtime = rtc_now();  /* made just now */
+    if (directory) {
+```
+
+And replace `ext2_write` and `ext2_truncate`:
+
+```c title="src/ext2.c (replace ext2_write and ext2_truncate)"
+static int64_t ext2_write(struct vfs_node *file, uint64_t offset,
+                          const void *buffer, uint64_t length) {
+    struct inode in;
+    if (read_only || !read_inode(file->id, &in)) return -1;
+    if (offset + length > 0xFFFFFFFFull) return -1;   /* we only keep 32-bit sizes */
+    uint8_t *block_data = kmalloc(block_size);
+    if (block_data == NULL) return -1;
+
+    const uint8_t *in_data = buffer;
+    uint32_t near = group_of_inode(file->id);
+    uint64_t done = 0;
+    while (done < length) {
+        uint64_t position = offset + done;
+        uint32_t block = block_for_write(&in, position / block_size, near);
+        if (block == 0) break;                         /* disk full */
+        uint64_t start = position % block_size;
+        uint64_t chunk = block_size - start;
+        if (chunk > length - done) chunk = length - done;
+        /* Changing part of a block: read it first, to keep the rest. */
+        if (chunk < block_size && !read_block(block, block_data)) break;
+        memcpy(block_data + start, in_data + done, chunk);
+        if (!write_block(block, block_data)) break;
+        done += chunk;
+    }
+    kfree(block_data);
+
+    if (offset + done > in.size) in.size = offset + done;
+    in.mtime = in.ctime = rtc_now();             /* even a 0-byte write (touch) */
+    if (!write_inode(file->id, &in, false)) return -1;
+    file->size = in.size;
+    file->mtime = in.mtime;
+    return done;
+}
+
+static bool ext2_truncate(struct vfs_node *file) {
+    struct inode in;
+    if (read_only || !read_inode(file->id, &in)) return false;
+    free_all_blocks(&in);
+    in.mtime = in.ctime = rtc_now();
+    file->size = 0;
+    return write_inode(file->id, &in, false);
+}
+```
+
+<CodeInfo>
+<What>
+- `make_node` copies `mode`, `links_count` and `mtime` from the inode into the `vfs_node`.
+- A new file or directory gets the current time as its access, change and modification time.
+- Every write, and every truncate, sets the modification time (`mtime`) and the change time (`ctime`) to now, and `ext2_write` copies the new `mtime` into the caller's node.
+</What>
+<Why>
+- **Even a write of 0 bytes.** `touch` on a file that exists writes nothing at the end of it, only to mark it as changed now. So the time is set whatever the length.
+- **mtime and ctime.** Unix keeps three times: `atime` (last read), `mtime` (contents last changed) and `ctime` (the inode last changed, such as its permissions). We never update `atime`, because writing to the disk every time a file is read is slow; Linux has the `noatime` mount option for the same reason.
+</Why>
+</CodeInfo>
+
+## FAT makes them up: src/fat.c
+
+FAT has no permissions or link counts, and stores times in its own packed format, in local time. Add `#include "rtc.h"` at the top of `fat.c`, then replace `for_each_entry` and add `fat_time` above it:
+
+```c title="src/fat.c (replace for_each_entry, with fat_time above it)"
+/* FAT keeps a time (2 bytes) then a date (2 bytes), in local time:
+   time = hour << 11 | minute << 5 | seconds / 2
+   date = (year - 1980) << 9 | month << 5 | day */
+static uint32_t fat_time(const uint8_t *modified) {
+    uint16_t time = read16(modified), date = read16(modified + 2);
+    if (date == 0) return 0;
+    struct date_time t = {
+        .year = 1980 + (date >> 9), .month = (date >> 5) & 15, .day = date & 31,
+        .hour = time >> 11, .minute = (time >> 5) & 63, .second = (time & 31) * 2,
+    };
+    return date_to_unix(&t);
+}
+
+/* Call `visit` for every file and directory in the directory starting at `cluster`.
+   Stops early if `visit` returns false. */
+static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
+    uint8_t *buffer = kmalloc(cluster_bytes);
+    if (buffer == NULL) return;
+
+    while (cluster >= 2 && cluster < END_OF_CHAIN) {
+        if (!ata_read(drive, cluster_to_sector(cluster), sectors_per_cluster, buffer)) break;
+        struct dir_entry *entries = (struct dir_entry *)buffer;
+        for (uint32_t i = 0; i < cluster_bytes / sizeof(struct dir_entry); i++) {
+            struct dir_entry *e = &entries[i];
+            if (e->name[0] == 0x00) { kfree(buffer); return; }      /* no more entries */
+            if ((uint8_t)e->name[0] == 0xE5) continue;              /* deleted          */
+            if (e->attributes == ATTR_LONG_NAME) continue;          /* long-name piece  */
+            if (e->attributes & ATTR_VOLUME_ID) continue;           /* the disk's label */
+            if (e->name[0] == '.') continue;                        /* "." and ".."     */
+
+            bool directory = e->attributes & ATTR_DIRECTORY;
+            struct vfs_node entry = {
+                .is_directory = directory,
+                /* FAT has no permissions: everything looks like rwxr-xr-x
+                   or rw-r--r--, as Linux shows FAT disks. */
+                .mode         = directory ? 0x4000 | 0755 : 0x8000 | 0644,
+                .links        = 1,
+                .mtime        = fat_time(e->modified),
+                .id           = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
+                .size         = e->size,
+                .ops          = &fat_ops,
+            };
+            format_name(e, entry.name);
+            if (!visit(&entry, context)) { kfree(buffer); return; }
+        }
+        cluster = next_cluster(cluster);
+    }
+    kfree(buffer);
+}
+```
+
+And replace `fat_root`:
+
+```c title="src/fat.c (replace fat_root)"
+static void fat_root(struct vfs_node *out) {
+    *out = (struct vfs_node){ .name = "/", .is_directory = true, .mode = 0x4000 | 0755,
+                              .links = 1, .id = root_cluster, .ops = &fat_ops };
+}
+```
+
+<CodeInfo>
+<What>
+- `fat_time` unpacks a FAT time and date. The time is `hour << 11 | minute << 5 | seconds / 2`, the date is `(year - 1980) << 9 | month << 5 | day`.
+- Every FAT entry gets `0755` (`rwxr-xr-x`) for a directory and `0644` (`rw-r--r--`) for a file, and one link.
+</What>
+<Why>
+- **Two seconds at a time.** Five bits can only count to 31, so FAT stores seconds divided by two.
+- **Local time.** FAT was made for DOS, which had no idea of time zones. We treat the time as UTC; a real system would use the time zone the user chose.
+- **Made-up permissions are normal.** Linux does the same when it mounts a FAT disk (the `fmask` and `dmask` options choose the bits).
+</Why>
+</CodeInfo>
+
+## Programs get a working directory: src/thread.h, src/user.h, src/user.c and src/syscall.c
+
+Each thread gets a `cwd`. Replace `thread.h`:
+
+```c title="src/thread.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include "path.h"
+
+#define MAX_FILES 8              /* open files per thread         */
+#define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+
+struct open_file;                /* defined in syscall.c          */
+
+enum thread_state {
+    THREAD_READY,       /* waiting for its turn on the CPU */
+    THREAD_RUNNING,     /* on the CPU right now            */
+    THREAD_SLEEPING,    /* waiting for a time to pass      */
+    THREAD_BLOCKED,     /* waiting for an event, such as a key press */
+    THREAD_DEAD,        /* finished, waiting to be cleaned up */
+};
+
+struct thread {
+    uint64_t rsp;               /* saved stack pointer while not running */
+    int id;
+    char name[16];
+    enum thread_state state;
+    uint64_t cpu_ticks;         /* timer ticks spent running */
+    uint64_t wake_tick;         /* when a sleeping thread wakes up */
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    void (*entry)(void *);      /* the function the thread runs */
+    void *arg;
+    void *stack;                /* its stack, from kmalloc */
+    struct open_file *files[MAX_FILES];   /* a user program's open files */
+    char args[ARGS_MAX];        /* the text after the program's name */
+    char cwd[PATH_MAX];         /* its working directory, for relative paths */
+    struct thread *next;        /* all threads form a ring */
+};
+
+/* Turn the code that is running now (kmain) into thread 0, "main",
+   and start the idle thread. */
+void threads_init(void);
+
+/* The thread that is running now. */
+struct thread *thread_current(void);
+
+/* Let other threads run for at least `ms` milliseconds. */
+void thread_sleep(uint64_t ms);
+
+/* Stop running until thread_unblock is called. Call with interrupts off,
+   after recording somewhere that this thread is waiting. */
+void thread_block(void);
+
+/* Make a blocked thread ready to run again. Safe to call from interrupts. */
+void thread_unblock(struct thread *t);
+
+/* Start a new thread that runs entry(arg). Returns NULL if out of memory. */
+struct thread *thread_create(const char *name, void (*entry)(void *), void *arg);
+
+/* Give the CPU to the next ready thread. Returns when it is our turn again. */
+void thread_yield(void);
+
+/* End the running thread. Called automatically when its function returns. */
+__attribute__((noreturn)) void thread_exit(void);
+
+/* Called by the timer on every tick: counts CPU time and decides when
+   the running thread's time slice is used up. */
+void scheduler_tick(uint64_t now);
+
+/* Called at the end of every hardware interrupt: switch threads if the
+   time slice is used up. */
+void thread_preempt(void);
+
+/* Is the thread with this id still alive (not finished)? */
+bool thread_exists(int id);
+
+/* Stop the user program running in thread `id` (as Ctrl+C does).
+   False if there is no such user thread. */
+bool thread_kill(int id);
+
+/* How many threads have not finished yet. */
+int threads_alive(void);
+
+/* Print a line for every thread. */
+void thread_list(void);
+```
+
+`user_run_program` copies the shell's working directory into the program's thread. Replace `user.h`:
+
+```c title="src/user.h"
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+/* Where user programs live in the address space. */
+#define USER_CODE_START 0x0000000000400000ull   /* 4 MiB                    */
+#define USER_STACK_TOP  0x00007FFFFFFFF000ull   /* near the top of the lower half */
+#define USER_STACK_SIZE (16 * 1024)
+#define USER_SPACE_END  0x0000800000000000ull   /* the lower half ends here */
+
+/* Load an ELF program and start a thread that runs it in user mode.
+   `args` is the text the program can ask for with the args system call,
+   and `cwd` the directory its relative paths start from.
+   Returns the thread's id, or -1 if the program could not be loaded. */
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args,
+                     const char *cwd);
+```
+
+And `user.c`:
+
+```c title="src/user.c"
+#include <stdbool.h>
+#include "user.h"
+#include "elf.h"
+#include "thread.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
+
+/* In usermode.asm. */
+void enter_user_mode(uint64_t rip, uint64_t rsp);
+
+/* Map `size` bytes of fresh, zeroed memory at `virt` for user mode. */
+static bool map_user_memory(uint64_t space, uint64_t virt, uint64_t size, uint64_t flags) {
+    for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map_user(space, virt + offset, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* The new thread starts here, in the kernel, then leaves for user mode. */
+static void user_thread_entry(void *arg) {
+    uint64_t entry = (uint64_t)arg;      /* each program has its own entry point */
+    enter_user_mode(entry, USER_STACK_TOP);
+}
+
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args,
+                     const char *cwd) {
+    /* Every program gets an address space of its own. */
+    uint64_t space = vmm_create_address_space();
+    if (space == 0) return -1;
+
+    uint64_t entry;
+    if (!elf_load(space, elf, size, &entry) ||
+        !map_user_memory(space, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE,
+                         PTE_WRITABLE | PTE_NO_EXECUTE)) {
+        vmm_free_address_space(space);
+        return -1;
+    }
+
+    /* Interrupts off, so the new thread cannot run before it knows its
+       address space. */
+    uint64_t flags = interrupts_off();
+    struct thread *t = thread_create(name, user_thread_entry, (void *)entry);
+    if (t) {
+        t->address_space = space;
+        size_t length = strlen(args);
+        if (length > ARGS_MAX - 1) length = ARGS_MAX - 1;
+        memcpy(t->args, args, length);          /* thread_create zeroed the rest */
+        length = strlen(cwd);
+        if (length > PATH_MAX - 1) length = PATH_MAX - 1;
+        memcpy(t->cwd, cwd, length);
+    }
+    interrupts_restore(flags);
+    if (t == NULL) {
+        vmm_free_address_space(space);
+        return -1;
+    }
+    return t->id;
+}
+```
+
+In `syscall.c`, add `#include "path.h"`, delete the line `#define PATH_MAX  128`, and replace `sys_open`:
+
+```c title="src/syscall.c (replace sys_open)"
+static int64_t sys_open(uint64_t path_address, uint64_t mode) {
+    char given[PATH_MAX], path[PATH_MAX];
+    struct thread *t = thread_current();
+    if (mode > OPEN_APPEND || !copy_string_from_user(given, path_address, sizeof(given)) ||
+        !path_resolve(t->cwd, given, path)) {      /* relative to the program's cwd */
+        return -1;
+    }
+    int fd = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (t->files[i] == NULL) { fd = i; break; }
+    }
+    if (fd < 0) return -1;                                   /* too many open */
+
+    struct open_file *f = kmalloc(sizeof(*f));
+    if (f == NULL) return -1;
+    bool exists = vfs_find(path, &f->node);
+    bool ok;
+    if (mode == OPEN_READ) {
+        ok = exists && !f->node.is_directory;
+    } else if (!exists) {
+        ok = vfs_create(path, false, &f->node);              /* make a new file */
+    } else {
+        ok = !f->node.is_directory &&
+             (mode == OPEN_APPEND || vfs_truncate(&f->node));
+    }
+    if (!ok) {
+        kfree(f);
+        return -1;
+    }
+    f->mode = mode;
+    f->offset = mode == OPEN_APPEND ? f->node.size : 0;
+    t->files[fd] = f;
+    return fd;
+}
+```
+
+<CodeInfo>
+<What>
+- `struct thread` has a `cwd` of `PATH_MAX` bytes.
+- `user_run_program` takes a `cwd` and copies it into the thread with the arguments.
+- `sys_open` copies the path from the program, then resolves it against the thread's `cwd` before looking it up.
+</What>
+<Why>
+- **The kernel resolves the path.** The program does not need to know its working directory to open `note.txt`. This is how Unix works too: the kernel keeps each process's working directory, and every system call that takes a path uses it.
+- **Kernel threads have an empty `cwd`.** `thread_create` zeroes the thread, and `path_resolve` treats an empty working directory as `/`.
+</Why>
+</CodeInfo>
+
+## The shell: src/shell.h and src/shell.c
+
+The shell keeps the working directory, shows it in the prompt, and starts in `/home` if it exists. Replace `shell.h`:
+
+```c title="src/shell.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+
+/* What a command needs before it can run. */
+enum needs { NEEDS_NOTHING, NEEDS_DISK, NEEDS_FILES };
+
+/* One shell command. argv[0] is the command's own name. */
+struct command {
+    const char *name;
+    const char *usage;              /* how to type it, for help and errors */
+    const char *about;              /* what it does, in one line           */
+    enum needs needs;
+    void (*run)(int argc, char **argv);
+};
+
+/* The command tables, each ending with an entry whose name is NULL. */
+extern const struct command system_commands[];   /* cmd_system.c */
+extern const struct command file_commands[];     /* cmd_files.c  */
+
+#define MAX_ARGS 16
+
+/* The working directory: where paths that do not start with '/' begin. */
+const char *shell_cwd(void);
+void shell_set_cwd(const char *path);
+
+/* Turn a path typed by the user into a full path (PATH_MAX bytes), using
+   the working directory. Prints an error and returns false if too long. */
+bool shell_path(const char *input, char *out);
+
+/* Print "Usage: ..." for the command called `name`. */
+void shell_usage(const char *name);
+
+/* Join argv[from] to argv[argc - 1] with spaces, into `out` (`size` bytes). */
+void shell_join(int argc, char **argv, int from, char *out, size_t size);
+
+/* Read commands from the keyboard and run them. Never returns.
+   `have_disk` and `have_files` say whether the disk and file commands can be used. */
+void shell_run(bool have_disk, bool have_files);
+```
+
+And `shell.c`:
+
+```c title="src/shell.c"
+#include <stdint.h>
+#include "shell.h"
+#include "line.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "path.h"
+
+static bool disk_ready;
+static bool files_ready;
+static char cwd[PATH_MAX] = "/";
+
+const char *shell_cwd(void) {
+    return cwd;
+}
+
+void shell_set_cwd(const char *path) {
+    memcpy(cwd, path, strlen(path) + 1);         /* already a full path */
+}
+
+bool shell_path(const char *input, char *out) {
+    if (path_resolve(cwd, input, out)) return true;
+    kprintf("Path too long: %s\n", input);
+    return false;
+}
+
+/* ---- The commands the shell itself provides ----------------------------- */
+
+static void cmd_help(int argc, char **argv);
+static void cmd_history(int argc, char **argv);
+
+static void cmd_clear(int argc, char **argv) {
+    (void)argc; (void)argv;
+    console_clear();
+}
+
+static const struct command shell_commands[] = {
+    { "help",    "help [COMMAND]", "list the commands, or explain one", NEEDS_NOTHING, cmd_help },
+    { "history", "history",        "list the commands you typed, numbered for !N", NEEDS_NOTHING, cmd_history },
+    { "clear",   "clear",          "clear the screen (or press Ctrl+L)", NEEDS_NOTHING, cmd_clear },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = { shell_commands, system_commands, file_commands };
+#define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
+
+static const struct command *find_command(const char *name) {
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            if (strcmp(c->name, name) == 0) return c;
+        }
+    }
+    return NULL;
+}
+
+static void cmd_help(int argc, char **argv) {
+    if (argc > 1) {
+        const struct command *c = find_command(argv[1]);
+        if (c == NULL) kprintf("help: no command called %s\n", argv[1]);
+        else kprintf("%s\n  %s\n", c->usage, c->about);
+        return;
+    }
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            kprintf("  %s", c->usage);
+            for (size_t i = strlen(c->usage); i < 22; i++) kprintf(" ");   /* line up */
+            kprintf("%s\n", c->about);
+        }
+    }
+    kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+}
+
+static void cmd_history(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int n = line_history_first(); n <= line_history_last(); n++) {
+        kprintf("%5d  %s\n", n, line_history_get(n));
+    }
+}
+
+void shell_usage(const char *name) {
+    const struct command *c = find_command(name);
+    if (c) kprintf("Usage: %s\n", c->usage);
+}
+
+void shell_join(int argc, char **argv, int from, char *out, size_t size) {
+    size_t used = 0;
+    for (int i = from; i < argc; i++) {
+        for (const char *p = argv[i]; *p && used + 1 < size; p++) out[used++] = *p;
+        if (i + 1 < argc && used + 1 < size) out[used++] = ' ';
+    }
+    out[used] = '\0';
+}
+
+/* ---- Tab completion ----------------------------------------------------- */
+
+static line_add_fn adding;          /* where completions go */
+static char completion_dir[LINE_MAX];   /* the "docs/" part of "docs/A-L" */
+
+static bool add_file(const struct vfs_node *entry, void *context) {
+    (void)context;
+    char candidate[MATCH_MAX];
+    size_t dir_length = strlen(completion_dir);
+    size_t name_length = strlen(entry->name);
+    if (dir_length + name_length + 2 > sizeof(candidate)) return true;
+    memcpy(candidate, completion_dir, dir_length);
+    memcpy(candidate + dir_length, entry->name, name_length);
+    size_t n = dir_length + name_length;
+    if (entry->is_directory) candidate[n++] = '/';
+    candidate[n] = '\0';
+    adding(candidate);
+    return true;
+}
+
+static void complete(const char *word, size_t length, int word_number, line_add_fn add) {
+    if (word_number == 0) {                      /* the first word: a command */
+        for (size_t t = 0; t < TABLE_COUNT; t++) {
+            for (const struct command *c = tables[t]; c->name; c++) add(c->name);
+        }
+        return;
+    }
+    if (!files_ready) return;
+    /* Any later word: a path. List the directory part, offer the names in it. */
+    size_t slash = length;
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    memcpy(completion_dir, word, slash);
+    completion_dir[slash] = '\0';
+    adding = add;
+    char dir[PATH_MAX];                          /* relative to the working directory */
+    if (path_resolve(cwd, slash ? completion_dir : ".", dir)) vfs_list(dir, add_file, NULL);
+}
+
+/* ---- Running a line ----------------------------------------------------- */
+
+/* Split `line` into words at spaces, in place. Returns how many. */
+static int split_words(char *line, char **argv) {
+    int argc = 0;
+    char *p = line;
+    while (*p) {
+        while (*p == ' ') *p++ = '\0';
+        if (*p == '\0') break;
+        if (argc == MAX_ARGS) {
+            kprintf("Too many words: at most %d\n", MAX_ARGS);
+            return 0;
+        }
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
+    }
+    return argc;
+}
+
+/* "!!" is the last command, "!N" is command number N from `history`.
+   Returns false if there is no such command. */
+static bool expand_history(char *line) {
+    if (line[0] != '!') return true;
+    const char *found;
+    if (strcmp(line, "!!") == 0) {
+        found = line_history_get(line_history_last());
+    } else {
+        int n = 0;
+        for (const char *p = line + 1; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        found = line_history_get(n);
+    }
+    if (found == NULL) {
+        kprintf("%s: no such command in the history\n", line);
+        return false;
+    }
+    memcpy(line, found, strlen(found) + 1);
+    kprintf("%s\n", line);                       /* show what is being run */
+    return true;
+}
+
+static void run_line(char *line) {
+    char *argv[MAX_ARGS];
+    int argc = split_words(line, argv);
+    if (argc == 0) return;
+    const struct command *c = find_command(argv[0]);
+    if (c == NULL) {
+        kprintf("Unknown command: %s (type help)\n", argv[0]);
+    } else if (c->needs == NEEDS_DISK && !disk_ready) {
+        kprintf("No disk.\n");
+    } else if (c->needs == NEEDS_FILES && !files_ready) {
+        kprintf("No file system.\n");
+    } else {
+        c->run(argc, argv);
+    }
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    char copy[LINE_MAX];
+    char prompt[PATH_MAX + 8];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    struct vfs_node home;                        /* start at home, if there is one */
+    if (files_ready && vfs_find(HOME_DIR, &home) && home.is_directory) shell_set_cwd(HOME_DIR);
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        /* The prompt shows where you are, such as "root:/home> ". */
+        size_t n = strlen(cwd);
+        memcpy(prompt, "root:", 5);
+        memcpy(prompt + 5, cwd, n);
+        memcpy(prompt + 5 + n, "> ", 3);
+        enum line_result result = line_read(prompt, line, complete);
+        if (result == LINE_END) {
+            kprintf("(Ctrl+D ends a session, but this shell is all there is. Type reboot to restart.)\n");
+            continue;
+        }
+        size_t length = strlen(line);            /* Tab can leave a space at the end */
+        while (length > 0 && line[length - 1] == ' ') line[--length] = '\0';
+        if (result == LINE_CANCELLED || !expand_history(line)) continue;
+        line_history_add(line);
+        memcpy(copy, line, sizeof(copy));        /* split_words changes its line */
+        run_line(copy);
+    }
+}
+```
+
+<ExampleFile path="step-29/src/shell.c" />
+
+<CodeInfo>
+<What>
+- `cwd` is the shell's working directory. `shell_cwd` reads it and `shell_set_cwd` changes it.
+- `shell_path` turns what the user typed into a full path, and prints an error if it would be too long. Every command that takes a path calls it.
+- Tab completion lists the directory relative to the working directory, so `cat wel` and Tab finds `welcome.txt` in `/home`.
+- The prompt is `root:` and the working directory, such as `root:/home> `.
+</What>
+<Why>
+**The prompt says where you are.** Without it, you would type `pwd` all the time. Most Linux shells show the user, the machine and the directory; we show the user and the directory.
+</Why>
+</CodeInfo>
+
+## New commands: src/cmd_system.c
+
+`date` prints the time from the RTC, and `whoami` prints `root`. `run` and `start` now look for a program in `/bin` when its name has no `/`, so `run cat note.txt` works from anywhere, and they pass the working directory on. Replace `cmd_system.c`:
+
+```c title="src/cmd_system.c"
+/* Commands about the machine, threads and programs. */
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+
+/* Read a decimal number. False if `text` is not one. */
+static bool parse_number(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+static void cmd_echo(int argc, char **argv) {
+    char text[LINE_MAX];
+    shell_join(argc, argv, 1, text, sizeof(text));
+    kprintf("%s\n", text);
+}
+
+static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const month_names[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+static void cmd_date(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint32_t now = rtc_now();
+    struct date_time t;
+    unix_to_date(now, &t);
+    kprintf("%s %d %s %d %02d:%02d:%02d UTC\n", day_names[day_of_week(now)], t.day,
+            month_names[t.month - 1], t.year, t.hour, t.minute, t.second);
+}
+
+static void cmd_whoami(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* There are no user accounts yet: everything runs as the all-powerful
+       user that Unix calls root. */
+    kprintf("root\n");
+}
+
+static void cmd_uptime(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t t = timer_ticks();
+    kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+}
+
+static void cmd_mem(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+}
+
+static void cmd_lspci(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pci_list();
+}
+
+static void cmd_disk(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                    ata_sector_count(d), ata_sector_count(d) / 2048);
+    }
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void cmd_sector(int argc, char **argv) {
+    uint32_t lba;
+    if (argc != 2 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        kprintf("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put some text at the start of a sector of disk 0, and zeros after it. */
+static void cmd_write(int argc, char **argv) {
+    uint32_t lba;
+    if (argc < 3 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else kprintf("Could not write sector %u\n", lba);
+}
+
+static void cmd_ps(int argc, char **argv) {
+    (void)argc; (void)argv;
+    thread_list();
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct thread *t = thread_create("primes", count_primes, NULL);
+    if (t) kprintf("Started thread %d\n", t->id);
+    else kprintf("Out of memory\n");
+}
+
+static void cmd_sleep(int argc, char **argv) {
+    uint32_t seconds;
+    if (argc != 2 || !parse_number(argv[1], &seconds)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    thread_sleep(seconds * 1000);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void cmd_race(int argc, char **argv) {
+    bool use_lock = argc == 2 && strcmp(argv[1], "lock") == 0;
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. argv[1] is its
+   path; the words after it are its arguments. If `wait` is true, wait
+   until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+static void run_program(int argc, char **argv, bool wait) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    /* A name with no '/' in it, such as "cat", means a program in /bin. */
+    char path[PATH_MAX];
+    bool has_slash = false;
+    for (const char *p = argv[1]; *p; p++) if (*p == '/') has_slash = true;
+    if (has_slash) {
+        if (!shell_path(argv[1], path)) return;
+    } else {
+        if (strlen(argv[1]) + 6 > sizeof(path)) return;
+        memcpy(path, "/bin/", 5);
+        memcpy(path + 5, argv[1], strlen(argv[1]) + 1);
+    }
+    char args[ARGS_MAX];
+    shell_join(argc, argv, 2, args, sizeof(args));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd());
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    /* Wait for it without using the CPU, but look at the keyboard every
+       20 ms: Ctrl+C stops the program. Other keys are thrown away. */
+    while (thread_exists(id)) {
+        if (keyboard_poll() == CTRL('c')) {
+            thread_kill(id);
+            kprintf("^C\n");
+            break;
+        }
+        thread_sleep(20);
+    }
+}
+
+static void cmd_run(int argc, char **argv) {
+    run_program(argc, argv, true);
+}
+
+static void cmd_start(int argc, char **argv) {
+    run_program(argc, argv, false);
+}
+
+static void cmd_kill(int argc, char **argv) {
+    uint32_t id;
+    if (argc != 2 || !parse_number(argv[1], &id)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!thread_kill(id)) kprintf("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_reboot(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+const struct command system_commands[] = {
+    { "echo",   "echo TEXT",         "print TEXT",                               NEEDS_NOTHING, cmd_echo },
+    { "date",   "date",              "show the date and time (from the CMOS clock)", NEEDS_NOTHING, cmd_date },
+    { "whoami", "whoami",            "show which user you are",                  NEEDS_NOTHING, cmd_whoami },
+    { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
+    { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
+    { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },
+    { "disk",   "disk",              "list the disks",                           NEEDS_DISK,    cmd_disk },
+    { "sector", "sector N",          "show sector N of disk 0",                  NEEDS_DISK,    cmd_sector },
+    { "write",  "write N TEXT",      "put TEXT in sector N of disk 0 (careful!)", NEEDS_DISK,   cmd_write },
+    { "ps",     "ps",                "list the threads",                         NEEDS_NOTHING, cmd_ps },
+    { "spawn",  "spawn",             "count primes in a background thread",      NEEDS_NOTHING, cmd_spawn },
+    { "sleep",  "sleep N",           "wait N seconds",                           NEEDS_NOTHING, cmd_sleep },
+    { "race",   "race [lock]",       "show a race between two threads",          NEEDS_NOTHING, cmd_race },
+    { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
+    { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
+    { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<ExampleFile path="step-29/src/cmd_system.c" />
+
+<CodeInfo>
+<What>
+- `cmd_date` turns `rtc_now()` back into a date and prints it as `Tue 15 Dec 2026 01:45:17 UTC`.
+- `cmd_whoami` prints `root`.
+- In `run_program`, a name without `/` becomes `/bin/NAME`; any other name is resolved with `shell_path`.
+</What>
+<Why>
+- **Why `root`?** Unix calls its all-powerful user `root`. Our kernel has no users or permissions yet, so everything runs with full power, which is what `root` means.
+- **A search path, simplified.** Real shells look for programs in every directory listed in the `PATH` variable. Ours has one, `/bin`.
+</Why>
+</CodeInfo>
+
+## pwd, cd, ls and touch: src/cmd_files.c
+
+Replace `cmd_files.c`:
+
+```c title="src/cmd_files.c"
+/* Commands for files and directories. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+#include "console.h"
+
+/* ---- Where am I? -------------------------------------------------------- */
+
+static char previous_dir[PATH_MAX] = "/";       /* for "cd -" */
+
+static void cmd_pwd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%s\n", shell_cwd());
+}
+
+static void cmd_cd(int argc, char **argv) {
+    const char *target = argc > 1 ? argv[1] : "~";      /* no argument: go home */
+    char path[PATH_MAX];
+    if (strcmp(target, "-") == 0) {
+        memcpy(path, previous_dir, sizeof(path));
+        kprintf("%s\n", path);                           /* "cd -" says where it went */
+    } else if (!shell_path(target, path)) {
+        return;
+    }
+    struct vfs_node dir;
+    if (!vfs_find(path, &dir) || !dir.is_directory) {
+        kprintf("cd: no such directory: %s\n", target);
+        return;
+    }
+    memcpy(previous_dir, shell_cwd(), strlen(shell_cwd()) + 1);
+    shell_set_cwd(path);
+}
+
+static void cmd_mounts(int argc, char **argv) {
+    (void)argc; (void)argv;
+    vfs_list_mounts();
+}
+
+/* ---- ls ----------------------------------------------------------------- */
+
+/* The entries of one directory, gathered so they can be sorted. */
+struct listing {
+    struct vfs_node *entries;
+    int count, capacity;
+    bool all;                                    /* -a: hidden names too */
+};
+
+static bool add_entry(struct listing *l, const struct vfs_node *entry) {
+    if (l->count == l->capacity) {               /* full: make room for twice as many */
+        int capacity = l->capacity ? l->capacity * 2 : 16;
+        struct vfs_node *bigger = kmalloc(capacity * sizeof(struct vfs_node));
+        if (bigger == NULL) return false;
+        memcpy(bigger, l->entries, l->count * sizeof(struct vfs_node));
+        kfree(l->entries);
+        l->entries = bigger;
+        l->capacity = capacity;
+    }
+    l->entries[l->count++] = *entry;
+    return true;
+}
+
+static bool collect(const struct vfs_node *entry, void *context) {
+    struct listing *l = context;
+    if (entry->name[0] == '.' && !l->all) return true;   /* hidden: skip */
+    return add_entry(l, entry);
+}
+
+/* "drwxr-xr-x" from a mode. */
+static void mode_string(uint16_t mode, char *out) {
+    out[0] = (mode & 0xF000) == 0x4000 ? 'd' : '-';
+    const char *letters = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
+    out[10] = '\0';
+}
+
+static void print_long(const struct vfs_node *e) {
+    char mode[11];
+    mode_string(e->mode, mode);
+    struct date_time t;
+    unix_to_date(e->mtime, &t);
+    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s\n", mode, e->links, e->size,
+            t.year, t.month, t.day, t.hour, t.minute, e->name, e->is_directory ? "/" : "");
+}
+
+static void cmd_ls(int argc, char **argv) {
+    bool all = false, long_format = false, reverse = false;
+    const char *target = ".";
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') {        /* flags, such as -la */
+            for (const char *f = argv[i] + 1; *f; f++) {
+                if (*f == 'a') all = true;
+                else if (*f == 'l') long_format = true;
+                else if (*f == 'r') reverse = true;
+                else {
+                    kprintf("ls: unknown option -%c\n", *f);
+                    shell_usage(argv[0]);
+                    return;
+                }
+            }
+        } else {
+            target = argv[i];
+        }
+    }
+    char path[PATH_MAX];
+    if (!shell_path(target, path)) return;
+    struct vfs_node node;
+    if (!vfs_find(path, &node)) {
+        kprintf("ls: no such file or directory: %s\n", target);
+        return;
+    }
+
+    struct listing l = { NULL, 0, 0, all };
+    if (!node.is_directory) {
+        add_entry(&l, &node);                    /* ls FILE shows just that file */
+    } else {
+        if (all) {                               /* -a also shows "." and ".." */
+            struct vfs_node dot = node, dotdot;
+            memcpy(dot.name, ".", 2);
+            add_entry(&l, &dot);
+            char parent[PATH_MAX];
+            if (path_resolve(path, "..", parent) && vfs_find(parent, &dotdot)) {
+                memcpy(dotdot.name, "..", 3);
+                add_entry(&l, &dotdot);
+            }
+        }
+        vfs_list(path, collect, &l);
+    }
+
+    /* Sort by name (insertion sort: fine for a few hundred entries). */
+    for (int i = 1; i < l.count; i++) {
+        struct vfs_node e = l.entries[i];
+        int j = i - 1;
+        while (j >= 0 && (strcmp(l.entries[j].name, e.name) > 0) != reverse) {
+            l.entries[j + 1] = l.entries[j];
+            j--;
+        }
+        l.entries[j + 1] = e;
+    }
+
+    if (long_format) {
+        for (int i = 0; i < l.count; i++) print_long(&l.entries[i]);
+    } else {
+        /* Names across the screen, as many as fit on each line. */
+        size_t width = console_columns(), used = 0;
+        for (int i = 0; i < l.count; i++) {
+            size_t n = strlen(l.entries[i].name) + (l.entries[i].is_directory ? 1 : 0) + 2;
+            if (used > 0 && used + n > width) {
+                kprintf("\n");
+                used = 0;
+            }
+            kprintf("%s%s  ", l.entries[i].name, l.entries[i].is_directory ? "/" : "");
+            used += n;
+        }
+        if (used > 0) kprintf("\n");
+    }
+    kfree(l.entries);
+}
+
+/* ---- Reading and writing files ------------------------------------------ */
+
+static void cmd_cat(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {             /* cat A B prints A, then B */
+        char path[PATH_MAX];
+        struct vfs_node file;
+        if (!shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &file) || file.is_directory) {
+            kprintf("cat: no such file: %s\n", argv[i]);
+            continue;
+        }
+        uint8_t *data = vfs_read_file(&file);
+        if (data == NULL) {
+            kprintf("cat: could not read %s\n", argv[i]);
+            continue;
+        }
+        kprintf("%s", (char *)data);
+        if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
+        kfree(data);
+    }
+}
+
+/* "save FILE TEXT" and "append FILE TEXT": put a line of text in a file,
+   making the file if it does not exist. */
+static void save_text(int argc, char **argv, bool append) {
+    if (argc < 3) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char path[PATH_MAX];
+    if (!shell_path(argv[1], path)) return;
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file)) {
+        if (!vfs_create(path, false, &file)) {
+            kprintf("Could not create %s\n", argv[1]);
+            return;
+        }
+    } else if (file.is_directory) {
+        kprintf("%s is a directory\n", argv[1]);
+        return;
+    } else if (!append && !vfs_truncate(&file)) {
+        kprintf("Could not change %s (read-only?)\n", argv[1]);
+        return;
+    }
+    uint64_t offset = append ? file.size : 0;
+    size_t text_length = strlen(text);
+    if (vfs_write(&file, offset, text, text_length) != (int64_t)text_length ||
+        vfs_write(&file, offset + text_length, "\n", 1) != 1) {
+        kprintf("Could not write to %s\n", argv[1]);
+        return;
+    }
+    kprintf("%s is now %lu bytes\n", argv[1], file.size);
+}
+
+static void cmd_save(int argc, char **argv) {
+    save_text(argc, argv, false);
+}
+
+static void cmd_append(int argc, char **argv) {
+    save_text(argc, argv, true);
+}
+
+/* touch: make an empty file, or mark an existing one as changed now. */
+static void cmd_touch(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node file;
+        if (!shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &file)) {
+            if (!vfs_create(path, false, &file)) kprintf("touch: could not create %s\n", argv[i]);
+        } else if (file.is_directory || vfs_write(&file, file.size, "", 0) < 0) {
+            /* Writing 0 bytes at the end changes nothing but the time. */
+            kprintf("touch: could not change %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_mkdir(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node dir;
+        if (shell_path(argv[i], path) && !vfs_create(path, true, &dir)) {
+            kprintf("mkdir: could not make %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_rm(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        if (shell_path(argv[i], path) && !vfs_remove(path)) {
+            kprintf("rm: could not remove %s (missing, read-only, or a directory that is not empty)\n",
+                    argv[i]);
+        }
+    }
+}
+
+const struct command file_commands[] = {
+    { "pwd",    "pwd",               "show the working directory",               NEEDS_FILES, cmd_pwd },
+    { "cd",     "cd [DIR | ~ | .. | -]", "change the working directory",        NEEDS_FILES, cmd_cd },
+    { "mounts", "mounts",            "list the mounted file systems",            NEEDS_FILES, cmd_mounts },
+    { "ls",     "ls [-alr] [PATH]",  "list a directory (-a hidden, -l long, -r reverse)", NEEDS_FILES, cmd_ls },
+    { "cat",    "cat FILE...",       "print files",                              NEEDS_FILES, cmd_cat },
+    { "save",   "save FILE TEXT",    "make FILE hold one line, TEXT",            NEEDS_FILES, cmd_save },
+    { "append", "append FILE TEXT",  "add a line of TEXT to the end of FILE",    NEEDS_FILES, cmd_append },
+    { "touch",  "touch FILE...",     "make empty files, or update their time",   NEEDS_FILES, cmd_touch },
+    { "mkdir",  "mkdir DIR...",      "make directories",                         NEEDS_FILES, cmd_mkdir },
+    { "rm",     "rm PATH...",        "remove files or empty directories",        NEEDS_FILES, cmd_rm },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-29/src/cmd_files.c" />
+
+<CodeInfo>
+<What>
+- `pwd` prints the working directory.
+- `cd` changes it, after checking the directory exists. With no argument it goes home; `cd -` goes back to the previous directory and prints it.
+- `ls` collects the entries into an array, sorts them by name, and prints them in columns that fit the screen. Names that start with `.` are skipped unless you pass `-a`, which also adds `.` and `..`. `-r` reverses the order, and `-l` prints one entry per line with its type and permissions, links, size, date and name.
+- `touch` makes an empty file, or writes 0 bytes to the end of one that exists, which sets its time to now.
+</What>
+<Why>
+- **Hidden files are only a habit.** Nothing in the file system hides `.secret`. `ls` simply skips names that start with a dot unless you ask, which is all Unix ever did.
+- **Gather, then sort.** Directories keep entries in the order they were made. Sorting needs all of them first, so `collect` adds them to an array that doubles in size when it fills up.
+- **Flags can be combined.** `ls -la` is `-l` and `-a`; the loop goes through every letter after the `-`.
+- **`mode_string`.** The first letter is `d` for a directory. Then for the owner, the group and everyone else in turn, `r`, `w` and `x` show if reading, writing and running are allowed.
+</Why>
+</CodeInfo>
+
+## Something to look at: root/home
+
+Give the home directory two files, so `ls -a` has something to hide. Create `root/home/welcome.txt`:
+
+```text title="root/home/welcome.txt"
+This is your home directory. cd with no argument brings you here.
+```
+
+And `root/home/.secret`:
+
+```text title="root/home/.secret"
+hidden files start with a dot
+```
+
+The `Makefile` copies everything in `root/` onto the ext2 disk, so nothing else changes.
+
+## Build and run
+
+Run `make run` (on Ubuntu, `make MKE2FS=/sbin/mke2fs run` if `mke2fs` is not found):
+
+<Checkpoint>
+```text
+root:/home> pwd
+/home
+root:/home> whoami
+root
+root:/home> date
+Tue 15 Dec 2026 01:45:17 UTC
+root:/home> ls
+welcome.txt
+root:/home> ls -a
+./  ../  .secret  welcome.txt
+root:/home> ls -la
+drwxr-xr-x  2        0 2026-12-15 01:45  ./
+drwxr-xr-x  6        0 2026-12-15 01:45  ../
+-rw-r--r--  1       30 2026-12-15 01:45  .secret
+-rw-r--r--  1       66 2026-12-15 01:45  welcome.txt
+root:/home> cd ..
+root:/> ls -r
+readme.txt  lost+found/  home/  docs/  bin/
+root:/> cd -
+/home
+root:/home> cd /bin
+root:/bin> cd
+root:/home> touch notes.txt
+root:/home> mkdir work
+root:/home> cd work
+root:/home/work> save note.txt Hello from a relative path
+note.txt is now 27 bytes
+root:/home/work> run cat note.txt
+Hello from a relative path
+[kernel] thread 2 exited with code 0
+root:/home/work> ls -l ..
+-rw-r--r--  1        0 2026-12-15 01:45  notes.txt
+-rw-r--r--  1       66 2026-12-15 01:45  welcome.txt
+drwxr-xr-x  2        0 2026-12-15 01:45  work/
+root:/home/work> ls -l /fat
+drwxr-xr-x  1        0 2026-12-15 01:45  DOCS/
+-rw-r--r--  1       71 2026-12-15 01:45  HELLO.TXT
+-rw-r--r--  1       75 2026-12-15 01:45  MY-LON~1.TXT
+root:/home/work> cd /nope
+cd: no such directory: /nope
+```
+
+Your date and times will be different. `run cat note.txt` found `cat` in `/bin`, and `cat` opened `note.txt` in `/home/work`, the working directory it was given. Close QEMU and `e2fsck -fn root.img` still finds nothing wrong.
+</Checkpoint>
+
+<Callout type="note" title="Why do directories show size 0?">
+On the disk, an ext2 directory takes at least one block (1024 bytes here), and Linux's `ls -l` shows that. Our ext2 driver has reported directories as size 0 since step 25, because the VFS uses `size` for the bytes a file holds. Changing `make_node` to copy `in.size` for directories too is a one-line exercise.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **`date` shows nonsense such as month 18**: the values are BCD and were not converted. Check status register B's bit 2.
+- **The time is a few hours off**: QEMU's RTC is in UTC. Add `-rtc base=localtime` to the QEMU command to get local time.
+- **`cd ..` from `/home` goes to `/home`**: `path_resolve` must remove the last name *and* its `/`.
+- **`run cat note.txt` says it cannot open the file**: the program's `cwd` is empty. Check `user_run_program` copies it and `sys_open` uses `t->cwd`.
+- **`ls -a` does not show `.secret`**: the file is not on the disk. Check `root/home/.secret` exists; `ls` in your own terminal hides it too, so use `ls -a root/home`.
+- **Dates on `/fat` say 1980 or 2107**: the time and date are read the wrong way round. In a FAT entry the time comes first, at offset 22, then the date, at offset 24.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A relative path starts at the working directory, and every process has its own. `.`, `..` and `~` are resolved on the text before the file system sees the path.
+- The CMOS clock keeps the time while the PC is off. Its values are often BCD and must be read twice to be safe.
+- File systems store times as seconds since 1970; converting to a date is arithmetic.
+- `ls -l`'s first column is the mode: the type, then read, write and run permission for the owner, the group and everyone else.
+
+Next: [Step 30: Work with files and text](/build/work-with-files-and-text) adds copying, moving, deleting whole directories, searching, and reading files a piece at a time.
+</Summary>

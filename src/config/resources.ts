@@ -296,6 +296,27 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['10.1 File Concept', '10.2 Access Methods'] },
     { book: 'stallings', parts: ['12.2 File Organization and Access'] },
   ],
+  // Extra 1: a better terminal
+  'edit-the-command-line': [
+    { book: 'ostep', parts: ['I/O Devices'] },
+    { book: 'osc', parts: ['13.3.1 Block and Character Devices'] },
+    { book: 'stallings', parts: ['11.4 I/O Buffering'] },
+  ],
+  'know-where-you-are': [
+    { book: 'ostep', parts: ['Interlude: Files and Directories'] },
+    { book: 'osc', parts: ['10.3.5 Tree-Structured Directories'] },
+    { book: 'stallings', parts: ['12.4 File Directories'] },
+  ],
+  'work-with-files-and-text': [
+    { book: 'ostep', parts: ['Interlude: Files and Directories'] },
+    { book: 'osc', parts: ['10.3 Directory and Disk Structure'] },
+    { book: 'stallings', parts: ['12.4 File Directories'] },
+  ],
+  'connect-commands': [
+    { book: 'ostep', parts: ['Interlude: Process API'] },
+    { book: 'osc', parts: ['3.6.3 Pipes'] },
+    { book: 'stallings', parts: ['6.7 UNIX Concurrency Mechanisms'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

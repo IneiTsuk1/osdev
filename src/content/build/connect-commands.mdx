@@ -1,0 +1,2279 @@
+---
+title: "Step 31: Connect commands"
+description: Teach the shell a small language. Quotes, && to run commands one after another, > and >> to send output to files, pipes to feed one command into the next, wildcards and {001..100} ranges, plus wc, man and --help.
+type: guide
+difficulty: advanced
+category: better-terminal
+order: 31
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - work-with-files-and-text
+related:
+  - processes-and-threads
+  - file-systems
+sources:
+  - title: GNU Bash Reference Manual – Shell Operation
+    url: https://www.gnu.org/software/bash/manual/html_node/Shell-Operation.html
+  - title: GNU Bash Reference Manual – Redirections
+    url: https://www.gnu.org/software/bash/manual/html_node/Redirections.html
+  - title: GNU Bash Reference Manual – Brace Expansion
+    url: https://www.gnu.org/software/bash/manual/html_node/Brace-Expansion.html
+  - title: Linux manual page – pipe(7)
+    url: https://man7.org/linux/man-pages/man7/pipe.7.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn the steps a shell goes through with every line: cut it into **tokens**, **expand** the words, set up **redirection**, then run.
+- Handle quotes, so `"Hello   World"` stays one word with its spaces.
+- Run commands one after another with `&&`, stopping at the first that fails.
+- Send output into a file with `>` and `>>`, and type a file with `cat > notes.txt`.
+- Connect commands with **pipes**: `ls | grep txt | wc -l`.
+- Expand `*`, `?` and `file-{001..100}.txt` into lists of names.
+- Add `wc`, `man COMMAND` and `COMMAND --help`.
+</LearningObjectives>
+
+## What a shell does with a line
+
+Until now the shell cut a line at spaces and ran the first word. Real shells do much more, in a fixed order. Take this line:
+
+```text
+grep -i "red hat" notes*.txt | head -3 > top.txt && cat top.txt
+```
+
+1. **Tokenize.** Cut the line into words and operators. Quotes keep spaces inside a word, and the quotes themselves go: `grep`, `-i`, `red hat`, `notes*.txt`, `|`, `head`, `-3`, `>`, `top.txt`, `&&`, `cat`, `top.txt`.
+2. **Split at `&&`.** There are two parts. The second one runs only if the first one worked.
+3. **Split at `|`.** The first part is a **pipeline** of two commands: what `grep` prints becomes what `head` reads.
+4. **Expand.** Words that were not quoted are expanded: `notes*.txt` becomes every name that fits, such as `notes1.txt notes2.txt`.
+5. **Redirect.** `> top.txt` says that `head`'s output goes into the file instead of onto the screen.
+6. **Run** each command with its words as `argc` and `argv`.
+
+<Diagram
+  caption="Where output goes in grep ... | head -3 > top.txt"
+  chart={`flowchart LR
+  G["grep -i 'red hat' notes1.txt notes2.txt"] -- "captured output" --> H["head -3"]
+  H -- "captured output" --> F[("top.txt")]
+  G -. "errors" .-> S["screen"]
+  H -. "errors" .-> S`}
+/>
+
+<LearnMore slugs={['processes-and-threads', 'file-systems']} />
+
+## Pipes without processes
+
+On Unix, each command in a pipeline is a separate process, and they all run *at the same time*. The kernel connects them with a **pipe**: a small buffer that one process writes into (its file descriptor 1, *standard output*) and the next one reads from (its file descriptor 0, *standard input*). If the buffer is full the writer waits; if it is empty the reader waits.
+
+Our commands are not processes, they are functions in the kernel, and they print with `kprintf`. So our shell does something simpler: it runs the commands **one after another**, and **catches** everything the first one prints into a buffer in memory. That buffer becomes the second command's input. MS-DOS did pipes the same way, with temporary files. It works because our outputs are small, and it means no command needs to change how it prints.
+
+| | Unix pipes | Our pipes |
+| --- | --- | --- |
+| Commands run | at the same time | one after another |
+| Output goes through | a kernel buffer (64 KiB on Linux) | a buffer as big as the whole output |
+| A command reads its input with | `read(0, ...)` | `shell_read_input()` |
+| Errors go to | file descriptor 2, the screen | `shell_error`, the screen |
+
+<Callout type="warning" title="User programs are not caught">
+Programs started with `run` print with the `write` system call, from their own thread, so `run cat x | wc` does not catch their output. Giving each process file descriptors 0, 1 and 2, as Unix does, would fix that; it is the natural next exercise after this part.
+</Callout>
+
+## Catching output: src/print.h and src/print.c
+
+Every character the kernel prints goes through `put_char`. That makes it the one place to catch output. Replace `print.h`:
+
+```c title="src/print.h"
+#pragma once
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* A small printf for the kernel. Supports %s %c %d %u %x %p %%,
+   the "l" size prefix (%ld, %lu, %lx), and a width such as %016lx. */
+void kprintf(const char *format, ...);
+
+/* The same, with the arguments already gathered by va_start. */
+void kvprintf(const char *format, va_list args);
+
+/* Text caught by print_capture_start, in memory from kmalloc. */
+struct captured {
+    char *data;                     /* '\0'-terminated; NULL if nothing yet */
+    size_t length, capacity;
+};
+
+/* From now on, what the calling thread prints goes into `into` instead of
+   the screen. Other threads still print to the screen. */
+void print_capture_start(struct captured *into);
+void print_capture_stop(void);
+bool print_capturing(void);
+
+/* Print to the screen even while capturing: for error messages, which
+   should be seen rather than end up in a file. */
+void kvprintf_screen(const char *format, va_list args);
+```
+
+And replace `print.c`:
+
+```c title="src/print.c"
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+#include "lock.h"
+#include "heap.h"
+#include "string.h"
+#include "thread.h"
+
+/* One kprintf at a time, so lines from different threads do not mix. */
+static struct lock print_lock;
+
+/* Where a capturing thread's output goes, and which thread that is. */
+static struct captured *capture;
+static struct thread *capture_thread;
+static bool to_screen;              /* print this one to the screen anyway */
+
+/* Add a character to the capture, growing it when it is full. */
+static void capture_char(char c) {
+    if (capture->length + 2 > capture->capacity) {
+        size_t capacity = capture->capacity ? capture->capacity * 2 : 256;
+        char *bigger = kmalloc(capacity);
+        if (bigger == NULL) return;              /* out of memory: drop it */
+        if (capture->data) memcpy(bigger, capture->data, capture->length);
+        kfree(capture->data);
+        capture->data = bigger;
+        capture->capacity = capacity;
+    }
+    capture->data[capture->length++] = c;
+    capture->data[capture->length] = '\0';
+}
+
+/* Every character the kernel prints goes through here. */
+static void put_char(char c) {
+    if (capture && !to_screen && thread_current() == capture_thread) {
+        capture_char(c);
+        return;
+    }
+    serial_putc(c);
+    console_putc(c);
+}
+
+void print_capture_start(struct captured *into) {
+    capture_thread = thread_current();
+    capture = into;
+}
+
+void print_capture_stop(void) {
+    capture = NULL;
+}
+
+void kvprintf_screen(const char *format, va_list args) {
+    /* Only the capturing thread reads to_screen, so no lock is needed. */
+    bool was = to_screen;
+    to_screen = true;
+    kvprintf(format, args);
+    to_screen = was;
+}
+
+bool print_capturing(void) {
+    return capture && thread_current() == capture_thread;
+}
+
+static void put_string(const char *s) {
+    while (*s) put_char(*s++);
+}
+
+/* Print a number in base 10 or 16, padded to `width` with `pad`. */
+static void put_number(uint64_t value, int base, bool negative, int width, char pad) {
+    char digits[24];
+    int count = 0;
+    do {
+        digits[count++] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value != 0);
+    if (negative) digits[count++] = '-';
+    while (count < width) {
+        put_char(pad);
+        width--;
+    }
+    while (count > 0) put_char(digits[--count]);
+}
+
+void kprintf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf(format, args);
+    va_end(args);
+}
+
+void kvprintf(const char *format, va_list args) {
+    lock_acquire(&print_lock);
+
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p != '%') {
+            put_char(*p);
+            continue;
+        }
+        p++;                                   /* skip the '%' */
+
+        char pad = ' ';
+        if (*p == '0') { pad = '0'; p++; }
+        int width = 0;
+        while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+        bool is_long = false;
+        if (*p == 'l') { is_long = true; p++; }
+
+        switch (*p) {
+        case 's': {
+            const char *s = va_arg(args, const char *);
+            put_string(s ? s : "(null)");
+            break;
+        }
+        case 'c':
+            put_char((char)va_arg(args, int));
+            break;
+        case 'd': {
+            int64_t v = is_long ? va_arg(args, int64_t) : va_arg(args, int);
+            uint64_t magnitude = v < 0 ? -(uint64_t)v : (uint64_t)v;
+            put_number(magnitude, 10, v < 0, width, pad);
+            break;
+        }
+        case 'u':
+            put_number(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned), 10, false, width, pad);
+            break;
+        case 'x':
+            put_number(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned), 16, false, width, pad);
+            break;
+        case 'p':
+            put_string("0x");
+            put_number((uint64_t)va_arg(args, void *), 16, false, 16, '0');
+            break;
+        case '%':
+            put_char('%');
+            break;
+        case '\0':                             /* format ended after '%' */
+            p--;
+            break;
+        default:                               /* unknown: print it as-is */
+            put_char('%');
+            put_char(*p);
+            break;
+        }
+    }
+
+    lock_release(&print_lock);
+}
+```
+
+<CodeInfo>
+<What>
+- `print_capture_start` remembers a `struct captured` and the thread that called it. From then on, `put_char` adds that thread's characters to the buffer instead of sending them to the screen and serial port.
+- `capture_char` grows the buffer, doubling it each time it fills up, and keeps a `'\0'` after the last character.
+- `print_capture_stop` ends it. `print_capturing` tells a command whether its output is being caught.
+- `kvprintf_screen` prints to the screen even while capturing, by setting `to_screen` for the length of one `kvprintf`.
+- `kprintf` is now a small wrapper around `kvprintf`, which takes a `va_list`, so other functions with `...` can pass their arguments on.
+</What>
+<Why>
+- **Only the capturing thread.** Background threads, such as a program started with `start`, keep printing on the screen. Their lines must not end up in your file.
+- **Errors bypass the capture.** If `cat nothere.txt > out.txt` put its error message in `out.txt`, you would never see it. Unix keeps errors on a separate stream (standard error) for exactly this reason.
+- **Why `va_list`?** C cannot pass on `...` to another function directly. `shell_error(format, ...)` gathers its arguments with `va_start` and hands them to `kvprintf_screen`. This is the same split as `printf` and `vprintf` in the C library.
+</Why>
+</CodeInfo>
+
+## The shell's side: src/shell.h
+
+Commands get four new helpers: one to report errors, one to print questions on the screen, one to read their input, and one to write a file. Replace `shell.h`:
+
+```c title="src/shell.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+
+/* What a command needs before it can run. */
+enum needs { NEEDS_NOTHING, NEEDS_DISK, NEEDS_FILES };
+
+/* One shell command. argv[0] is the command's own name. */
+struct command {
+    const char *name;
+    const char *usage;              /* how to type it, for help and errors */
+    const char *about;              /* what it does, in one line           */
+    enum needs needs;
+    void (*run)(int argc, char **argv);
+};
+
+/* The command tables, each ending with an entry whose name is NULL. */
+extern const struct command system_commands[];   /* cmd_system.c */
+extern const struct command file_commands[];     /* cmd_files.c  */
+extern const struct command text_commands[];     /* cmd_text.c   */
+
+#define MAX_ARGS 256                /* words after * and {1..9} are expanded */
+
+/* The working directory: where paths that do not start with '/' begin. */
+const char *shell_cwd(void);
+void shell_set_cwd(const char *path);
+
+/* Turn a path typed by the user into a full path (PATH_MAX bytes), using
+   the working directory. Prints an error and returns false if too long. */
+bool shell_path(const char *input, char *out);
+
+/* Print "Usage: ..." for the command called `name`. Counts as failing. */
+void shell_usage(const char *name);
+
+/* Report an error: printed on the screen even when the command's output
+   goes into a pipe or a file, and it makes "&&" stop. */
+void shell_error(const char *format, ...);
+
+/* Mark the command as failed without printing anything (grep finding nothing). */
+void shell_failed(void);
+
+/* Print on the screen even when the output goes into a pipe or a file,
+   for questions such as rm -i's "remove x? (y/n)". */
+void shell_screen(const char *format, ...);
+
+/* The command's input: a copy of what came down the pipe ("ls | grep x"),
+   or else lines typed on the keyboard until Ctrl+D. kmalloc'd, with a '\0'
+   at the end; the caller kfrees it. NULL if Ctrl+C cancelled it. */
+char *shell_read_input(void);
+
+/* Write `length` bytes to the file the user called `name`, replacing what
+   it held, or adding to the end with `append`. Makes the file if needed.
+   Prints an error and returns false if it cannot. (cmd_files.c) */
+bool shell_write_file(const char *name, const char *data, size_t length, bool append);
+
+/* Join argv[from] to argv[argc - 1] with spaces, into `out` (`size` bytes). */
+void shell_join(int argc, char **argv, int from, char *out, size_t size);
+
+/* Read commands from the keyboard and run them. Never returns.
+   `have_disk` and `have_files` say whether the disk and file commands can be used. */
+void shell_run(bool have_disk, bool have_files);
+```
+
+<CodeInfo>
+<What>
+- `MAX_ARGS` goes from 16 to 256, because `touch file-{001..100}.txt` is one word that becomes 100.
+- `shell_error` prints an error and marks the command as **failed**; `&&` checks that mark. `shell_failed` marks it without printing.
+- `shell_screen` prints on the screen even when output is caught, for questions such as `rm -i`'s.
+- `shell_read_input` gives a command its input.
+- `shell_write_file` is the code from `save` and `append`, made into a function the shell can use for `>` and `>>`.
+</What>
+<Why>
+**How does a command "fail"?** On Unix, every program ends with an exit code, and 0 means success. Our commands are `void` functions, so instead every error message goes through `shell_error`, which sets a flag. A command that reports a problem has failed. That is close to how Unix tools behave: they print to standard error and exit with a non-zero code.
+</Why>
+</CodeInfo>
+
+## The shell language: src/shell.c
+
+This is most of the step. Replace `shell.c`:
+
+```c title="src/shell.c"
+#include <stdarg.h>
+#include <stdint.h>
+#include "shell.h"
+#include "line.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "path.h"
+#include "heap.h"
+#include "match.h"
+
+static bool disk_ready;
+static bool files_ready;
+static char cwd[PATH_MAX] = "/";
+
+const char *shell_cwd(void) {
+    return cwd;
+}
+
+void shell_set_cwd(const char *path) {
+    memcpy(cwd, path, strlen(path) + 1);         /* already a full path */
+}
+
+bool shell_path(const char *input, char *out) {
+    if (path_resolve(cwd, input, out)) return true;
+    shell_error("Path too long: %s\n", input);
+    return false;
+}
+
+/* ---- Errors and input ---------------------------------------------------- */
+
+static bool command_failed;         /* set by shell_error; "&&" looks at it */
+static bool have_piped_input;       /* is there a pipe into this command?   */
+static const char *piped_data;      /* what came down it (may be NULL)      */
+static size_t piped_length;
+
+void shell_failed(void) {
+    command_failed = true;
+}
+
+void shell_error(const char *format, ...) {
+    command_failed = true;
+    va_list args;
+    va_start(args, format);
+    kvprintf_screen(format, args);
+    va_end(args);
+}
+
+void shell_screen(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf_screen(format, args);
+    va_end(args);
+}
+
+char *shell_read_input(void) {
+    if (have_piped_input) {                      /* "ls | grep x": a copy of ls's output */
+        char *copy = kmalloc(piped_length + 1);
+        if (copy == NULL) return NULL;
+        if (piped_length > 0) memcpy(copy, piped_data, piped_length);
+        copy[piped_length] = '\0';
+        return copy;
+    }
+    /* No pipe: read lines from the keyboard, as "cat > notes.txt" does. */
+    shell_screen("(Type lines. Ctrl+D on an empty line ends, Ctrl+C cancels.)\n");
+    size_t length = 0, capacity = 256;
+    char *text = kmalloc(capacity);
+    char line[LINE_MAX];
+    if (text == NULL) return NULL;
+    for (;;) {
+        enum line_result result = line_read("", line, NULL);
+        if (result == LINE_END) break;
+        if (result == LINE_CANCELLED) {
+            kfree(text);
+            shell_failed();
+            return NULL;
+        }
+        size_t n = strlen(line);
+        if (length + n + 2 > capacity) {         /* full: make it twice as big */
+            char *bigger = kmalloc(capacity * 2);
+            if (bigger == NULL) break;
+            memcpy(bigger, text, length);
+            kfree(text);
+            text = bigger;
+            capacity *= 2;
+        }
+        memcpy(text + length, line, n);
+        length += n;
+        text[length++] = '\n';
+    }
+    text[length] = '\0';
+    return text;
+}
+
+/* ---- The commands the shell itself provides ----------------------------- */
+
+static void cmd_help(int argc, char **argv);
+static void cmd_history(int argc, char **argv);
+static void cmd_man(int argc, char **argv);
+
+static void cmd_clear(int argc, char **argv) {
+    (void)argc; (void)argv;
+    console_clear();
+}
+
+static const struct command shell_commands[] = {
+    { "help",    "help [COMMAND]", "list the commands, or explain one", NEEDS_NOTHING, cmd_help },
+    { "man",     "man COMMAND",    "the manual page for a command (or: COMMAND --help)", NEEDS_NOTHING, cmd_man },
+    { "history", "history",        "list the commands you typed, numbered for !N", NEEDS_NOTHING, cmd_history },
+    { "clear",   "clear",          "clear the screen (or press Ctrl+L)", NEEDS_NOTHING, cmd_clear },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands,
+};
+#define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
+
+static const struct command *find_command(const char *name) {
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            if (strcmp(c->name, name) == 0) return c;
+        }
+    }
+    return NULL;
+}
+
+static void cmd_help(int argc, char **argv) {
+    if (argc > 1) {
+        const struct command *c = find_command(argv[1]);
+        if (c == NULL) shell_error("help: no command called %s\n", argv[1]);
+        else kprintf("%s\n  %s\n", c->usage, c->about);
+        return;
+    }
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            kprintf("  %s", c->usage);
+            for (size_t i = strlen(c->usage); i < 22; i++) kprintf(" ");   /* line up */
+            kprintf("%s\n", c->about);
+        }
+    }
+    kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+    kprintf("Join commands: A && B, A | B, A > FILE, A >> FILE. Quote with \"...\".\n");
+    kprintf("Patterns: * and ? match names, {1..10} counts. Try: man ls\n");
+}
+
+static void cmd_man(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const struct command *c = find_command(argv[1]);
+    if (c == NULL) {
+        shell_error("man: no manual page for %s\n", argv[1]);
+        return;
+    }
+    kprintf("NAME\n    %s - %s\n\nUSAGE\n    %s\n", c->name, c->about, c->usage);
+    if (c->needs != NEEDS_NOTHING) {
+        kprintf("\nNEEDS\n    %s\n", c->needs == NEEDS_DISK ? "a disk" : "a mounted file system");
+    }
+}
+
+static void cmd_history(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int n = line_history_first(); n <= line_history_last(); n++) {
+        kprintf("%5d  %s\n", n, line_history_get(n));
+    }
+}
+
+void shell_usage(const char *name) {
+    const struct command *c = find_command(name);
+    if (c) shell_error("Usage: %s\n", c->usage);
+    else shell_failed();
+}
+
+void shell_join(int argc, char **argv, int from, char *out, size_t size) {
+    size_t used = 0;
+    for (int i = from; i < argc; i++) {
+        for (const char *p = argv[i]; *p && used + 1 < size; p++) out[used++] = *p;
+        if (i + 1 < argc && used + 1 < size) out[used++] = ' ';
+    }
+    out[used] = '\0';
+}
+
+/* ---- Tab completion ----------------------------------------------------- */
+
+static line_add_fn adding;          /* where completions go */
+static char completion_dir[LINE_MAX];   /* the "docs/" part of "docs/A-L" */
+
+static bool add_file(const struct vfs_node *entry, void *context) {
+    (void)context;
+    char candidate[MATCH_MAX];
+    size_t dir_length = strlen(completion_dir);
+    size_t name_length = strlen(entry->name);
+    if (dir_length + name_length + 2 > sizeof(candidate)) return true;
+    memcpy(candidate, completion_dir, dir_length);
+    memcpy(candidate + dir_length, entry->name, name_length);
+    size_t n = dir_length + name_length;
+    if (entry->is_directory) candidate[n++] = '/';
+    candidate[n] = '\0';
+    adding(candidate);
+    return true;
+}
+
+static void complete(const char *word, size_t length, int word_number, line_add_fn add) {
+    if (word_number == 0) {                      /* the first word: a command */
+        for (size_t t = 0; t < TABLE_COUNT; t++) {
+            for (const struct command *c = tables[t]; c->name; c++) add(c->name);
+        }
+        return;
+    }
+    if (!files_ready) return;
+    /* Any later word: a path. List the directory part, offer the names in it. */
+    size_t slash = length;
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    memcpy(completion_dir, word, slash);
+    completion_dir[slash] = '\0';
+    adding = add;
+    char dir[PATH_MAX];                          /* relative to the working directory */
+    if (path_resolve(cwd, slash ? completion_dir : ".", dir)) vfs_list(dir, add_file, NULL);
+}
+
+/* ---- Reading a line into tokens ------------------------------------------ */
+
+/* A line such as  grep -i "red hat" notes.txt | head -3 > top.txt  is
+   first cut into tokens: words, and the operators between commands. */
+enum token_kind {
+    TOKEN_WORD,
+    TOKEN_PIPE,                     /* |   the output of one is the input of the next */
+    TOKEN_AND,                      /* &&  run the next only if this one worked       */
+    TOKEN_TO_FILE,                  /* >   output into a file, replacing it            */
+    TOKEN_ADD_TO_FILE,              /* >>  output onto the end of a file               */
+};
+
+struct token {
+    enum token_kind kind;
+    char *text;                     /* TOKEN_WORD: the word, without its quotes */
+    bool quoted;                    /* quoted words are not expanded            */
+};
+
+#define MAX_TOKENS 64
+static char token_space[LINE_MAX * 2];  /* the words, each ending in '\0' */
+
+static bool is_operator(char c) {
+    return c == '|' || c == '&' || c == '>';
+}
+
+/* Every | and && needs a command on both sides: "ls |" and "a && && b"
+   are mistakes. Check the whole line before running any of it. */
+static bool check_operators(const struct token *tokens, int count) {
+    for (int i = 0; i < count; i++) {
+        if (tokens[i].kind != TOKEN_PIPE && tokens[i].kind != TOKEN_AND) continue;
+        bool before = i > 0 && tokens[i - 1].kind == TOKEN_WORD;
+        bool after = i + 1 < count && tokens[i + 1].kind != TOKEN_PIPE &&
+                     tokens[i + 1].kind != TOKEN_AND;
+        if (!before || !after) {
+            shell_error("%s needs a command on both sides\n",
+                        tokens[i].kind == TOKEN_PIPE ? "|" : "&&");
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Cut `line` into tokens. Returns how many, or -1 after printing an error. */
+static int tokenize(const char *line, struct token *tokens) {
+    int count = 0;
+    size_t used = 0;
+    const char *p = line;
+    for (;;) {
+        while (*p == ' ') p++;
+        if (*p == '\0') return count;
+        if (count == MAX_TOKENS) {
+            shell_error("Too many words and operators: at most %d\n", MAX_TOKENS);
+            return -1;
+        }
+        struct token *t = &tokens[count++];
+        t->text = NULL;
+        t->quoted = false;
+        if (p[0] == '&' && p[1] == '&') { t->kind = TOKEN_AND;         p += 2; continue; }
+        if (p[0] == '>' && p[1] == '>') { t->kind = TOKEN_ADD_TO_FILE; p += 2; continue; }
+        if (p[0] == '>')                { t->kind = TOKEN_TO_FILE;     p += 1; continue; }
+        if (p[0] == '|' && p[1] != '|') { t->kind = TOKEN_PIPE;        p += 1; continue; }
+        if (is_operator(p[0])) {
+            shell_error("%c%c is not supported here (try && or |)\n", p[0], p[1]);
+            return -1;
+        }
+        /* A word: runs until a space or an operator, outside quotes.
+           Quotes can sit inside a word: say"hello world" is one word. */
+        t->kind = TOKEN_WORD;
+        t->text = token_space + used;
+        while (*p && *p != ' ' && !is_operator(*p)) {
+            if (*p == '"' || *p == '\'') {
+                char quote = *p++;
+                t->quoted = true;
+                while (*p && *p != quote) token_space[used++] = *p++;
+                if (*p != quote) {
+                    shell_error("Missing closing %c\n", quote);
+                    return -1;
+                }
+                p++;
+            } else {
+                token_space[used++] = *p++;
+            }
+        }
+        token_space[used++] = '\0';
+    }
+}
+
+/* ---- Expanding words: {001..100}, * and ? -------------------------------- */
+
+/* The words of one command, after expansion, live in `word_space`. */
+static char word_space[8192];
+static size_t word_used;
+
+struct words {
+    char *argv[MAX_ARGS];
+    int argc;
+};
+
+static bool add_word(struct words *w, const char *text, size_t length) {
+    if (w->argc == MAX_ARGS || word_used + length + 1 > sizeof(word_space)) {
+        shell_error("Too many words: at most %d\n", MAX_ARGS);
+        return false;
+    }
+    char *copy = word_space + word_used;
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    word_used += length + 1;
+    w->argv[w->argc++] = copy;
+    return true;
+}
+
+/* For the vfs_list callback: what to match and where the names go. */
+struct glob {
+    struct words *words;
+    const char *dir;                /* "docs/" in "docs/a*.txt", or "" */
+    const char *pattern;            /* "*.txt"                          */
+    bool ok;
+};
+
+static bool add_match(const struct vfs_node *entry, void *context) {
+    struct glob *g = context;
+    /* Names starting with '.' are hidden: only ".*" patterns find them. */
+    if (entry->name[0] == '.' && g->pattern[0] != '.') return true;
+    if (!wildcard_match(g->pattern, entry->name)) return true;
+    char full[PATH_MAX];
+    size_t d = strlen(g->dir), n = strlen(entry->name);
+    if (d + n + 1 > sizeof(full)) return true;
+    memcpy(full, g->dir, d);
+    memcpy(full + d, entry->name, n + 1);
+    g->ok = add_word(g->words, full, d + n);
+    return g->ok;
+}
+
+/* "*.txt" becomes every name that fits, sorted. A word without * or ?,
+   or one that fits nothing, stays as it is. */
+static bool expand_wildcards(struct words *w, const char *word) {
+    size_t length = strlen(word);
+    if (!has_wildcards(word) || !files_ready) return add_word(w, word, length);
+    size_t slash = length;                       /* the pattern is after the last '/' */
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    char dir_part[PATH_MAX], dir[PATH_MAX];
+    if (slash >= sizeof(dir_part)) return add_word(w, word, length);
+    memcpy(dir_part, word, slash);
+    dir_part[slash] = '\0';
+    if (has_wildcards(dir_part) || !path_resolve(cwd, slash ? dir_part : ".", dir)) {
+        return add_word(w, word, length);        /* a pattern in a directory name: not supported */
+    }
+    int first = w->argc;
+    struct glob g = { w, dir_part, word + slash, true };
+    vfs_list(dir, add_match, &g);
+    if (!g.ok) return false;
+    if (w->argc == first) return add_word(w, word, length);   /* no match: keep it */
+    /* Sort what was added, so "rm file-*" goes in order. */
+    for (int i = first + 1; i < w->argc; i++) {
+        char *e = w->argv[i];
+        int j = i - 1;
+        while (j >= first && strcmp(w->argv[j], e) > 0) {
+            w->argv[j + 1] = w->argv[j];
+            j--;
+        }
+        w->argv[j + 1] = e;
+    }
+    return true;
+}
+
+/* Read a number at *p, moving past it; false if there are no digits. */
+static bool read_number(const char **p, int *out, size_t *digits) {
+    int n = 0;
+    *digits = 0;
+    while (**p >= '0' && **p <= '9') {
+        n = n * 10 + (*(*p)++ - '0');
+        (*digits)++;
+    }
+    *out = n;
+    return *digits > 0;
+}
+
+/* "file-{001..100}.txt" becomes file-001.txt, file-002.txt, ... file-100.txt.
+   Each result then has its wildcards expanded. */
+static bool expand_word(struct words *w, const char *word) {
+    const char *open = word;
+    while (*open && *open != '{') open++;
+    const char *p = open + 1;
+    int from, to;
+    size_t from_digits, to_digits;
+    if (*open != '{' || !read_number(&p, &from, &from_digits) || p[0] != '.' || p[1] != '.') {
+        return expand_wildcards(w, word);        /* no {A..B} here */
+    }
+    p += 2;
+    if (!read_number(&p, &to, &to_digits) || *p != '}') return expand_wildcards(w, word);
+    const char *after = p + 1;                   /* the ".txt" part */
+
+    /* A leading zero, as in 001, means: pad every number to that width. */
+    size_t width = 0;
+    if ((open[1] == '0' && from_digits > 1) || (p[-to_digits] == '0' && to_digits > 1)) {
+        width = from_digits > to_digits ? from_digits : to_digits;
+    }
+    int step = from <= to ? 1 : -1;              /* {5..1} counts down */
+    for (int n = from; ; n += step) {
+        char made[LINE_MAX + 16];
+        size_t used = open - word;
+        if (used >= sizeof(made) - 16) return expand_wildcards(w, word);
+        memcpy(made, word, used);                /* the "file-" part */
+        char digits[12];
+        size_t count = 0;
+        int v = n;
+        do { digits[count++] = '0' + v % 10; v /= 10; } while (v > 0);
+        while (count < width) digits[count++] = '0';
+        while (count > 0) made[used++] = digits[--count];
+        size_t rest = strlen(after);
+        if (used + rest >= sizeof(made)) return expand_wildcards(w, word);
+        memcpy(made + used, after, rest + 1);
+        if (!expand_wildcards(w, made)) return false;
+        if (n == to) return true;
+    }
+}
+
+/* ---- Running commands ----------------------------------------------------- */
+
+static bool run_words(struct words *w) {
+    if (w->argc == 0) return true;               /* only "> file": nothing to run */
+    const struct command *c = find_command(w->argv[0]);
+    if (c == NULL) {
+        shell_error("Unknown command: %s (type help)\n", w->argv[0]);
+    } else if (c->needs == NEEDS_DISK && !disk_ready) {
+        shell_error("No disk.\n");
+    } else if (c->needs == NEEDS_FILES && !files_ready) {
+        shell_error("No file system.\n");
+    } else if (w->argc > 1 && strcmp(w->argv[1], "--help") == 0) {
+        kprintf("Usage: %s\n  %s\n", c->usage, c->about);
+    } else {
+        c->run(w->argc, w->argv);
+    }
+    return !command_failed;
+}
+
+/* Run one command of a pipeline: the tokens up to a "|" or the end.
+   `input` is what the command before it printed (NULL if there was none).
+   With `to_pipe`, what this one prints is caught in *output for the next. */
+static bool run_stage(struct token *tokens, int count, const struct captured *input,
+                      bool to_pipe, struct captured *output) {
+    static struct words w;
+    w.argc = 0;
+    word_used = 0;
+    const char *file = NULL;                     /* "> file" or ">> file" */
+    bool append = false;
+    for (int i = 0; i < count; i++) {
+        if (tokens[i].kind == TOKEN_WORD) {
+            bool ok = tokens[i].quoted ? add_word(&w, tokens[i].text, strlen(tokens[i].text))
+                                       : expand_word(&w, tokens[i].text);
+            if (!ok) return false;
+            continue;
+        }
+        /* > or >>: the next token is the file's name. */
+        if (i + 1 == count || tokens[i + 1].kind != TOKEN_WORD) {
+            shell_error("%s needs a file name after it\n",
+                        tokens[i].kind == TOKEN_TO_FILE ? ">" : ">>");
+            return false;
+        }
+        append = tokens[i].kind == TOKEN_ADD_TO_FILE;
+        file = tokens[++i].text;
+    }
+    /* Catch the output if it goes on to a pipe or into a file. */
+    struct captured caught = { NULL, 0, 0 };
+    bool catching = to_pipe || file != NULL;
+    if (catching) print_capture_start(&caught);
+    have_piped_input = input != NULL;
+    piped_data = input ? input->data : NULL;
+    piped_length = input ? input->length : 0;
+    command_failed = false;
+
+    bool ok = run_words(&w);
+
+    if (catching) print_capture_stop();
+    have_piped_input = false;
+    if (file != NULL) {                          /* "> file": the output goes there */
+        if (!shell_write_file(file, caught.data ? caught.data : "", caught.length, append)) {
+            ok = false;
+        }
+        kfree(caught.data);
+        caught = (struct captured){ NULL, 0, 0 };   /* nothing left for a pipe */
+    }
+    if (to_pipe) *output = caught;
+    else kfree(caught.data);
+    return ok;
+}
+
+/* Run "A | B | C": each command's output is the input of the next.
+   True if the last one worked. */
+static bool run_pipeline(struct token *tokens, int count) {
+    struct captured input = { NULL, 0, 0 };
+    bool have_input = false, ok = true;
+    int start = 0;
+    for (;;) {
+        int end = start;
+        while (end < count && tokens[end].kind != TOKEN_PIPE) end++;
+        bool last = end == count;
+        struct captured output = { NULL, 0, 0 };
+        ok = run_stage(tokens + start, end - start, have_input ? &input : NULL,
+                       !last, &output);
+        kfree(input.data);                       /* the input has been read */
+        if (last) return ok;
+        input = output;
+        have_input = true;
+        start = end + 1;
+    }
+}
+
+/* Run a whole line: "A && B && C" runs each while the one before worked. */
+static void run_line(const char *line) {
+    static struct token tokens[MAX_TOKENS];
+    int count = tokenize(line, tokens);
+    if (count < 0 || !check_operators(tokens, count)) return;
+    int start = 0;
+    while (start < count) {
+        int end = start;
+        while (end < count && tokens[end].kind != TOKEN_AND) end++;
+        if (!run_pipeline(tokens + start, end - start)) return;   /* stop at a failure */
+        start = end + 1;
+    }
+}
+
+/* "!!" is the last command, "!N" is command number N from `history`.
+   Returns false if there is no such command. */
+static bool expand_history(char *line) {
+    if (line[0] != '!') return true;
+    const char *found;
+    if (strcmp(line, "!!") == 0) {
+        found = line_history_get(line_history_last());
+    } else {
+        int n = 0;
+        for (const char *p = line + 1; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        found = line_history_get(n);
+    }
+    if (found == NULL) {
+        shell_error("%s: no such command in the history\n", line);
+        return false;
+    }
+    memcpy(line, found, strlen(found) + 1);
+    kprintf("%s\n", line);                       /* show what is being run */
+    return true;
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    char prompt[PATH_MAX + 8];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    struct vfs_node home;                        /* start at home, if there is one */
+    if (files_ready && vfs_find(HOME_DIR, &home) && home.is_directory) shell_set_cwd(HOME_DIR);
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        /* The prompt shows where you are, such as "root:/home> ". */
+        size_t n = strlen(cwd);
+        memcpy(prompt, "root:", 5);
+        memcpy(prompt + 5, cwd, n);
+        memcpy(prompt + 5 + n, "> ", 3);
+        enum line_result result = line_read(prompt, line, complete);
+        if (result == LINE_END) {
+            kprintf("(Ctrl+D ends a session, but this shell is all there is. Type reboot to restart.)\n");
+            continue;
+        }
+        size_t length = strlen(line);            /* Tab can leave a space at the end */
+        while (length > 0 && line[length - 1] == ' ') line[--length] = '\0';
+        if (result == LINE_CANCELLED || !expand_history(line)) continue;
+        line_history_add(line);
+        run_line(line);
+    }
+}
+```
+
+<ExampleFile path="step-31/src/shell.c" />
+
+<CodeInfo>
+<What>
+- **Errors and input.** `shell_error` sets `command_failed` and prints on the screen. `shell_read_input` copies the piped input if there is some (`have_piped_input`). If not, it reads lines from the keyboard with the line editor until Ctrl+D on an empty line, so `cat > notes.txt` lets you type a file.
+- **`man` and `--help`.** `man ls` prints the command's name, what it does, how to type it, and what it needs. `ls --help` prints the usage and the line about it, without running the command.
+- **Tokens.** `tokenize` walks the line once. Outside quotes, `|`, `&&`, `>` and `>>` are operators, and a space ends a word. Inside `"..."` or `'...'` everything is kept, and the word is marked as quoted. The words are copied, without their quotes, into `token_space`.
+- **Checking the operators.** `check_operators` makes sure every `|` and `&&` has a command on both sides before anything runs.
+- **Brace ranges.** `expand_word` looks for `{A..B}` with two numbers. It makes one word for every number from A to B (counting down if B is smaller), padded with zeros if A or B was written with a leading zero. Each word is then passed to `expand_wildcards`.
+- **Wildcards.** `expand_wildcards` splits a word such as `docs/*.txt` into the directory part, `docs/`, and the pattern, `*.txt`. It lists the directory and adds every name that fits, sorted, using `wildcard_match` from step 30. Names starting with `.` only match patterns that start with `.`. If nothing fits, the word stays as it is.
+- **Running a command.** `run_stage` expands one command's words, notes a `> file` or `>> file`, starts catching output if it goes to a file or a pipe, runs the command, and then writes the caught output into the file, or hands it to the next command.
+- **Pipelines and `&&`.** `run_pipeline` runs the commands between `|`s, each with the previous one's output as its input. `run_line` runs the pipelines between `&&`s, and stops at the first one that failed.
+</What>
+<Why>
+- **Quoted words are not expanded.** `find . -name "file-0*"` must give `find` the pattern itself, not the list of files it fits; that is what the quotes are for. It is the same in every Unix shell.
+- **No match leaves the word alone.** `echo e*` in a directory with no names starting with `e` prints `e*`. Bash does the same by default.
+- **The order matters.** Braces are expanded before wildcards, so `rm file-{1..3}*` works, as in bash.
+- **The file is written after the command runs.** Bash opens (and empties) the file first. Our way is simpler, and has one nice side effect: `find . > list.txt` does not find `list.txt`.
+- **Check the whole line first.** Without `check_operators`, `echo a | | b` would run `echo` and then complain. A real shell reads the whole line and reports a syntax error before running anything.
+- **Static buffers.** `token_space`, `word_space` and the `words` array are `static`. 256 pointers and 8 KiB of text would take a big piece of a kernel stack (the shell runs on the stack Limine gave it, and new threads get 16 KiB). Only one line runs at a time, so one copy is enough.
+</Why>
+</CodeInfo>
+
+## Commands that read input: src/cmd_text.c
+
+`cat`, `head`, `tail`, `grep` and `less` now read their input when they are given no file, and there is a new command, `wc`. Replace `cmd_text.c`:
+
+```c title="src/cmd_text.c"
+/* Commands that read text files line by line. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "path.h"
+#include "console.h"
+#include "keyboard.h"
+
+/* Read the file a user named into memory, with a '\0' after it.
+   Prints an error and returns NULL if it cannot. The caller kfrees it. */
+static char *load_text(const char *command, const char *name) {
+    char path[PATH_MAX];
+    struct vfs_node file;
+    if (!shell_path(name, path)) return NULL;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        shell_error("%s: no such file: %s\n", command, name);
+        return NULL;
+    }
+    char *text = (char *)vfs_read_file(&file);
+    if (text == NULL) shell_error("%s: could not read %s\n", command, name);
+    return text;
+}
+
+/* Text from a file, or, when `name` is NULL, the command's input: what
+   came down a pipe, or lines typed until Ctrl+D. NULL if there is none. */
+static char *load_input(const char *command, const char *name) {
+    return name ? load_text(command, name) : shell_read_input();
+}
+
+/* Print one line of `text` (up to, not including, its '\n'). */
+static void print_line(const char *line, size_t length) {
+    for (size_t i = 0; i < length; i++) kprintf("%c", line[i]);
+    kprintf("\n");
+}
+
+/* The length of the line starting at `p`, without its '\n'. */
+static size_t line_length(const char *p) {
+    size_t n = 0;
+    while (p[n] && p[n] != '\n') n++;
+    return n;
+}
+
+/* Read "-n N" or "-N" at argv[*i], moving *i past it. */
+static bool parse_count(int argc, char **argv, int *i, int *count) {
+    const char *digits = NULL;
+    if (strcmp(argv[*i], "-n") == 0 && *i + 1 < argc) digits = argv[++*i];
+    else if (argv[*i][0] == '-' && argv[*i][1] >= '0' && argv[*i][1] <= '9') digits = argv[*i] + 1;
+    if (digits == NULL) return false;
+    int n = 0;
+    for (; *digits >= '0' && *digits <= '9'; digits++) n = n * 10 + (*digits - '0');
+    if (*digits != '\0') return false;
+    *count = n;
+    (*i)++;
+    return true;
+}
+
+/* ---- cat ----------------------------------------------------------------- */
+
+static void cmd_cat(int argc, char **argv) {
+    bool numbers = argc > 1 && strcmp(argv[1], "-n") == 0;
+    int first = numbers ? 2 : 1;
+    int line_number = 1;                         /* cat -n counts across all the files */
+    /* No files: read the input instead (i == argc names "no file"). */
+    for (int i = first; i < argc || i == first; i++) {   /* cat A B prints A, then B */
+        char *text = load_input(argv[0], i < argc ? argv[i] : NULL);
+        if (text == NULL) continue;
+        for (const char *p = text; *p; ) {
+            size_t n = line_length(p);
+            if (numbers) kprintf("%6d  ", line_number++);
+            print_line(p, n);
+            p += n;
+            if (*p == '\n') p++;
+        }
+        kfree(text);
+    }
+}
+
+/* ---- head and tail ------------------------------------------------------- */
+
+static void head_or_tail(int argc, char **argv, bool tail) {
+    int count = 10, i = 1;
+    if (i < argc && argv[i][0] == '-' && !parse_count(argc, argv, &i, &count)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    bool several = argc - i > 1;
+    for (int first = i; i < argc || i == first; i++) {   /* no files: the input */
+        char *text = load_input(argv[0], i < argc ? argv[i] : NULL);
+        if (text == NULL) continue;
+        if (several) kprintf("==> %s <==\n", argv[i]);   /* which file this is */
+        const char *start = text;
+        if (tail) {
+            /* Walk back from the end, counting line breaks. A '\n' at the
+               very end finishes the last line; it does not start a new one. */
+            size_t length = strlen(text);
+            size_t end = length > 0 && text[length - 1] == '\n' ? length - 1 : length;
+            int seen = 0;
+            size_t p = end;
+            while (p > 0) {
+                if (text[p - 1] == '\n' && ++seen == count) break;
+                p--;
+            }
+            start = text + p;
+        }
+        int printed = 0;
+        for (const char *p = start; *p && printed < count; printed++) {
+            size_t n = line_length(p);
+            print_line(p, n);
+            p += n;
+            if (*p == '\n') p++;
+        }
+        kfree(text);
+    }
+}
+
+static void cmd_head(int argc, char **argv) {
+    head_or_tail(argc, argv, false);
+}
+
+static void cmd_tail(int argc, char **argv) {
+    head_or_tail(argc, argv, true);
+}
+
+/* ---- grep ----------------------------------------------------------------- */
+
+static char lower(char c) {
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+/* Is `word` somewhere in the `length` characters of `line`? */
+static bool line_contains(const char *line, size_t length, const char *word, bool any_case) {
+    size_t n = strlen(word);
+    for (size_t start = 0; start + n <= length; start++) {
+        size_t i = 0;
+        while (i < n && (any_case ? lower(line[start + i]) == lower(word[i])
+                                  : line[start + i] == word[i])) i++;
+        if (i == n) return true;
+    }
+    return false;
+}
+
+static void cmd_grep(int argc, char **argv) {
+    bool any_case = false, numbers = false;
+    int i = 1;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        for (const char *f = argv[i] + 1; *f; f++) {
+            if (*f == 'i') any_case = true;      /* -i: ignore upper and lower case */
+            else if (*f == 'n') numbers = true;  /* -n: show line numbers           */
+            else { shell_usage(argv[0]); return; }
+        }
+    }
+    if (i == argc) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *word = argv[i++];
+    bool several = argc - i > 1;
+    bool found = false;
+    for (int first = i; i < argc || i == first; i++) {   /* no files: the input */
+        char *text = load_input(argv[0], i < argc ? argv[i] : NULL);
+        if (text == NULL) continue;
+        int line_number = 1;
+        for (const char *p = text; *p; line_number++) {
+            size_t n = line_length(p);
+            if (line_contains(p, n, word, any_case)) {
+                found = true;
+                if (several) kprintf("%s:", argv[i]);
+                if (numbers) kprintf("%d:", line_number);
+                print_line(p, n);
+            }
+            p += n;
+            if (*p == '\n') p++;
+        }
+        kfree(text);
+    }
+    /* Finding nothing counts as failing, so "grep x f && echo yes" works. */
+    if (!found) shell_failed();
+}
+
+/* ---- wc ------------------------------------------------------------------- */
+
+/* Count the lines, words and bytes of `text`. */
+static void count_text(const char *text, size_t *lines, size_t *words, size_t *bytes) {
+    bool in_word = false;
+    *lines = *words = *bytes = 0;
+    for (const char *p = text; *p; p++) {
+        (*bytes)++;
+        if (*p == '\n') (*lines)++;
+        bool space = *p == ' ' || *p == '\n' || *p == '\t';
+        if (!space && !in_word) (*words)++;      /* a word starts here */
+        in_word = !space;
+    }
+}
+
+static void cmd_wc(int argc, char **argv) {
+    bool only_lines = argc > 1 && strcmp(argv[1], "-l") == 0;
+    int first = only_lines ? 2 : 1;
+    size_t total_lines = 0, total_words = 0, total_bytes = 0;
+    for (int i = first; i < argc || i == first; i++) {   /* no files: the input */
+        const char *name = i < argc ? argv[i] : NULL;
+        char *text = load_input(argv[0], name);
+        if (text == NULL) continue;
+        size_t lines, words, bytes;
+        count_text(text, &lines, &words, &bytes);
+        kfree(text);
+        if (only_lines) kprintf("%7lu", lines);
+        else kprintf("%7lu %7lu %7lu", lines, words, bytes);
+        kprintf(name ? " %s\n" : "\n", name);
+        total_lines += lines;
+        total_words += words;
+        total_bytes += bytes;
+    }
+    if (argc - first > 1) {                      /* several files: add them up */
+        if (only_lines) kprintf("%7lu total\n", total_lines);
+        else kprintf("%7lu %7lu %7lu total\n", total_lines, total_words, total_bytes);
+    }
+}
+
+/* ---- less ------------------------------------------------------------------ */
+
+static void cmd_less(int argc, char **argv) {
+    if (argc > 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char *text = load_input(argv[0], argc == 2 ? argv[1] : NULL);
+    if (text == NULL) return;
+    size_t columns = console_columns();
+    size_t page = console_rows() - 1;            /* keep the last row for the prompt */
+    size_t rows_left = page;
+    for (const char *p = text; *p; ) {
+        if (rows_left == 0) {
+            kprintf("-- more: Space next page, Enter next line, q quit --");
+            int key;
+            do key = keyboard_getchar(); while (key != ' ' && key != '\n' && key != 'q');
+            kprintf("\r                                                     \r");
+            if (key == 'q') break;
+            rows_left = key == ' ' ? page : 1;
+        }
+        size_t n = line_length(p);
+        print_line(p, n);
+        size_t rows = n == 0 ? 1 : (n + columns - 1) / columns;   /* long lines wrap */
+        rows_left = rows_left > rows ? rows_left - rows : 0;
+        p += n;
+        if (*p == '\n') p++;
+    }
+    kfree(text);
+}
+
+const struct command text_commands[] = {
+    { "cat",  "cat [-n] [FILE...]",  "print files (-n numbers the lines)",       NEEDS_FILES, cmd_cat },
+    { "head", "head [-n N] [FILE...]", "print the first N lines (10 if not given)", NEEDS_FILES, cmd_head },
+    { "tail", "tail [-n N] [FILE...]", "print the last N lines (10 if not given)", NEEDS_FILES, cmd_tail },
+    { "grep", "grep [-in] WORD [FILE...]", "print the lines that contain WORD", NEEDS_FILES, cmd_grep },
+    { "wc",   "wc [-l] [FILE...]",   "count lines, words and bytes (-l: lines only)", NEEDS_FILES, cmd_wc },
+    { "less", "less [FILE]",         "show a file a screen at a time",           NEEDS_FILES, cmd_less },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-31/src/cmd_text.c" />
+
+<CodeInfo>
+<What>
+- `load_input` returns a file's text, or the command's input when the file name is `NULL`.
+- In each command, the loop `for (i = first; i < argc || i == first; i++)` runs once with no file when there are no file names, and once per file otherwise.
+- `grep` calls `shell_failed` when it found nothing, so `grep x file && echo found` only prints `found` if there was a match.
+- `wc` counts lines (line breaks), words (runs of characters between spaces, tabs and line breaks) and bytes. `-l` prints only the lines. With several files it adds a total.
+- Errors go through `shell_error`.
+</What>
+<Why>
+- **Why do commands read their input?** It is what makes pipes useful. `grep` does not need to know whether its text came from a file, from `cat`, or from `ls`. Unix calls programs like these **filters**.
+- **`wc -l` counts line breaks.** That is how the real `wc` works: a last line without a `\n` at its end is not counted.
+- **A failed `grep` is not an error.** It prints nothing to the screen, but `&&` still needs to know, so it uses `shell_failed` rather than `shell_error`.
+</Why>
+</CodeInfo>
+
+## Files, ls and rm -i: src/cmd_files.c
+
+Three changes in `cmd_files.c`. `save_text` becomes `shell_write_file`, so `>` can use it. `ls` takes several paths and prints one name per line when its output is caught, as real `ls` does when it writes to a pipe or a file. And `rm -i` asks on the screen. All errors go through `shell_error`. Replace `cmd_files.c`:
+
+```c title="src/cmd_files.c"
+/* Commands for files and directories. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+#include "console.h"
+#include "keyboard.h"
+#include "match.h"
+
+/* ---- Where am I? -------------------------------------------------------- */
+
+static char previous_dir[PATH_MAX] = "/";       /* for "cd -" */
+
+static void cmd_pwd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%s\n", shell_cwd());
+}
+
+static void cmd_cd(int argc, char **argv) {
+    const char *target = argc > 1 ? argv[1] : "~";      /* no argument: go home */
+    char path[PATH_MAX];
+    if (strcmp(target, "-") == 0) {
+        memcpy(path, previous_dir, sizeof(path));
+        kprintf("%s\n", path);                           /* "cd -" says where it went */
+    } else if (!shell_path(target, path)) {
+        return;
+    }
+    struct vfs_node dir;
+    if (!vfs_find(path, &dir) || !dir.is_directory) {
+        shell_error("cd: no such directory: %s\n", target);
+        return;
+    }
+    memcpy(previous_dir, shell_cwd(), strlen(shell_cwd()) + 1);
+    shell_set_cwd(path);
+}
+
+static void cmd_mounts(int argc, char **argv) {
+    (void)argc; (void)argv;
+    vfs_list_mounts();
+}
+
+/* ---- ls ----------------------------------------------------------------- */
+
+/* The entries of one directory, gathered so they can be sorted. */
+struct listing {
+    struct vfs_node *entries;
+    int count, capacity;
+    bool all;                                    /* -a: hidden names too */
+};
+
+static bool add_entry(struct listing *l, const struct vfs_node *entry) {
+    if (l->count == l->capacity) {               /* full: make room for twice as many */
+        int capacity = l->capacity ? l->capacity * 2 : 16;
+        struct vfs_node *bigger = kmalloc(capacity * sizeof(struct vfs_node));
+        if (bigger == NULL) return false;
+        memcpy(bigger, l->entries, l->count * sizeof(struct vfs_node));
+        kfree(l->entries);
+        l->entries = bigger;
+        l->capacity = capacity;
+    }
+    l->entries[l->count++] = *entry;
+    return true;
+}
+
+static bool collect(const struct vfs_node *entry, void *context) {
+    struct listing *l = context;
+    if (entry->name[0] == '.' && !l->all) return true;   /* hidden: skip */
+    return add_entry(l, entry);
+}
+
+/* "drwxr-xr-x" from a mode. */
+static void mode_string(uint16_t mode, char *out) {
+    out[0] = (mode & 0xF000) == 0x4000 ? 'd' : '-';
+    const char *letters = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
+    out[10] = '\0';
+}
+
+static void print_long(const struct vfs_node *e) {
+    char mode[11];
+    mode_string(e->mode, mode);
+    struct date_time t;
+    unix_to_date(e->mtime, &t);
+    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s\n", mode, e->links, e->size,
+            t.year, t.month, t.day, t.hour, t.minute, e->name, e->is_directory ? "/" : "");
+}
+
+struct ls_options {
+    bool all, long_format, reverse;
+};
+
+/* Sort a listing by name, then print it. */
+static void print_listing(struct listing *l, const struct ls_options *o) {
+    /* Insertion sort: fine for a few hundred entries. */
+    for (int i = 1; i < l->count; i++) {
+        struct vfs_node e = l->entries[i];
+        int j = i - 1;
+        while (j >= 0 && (strcmp(l->entries[j].name, e.name) > 0) != o->reverse) {
+            l->entries[j + 1] = l->entries[j];
+            j--;
+        }
+        l->entries[j + 1] = e;
+    }
+
+    if (o->long_format) {
+        for (int i = 0; i < l->count; i++) print_long(&l->entries[i]);
+    } else if (print_capturing()) {
+        /* Going into a pipe or a file: one plain name per line, so that
+           grep, wc and head can work on whole names. */
+        for (int i = 0; i < l->count; i++) kprintf("%s\n", l->entries[i].name);
+    } else {
+        /* Names across the screen, as many as fit on each line. */
+        size_t width = console_columns(), used = 0;
+        for (int i = 0; i < l->count; i++) {
+            size_t n = strlen(l->entries[i].name) + (l->entries[i].is_directory ? 1 : 0) + 2;
+            if (used > 0 && used + n > width) {
+                kprintf("\n");
+                used = 0;
+            }
+            kprintf("%s%s  ", l->entries[i].name, l->entries[i].is_directory ? "/" : "");
+            used += n;
+        }
+        if (used > 0) kprintf("\n");
+    }
+}
+
+/* Print what is inside the directory `node` (found at `path`). */
+static void list_directory(const char *path, struct vfs_node *node, const struct ls_options *o) {
+    struct listing l = { NULL, 0, 0, o->all };
+    if (o->all) {                                /* -a also shows "." and ".." */
+        struct vfs_node dot = *node, dotdot;
+        memcpy(dot.name, ".", 2);
+        add_entry(&l, &dot);
+        char parent[PATH_MAX];
+        if (path_resolve(path, "..", parent) && vfs_find(parent, &dotdot)) {
+            memcpy(dotdot.name, "..", 3);
+            add_entry(&l, &dotdot);
+        }
+    }
+    vfs_list(path, collect, &l);
+    print_listing(&l, o);
+    kfree(l.entries);
+}
+
+/* Is argv[i] a flag such as -la, rather than a path? */
+static bool is_flag(const char *word) {
+    return word[0] == '-' && word[1] != '\0';
+}
+
+static void cmd_ls(int argc, char **argv) {
+    struct ls_options o = { false, false, false };
+    int paths = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!is_flag(argv[i])) {
+            paths++;
+            continue;
+        }
+        for (const char *f = argv[i] + 1; *f; f++) {
+            if (*f == 'a') o.all = true;
+            else if (*f == 'l') o.long_format = true;
+            else if (*f == 'r') o.reverse = true;
+            else {
+                shell_error("ls: unknown option -%c\n", *f);
+                shell_usage(argv[0]);
+                return;
+            }
+        }
+    }
+    char path[PATH_MAX];
+    struct vfs_node node;
+    if (paths == 0) {                            /* no path: the working directory */
+        if (shell_path(".", path) && vfs_find(path, &node)) list_directory(path, &node, &o);
+        return;
+    }
+
+    /* First the files that were named, together, as "ls *.txt" wants. */
+    struct listing files = { NULL, 0, 0, true };
+    for (int i = 1; i < argc; i++) {
+        if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &node)) {
+            shell_error("ls: no such file or directory: %s\n", argv[i]);
+        } else if (!node.is_directory) {
+            size_t n = strlen(argv[i]);          /* show the name as it was typed */
+            if (n < sizeof(node.name)) memcpy(node.name, argv[i], n + 1);
+            add_entry(&files, &node);
+        }
+    }
+    print_listing(&files, &o);
+    kfree(files.entries);
+
+    /* Then each directory. With more than one path, say which is which. */
+    bool printed = files.count > 0;
+    for (int i = 1; i < argc; i++) {
+        if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &node) || !node.is_directory) continue;
+        if (paths > 1) kprintf("%s%s:\n", printed ? "\n" : "", argv[i]);
+        list_directory(path, &node, &o);
+        printed = true;
+    }
+}
+
+/* ---- Walking directories ------------------------------------------------- */
+
+/* Everything in directory `path` (hidden names too), gathered into memory
+   first, so the caller can then change the directory while going through
+   it. vfs_list holds the file system lock while it runs, so its callback
+   must not call the VFS itself. The caller kfrees l->entries. */
+static void gather(const char *path, struct listing *l) {
+    *l = (struct listing){ NULL, 0, 0, true };
+    vfs_list(path, collect, l);
+}
+
+/* The last name in a path: "c.txt" for "/a/b/c.txt". */
+static const char *base_name(const char *path) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) if (*p == '/' && p[1]) name = p + 1;
+    return name;
+}
+
+/* ---- Reading and writing files ------------------------------------------ */
+
+bool shell_write_file(const char *name, const char *data, size_t length, bool append) {
+    char path[PATH_MAX];
+    if (!shell_path(name, path)) return false;
+    struct vfs_node file;
+    if (!vfs_find(path, &file)) {
+        if (!vfs_create(path, false, &file)) {
+            shell_error("Could not create %s\n", name);
+            return false;
+        }
+    } else if (file.is_directory) {
+        shell_error("%s is a directory\n", name);
+        return false;
+    } else if (!append && !vfs_truncate(&file)) {
+        shell_error("Could not change %s (read-only?)\n", name);
+        return false;
+    }
+    uint64_t offset = append ? file.size : 0;
+    if (length > 0 && vfs_write(&file, offset, data, length) != (int64_t)length) {
+        shell_error("Could not write to %s\n", name);
+        return false;
+    }
+    return true;
+}
+
+/* "save FILE TEXT" and "append FILE TEXT": put a line of text in a file,
+   making the file if it does not exist. */
+static void save_text(int argc, char **argv, bool append) {
+    if (argc < 3) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX + 1];
+    shell_join(argc, argv, 2, text, LINE_MAX);
+    size_t length = strlen(text);
+    text[length++] = '\n';                      /* a line ends with a line break */
+    if (!shell_write_file(argv[1], text, length, append)) return;
+    struct vfs_node file;
+    char path[PATH_MAX];
+    if (shell_path(argv[1], path) && vfs_find(path, &file)) {
+        kprintf("%s is now %lu bytes\n", argv[1], file.size);
+    }
+}
+
+static void cmd_save(int argc, char **argv) {
+    save_text(argc, argv, false);
+}
+
+static void cmd_append(int argc, char **argv) {
+    save_text(argc, argv, true);
+}
+
+/* touch: make an empty file, or mark an existing one as changed now. */
+static void cmd_touch(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node file;
+        if (!shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &file)) {
+            if (!vfs_create(path, false, &file)) shell_error("touch: could not create %s\n", argv[i]);
+        } else if (file.is_directory || vfs_write(&file, file.size, "", 0) < 0) {
+            /* Writing 0 bytes at the end changes nothing but the time. */
+            shell_error("touch: could not change %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_mkdir(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node dir;
+        if (shell_path(argv[i], path) && !vfs_create(path, true, &dir)) {
+            shell_error("mkdir: could not make %s\n", argv[i]);
+        }
+    }
+}
+
+/* Ask a yes-or-no question; true for y. */
+static bool confirm(const char *question, const char *name) {
+    /* Always on the screen, even when rm's output goes to a file. */
+    shell_screen("%s %s? (y/n) ", question, name);
+    int key = keyboard_getchar();
+    shell_screen("%c\n", key >= ' ' && key <= '~' ? key : ' ');
+    return key == 'y' || key == 'Y';
+}
+
+/* Remove `path`, and with `recursive`, everything inside it first. */
+static bool remove_path(const char *path, const char *shown, bool recursive, bool ask) {
+    struct vfs_node node;
+    if (!vfs_find(path, &node)) return false;
+    if (node.is_directory) {
+        if (!recursive) {
+            shell_error("rm: %s is a directory (use rm -r, or rmdir if it is empty)\n", shown);
+            return true;                         /* already explained */
+        }
+        struct listing l;
+        gather(path, &l);
+        for (int i = 0; i < l.count; i++) {
+            char child[PATH_MAX];
+            if (path_resolve(path, l.entries[i].name, child)) {
+                remove_path(child, child, true, ask);
+            }
+        }
+        kfree(l.entries);
+    }
+    if (ask && !confirm("rm: remove", shown)) return true;
+    if (!vfs_remove(path)) {
+        shell_error("rm: could not remove %s\n", shown);
+    }
+    return true;
+}
+
+static void cmd_rm(int argc, char **argv) {
+    bool recursive = false, ask = false, force = false;
+    int first = 1;
+    while (first < argc && argv[first][0] == '-' && argv[first][1]) {
+        for (const char *f = argv[first] + 1; *f; f++) {
+            if (*f == 'r') recursive = true;
+            else if (*f == 'i') ask = true;
+            else if (*f == 'f') force = true;     /* no complaints about missing files */
+            else { shell_usage(argv[0]); return; }
+        }
+        first++;
+    }
+    if (first == argc) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = first; i < argc; i++) {
+        char path[PATH_MAX];
+        if (!shell_path(argv[i], path)) continue;
+        if (strcmp(path, "/") == 0) {
+            shell_error("rm: refusing to remove /\n");
+            continue;
+        }
+        if (!remove_path(path, argv[i], recursive, ask) && !force) {
+            shell_error("rm: no such file or directory: %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_rmdir(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node dir;
+        if (!shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &dir) || !dir.is_directory) shell_error("rmdir: not a directory: %s\n", argv[i]);
+        else if (!vfs_remove(path)) shell_error("rmdir: could not remove %s (not empty?)\n", argv[i]);
+    }
+}
+
+/* ---- Copying and moving -------------------------------------------------- */
+
+/* Copy one file's bytes into `to`, making or emptying it first. */
+static bool copy_file(const struct vfs_node *source, const char *to) {
+    struct vfs_node target;
+    if (vfs_find(to, &target)) {
+        if (target.is_directory || !vfs_truncate(&target)) return false;
+    } else if (!vfs_create(to, false, &target)) {
+        return false;
+    }
+    uint8_t *buffer = kmalloc(4096);
+    if (buffer == NULL) return false;
+    bool ok = true;
+    for (uint64_t offset = 0; offset < source->size; ) {
+        int64_t n = vfs_read(source, offset, buffer, 4096);
+        if (n <= 0 || vfs_write(&target, offset, buffer, n) != n) {
+            ok = false;
+            break;
+        }
+        offset += n;
+    }
+    kfree(buffer);
+    return ok;
+}
+
+/* Copy a file, or with `recursive` a whole directory, from `from` to `to`. */
+static bool copy_path(const char *from, const char *to, bool recursive) {
+    struct vfs_node source;
+    if (!vfs_find(from, &source)) return false;
+    if (!source.is_directory) return copy_file(&source, to);
+    if (!recursive) {
+        shell_error("cp: %s is a directory (use cp -r)\n", from);
+        return true;
+    }
+    struct vfs_node made;
+    if (!vfs_find(to, &made) && !vfs_create(to, true, &made)) return false;
+    struct listing l;
+    gather(from, &l);
+    bool ok = true;
+    for (int i = 0; i < l.count; i++) {
+        char child_from[PATH_MAX], child_to[PATH_MAX];
+        if (!path_resolve(from, l.entries[i].name, child_from) ||
+            !path_resolve(to, l.entries[i].name, child_to) ||
+            !copy_path(child_from, child_to, true)) ok = false;
+    }
+    kfree(l.entries);
+    return ok;
+}
+
+/* Where SOURCE goes for "cp SOURCE DEST" and "mv SOURCE DEST": into DEST
+   if DEST is a directory, otherwise DEST itself. */
+static bool destination(const char *source, const char *dest, char *out) {
+    struct vfs_node node;
+    if (vfs_find(dest, &node) && node.is_directory) return path_resolve(dest, base_name(source), out);
+    memcpy(out, dest, strlen(dest) + 1);
+    return true;
+}
+
+static void cmd_cp(int argc, char **argv) {
+    bool recursive = argc > 1 && strcmp(argv[1], "-r") == 0;
+    int first = recursive ? 2 : 1;
+    if (argc - first < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char dest[PATH_MAX];
+    if (!shell_path(argv[argc - 1], dest)) return;
+    for (int i = first; i < argc - 1; i++) {      /* every word but the last is a source */
+        char from[PATH_MAX], to[PATH_MAX];
+        if (!shell_path(argv[i], from) || !destination(from, dest, to)) continue;
+        size_t n = strlen(from);
+        if (strcmp(from, to) == 0) {
+            shell_error("cp: %s and its copy would be the same file\n", argv[i]);
+        } else if (strncmp(to, from, n) == 0 && to[n] == '/') {
+            /* "cp -r a a/b" would copy b into itself, again and again. */
+            shell_error("cp: cannot copy %s into itself\n", argv[i]);
+        } else if (!copy_path(from, to, recursive)) {
+            shell_error("cp: could not copy %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_mv(int argc, char **argv) {
+    bool verbose = false;
+    int last = argc - 1;
+    if (last > 0 && strcmp(argv[last], "-v") == 0) {   /* mv A B -v */
+        verbose = true;
+        last--;
+    }
+    int first = 1;
+    if (first < last && strcmp(argv[first], "-v") == 0) {   /* mv -v A B */
+        verbose = true;
+        first++;
+    }
+    if (last - first < 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char dest[PATH_MAX];
+    if (!shell_path(argv[last], dest)) return;
+    for (int i = first; i < last; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        if (!shell_path(argv[i], from) || !destination(from, dest, to)) continue;
+        /* Moving onto an existing file replaces it, as on Unix. */
+        struct vfs_node source, target;
+        if (vfs_find(from, &source) && vfs_find(to, &target) && !source.is_directory &&
+            !target.is_directory && strcmp(from, to) != 0) {
+            vfs_remove(to);
+        }
+        if (!vfs_rename(from, to)) {
+            shell_error("mv: could not move %s to %s (missing, or on another file system?)\n",
+                        argv[i], argv[last]);
+        } else if (verbose) {
+            kprintf("renamed '%s' -> '%s'\n", from, to);
+        }
+    }
+}
+
+/* ---- find ---------------------------------------------------------------- */
+
+struct find_options {
+    const char *name;                            /* -name PATTERN, or NULL      */
+    bool empty;                                  /* -empty                      */
+    bool remove;                                 /* -delete: remove, not print  */
+};
+
+static void find_in(const char *path, const char *shown, const struct find_options *o,
+                    int depth) {
+    struct vfs_node node;
+    if (depth > 16 || !vfs_find(path, &node)) return;
+    struct listing l = { NULL, 0, 0, true };
+    if (node.is_directory) gather(path, &l);
+
+    bool fits = true;
+    if (o->name && !wildcard_match(o->name, base_name(shown))) fits = false;
+    if (o->empty && (node.is_directory ? l.count != 0 : node.size != 0)) fits = false;
+    if (fits && !o->remove) kprintf("%s\n", shown);
+
+    for (int i = 0; i < l.count; i++) {
+        char child[PATH_MAX], child_shown[PATH_MAX];
+        size_t n = strlen(shown);
+        if (n + strlen(l.entries[i].name) + 2 > PATH_MAX ||
+            !path_resolve(path, l.entries[i].name, child)) continue;
+        memcpy(child_shown, shown, n);
+        size_t m = n;
+        if (n == 0 || shown[n - 1] != '/') child_shown[m++] = '/';
+        memcpy(child_shown + m, l.entries[i].name, strlen(l.entries[i].name) + 1);
+        find_in(child, child_shown, o, depth + 1);
+    }
+    kfree(l.entries);
+    /* Delete last, after everything inside: a directory whose contents all
+       fitted is empty by now. Never the directory the search started in. */
+    if (fits && o->remove && depth > 0 && !vfs_remove(path)) {
+        shell_error("find: could not delete %s\n", shown);
+    }
+}
+
+static void cmd_find(int argc, char **argv) {
+    struct find_options o = { NULL, false, false };
+    const char *start = ".";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-name") == 0 && i + 1 < argc) {
+            o.name = argv[++i];
+        } else if (strcmp(argv[i], "-empty") == 0) {
+            o.empty = true;
+        } else if (strcmp(argv[i], "-delete") == 0) {
+            o.remove = true;
+        } else if (argv[i][0] != '-') {
+            start = argv[i];
+        } else {
+            shell_usage(argv[0]);
+            return;
+        }
+    }
+    char path[PATH_MAX];
+    if (shell_path(start, path)) find_in(path, start, &o, 0);
+}
+
+const struct command file_commands[] = {
+    { "pwd",    "pwd",               "show the working directory",               NEEDS_FILES, cmd_pwd },
+    { "cd",     "cd [DIR | ~ | .. | -]", "change the working directory",        NEEDS_FILES, cmd_cd },
+    { "mounts", "mounts",            "list the mounted file systems",            NEEDS_FILES, cmd_mounts },
+    { "ls",     "ls [-alr] [PATH...]",  "list a directory (-a hidden, -l long, -r reverse)", NEEDS_FILES, cmd_ls },
+    { "save",   "save FILE TEXT",    "make FILE hold one line, TEXT",            NEEDS_FILES, cmd_save },
+    { "append", "append FILE TEXT",  "add a line of TEXT to the end of FILE",    NEEDS_FILES, cmd_append },
+    { "touch",  "touch FILE...",     "make empty files, or update their time",   NEEDS_FILES, cmd_touch },
+    { "mkdir",  "mkdir DIR...",      "make directories",                         NEEDS_FILES, cmd_mkdir },
+    { "rm",     "rm [-rif] PATH...", "remove files (-r directories too, -i ask, -f quiet)", NEEDS_FILES, cmd_rm },
+    { "rmdir",  "rmdir DIR...",      "remove empty directories",                 NEEDS_FILES, cmd_rmdir },
+    { "cp",     "cp [-r] FROM... TO", "copy files (-r directories too)",         NEEDS_FILES, cmd_cp },
+    { "mv",     "mv [-v] FROM... TO", "move or rename files and directories",    NEEDS_FILES, cmd_mv },
+    { "find",   "find [DIR] [-name PATTERN] [-empty] [-delete]", "search for files below DIR", NEEDS_FILES, cmd_find },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-31/src/cmd_files.c" />
+
+<CodeInfo>
+<What>
+- `print_listing` sorts and prints a listing: long format with `-l`, one plain name per line when `print_capturing()` is true, and columns otherwise.
+- `cmd_ls` lists the files it was given together, then each directory under a heading when there is more than one path. This is what `ls *.txt docs` needs.
+- `shell_write_file` makes the file if it does not exist, empties it unless appending, then writes the bytes.
+- `confirm` uses `shell_screen`, so `rm -i x > log.txt` still shows the question.
+</What>
+<Why>
+- **One name per line.** Columns are for people. For `ls | grep txt` and `ls | wc -l`, each name must be on its own line, with no `/` added. Real `ls` checks whether its output is a terminal and does the same.
+- **Files first.** With `ls *.txt`, the shell has already turned the pattern into a list of files. Listing each one as a separate directory would print a heading for every file.
+</Why>
+</CodeInfo>
+
+## echo: src/cmd_system.c
+
+`echo` now prints its words one by one, so a long list from `{001..100}` is not cut off at the line length, and errors go through `shell_error`. Replace `cmd_system.c`:
+
+```c title="src/cmd_system.c"
+/* Commands about the machine, threads and programs. */
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+
+/* Read a decimal number. False if `text` is not one. */
+static bool parse_number(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+static void cmd_echo(int argc, char **argv) {
+    /* Word by word, so a long list such as {001..100} is not cut short. */
+    for (int i = 1; i < argc; i++) kprintf(i + 1 < argc ? "%s " : "%s", argv[i]);
+    kprintf("\n");
+}
+
+static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const month_names[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+static void cmd_date(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint32_t now = rtc_now();
+    struct date_time t;
+    unix_to_date(now, &t);
+    kprintf("%s %d %s %d %02d:%02d:%02d UTC\n", day_names[day_of_week(now)], t.day,
+            month_names[t.month - 1], t.year, t.hour, t.minute, t.second);
+}
+
+static void cmd_whoami(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* There are no user accounts yet: everything runs as the all-powerful
+       user that Unix calls root. */
+    kprintf("root\n");
+}
+
+static void cmd_uptime(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t t = timer_ticks();
+    kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+}
+
+static void cmd_mem(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+}
+
+static void cmd_lspci(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pci_list();
+}
+
+static void cmd_disk(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                    ata_sector_count(d), ata_sector_count(d) / 2048);
+    }
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void cmd_sector(int argc, char **argv) {
+    uint32_t lba;
+    if (argc != 2 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        shell_error("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put some text at the start of a sector of disk 0, and zeros after it. */
+static void cmd_write(int argc, char **argv) {
+    uint32_t lba;
+    if (argc < 3 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else shell_error("Could not write sector %u\n", lba);
+}
+
+static void cmd_ps(int argc, char **argv) {
+    (void)argc; (void)argv;
+    thread_list();
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct thread *t = thread_create("primes", count_primes, NULL);
+    if (t) kprintf("Started thread %d\n", t->id);
+    else shell_error("Out of memory\n");
+}
+
+static void cmd_sleep(int argc, char **argv) {
+    uint32_t seconds;
+    if (argc != 2 || !parse_number(argv[1], &seconds)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    thread_sleep(seconds * 1000);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void cmd_race(int argc, char **argv) {
+    bool use_lock = argc == 2 && strcmp(argv[1], "lock") == 0;
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. argv[1] is its
+   path; the words after it are its arguments. If `wait` is true, wait
+   until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+static void run_program(int argc, char **argv, bool wait) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    /* A name with no '/' in it, such as "cat", means a program in /bin. */
+    char path[PATH_MAX];
+    bool has_slash = false;
+    for (const char *p = argv[1]; *p; p++) if (*p == '/') has_slash = true;
+    if (has_slash) {
+        if (!shell_path(argv[1], path)) return;
+    } else {
+        if (strlen(argv[1]) + 6 > sizeof(path)) return;
+        memcpy(path, "/bin/", 5);
+        memcpy(path + 5, argv[1], strlen(argv[1]) + 1);
+    }
+    char args[ARGS_MAX];
+    shell_join(argc, argv, 2, args, sizeof(args));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        shell_error("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        shell_error("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd());
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        shell_error("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    /* Wait for it without using the CPU, but look at the keyboard every
+       20 ms: Ctrl+C stops the program. Other keys are thrown away. */
+    while (thread_exists(id)) {
+        if (keyboard_poll() == CTRL('c')) {
+            thread_kill(id);
+            kprintf("^C\n");
+            break;
+        }
+        thread_sleep(20);
+    }
+}
+
+static void cmd_run(int argc, char **argv) {
+    run_program(argc, argv, true);
+}
+
+static void cmd_start(int argc, char **argv) {
+    run_program(argc, argv, false);
+}
+
+static void cmd_kill(int argc, char **argv) {
+    uint32_t id;
+    if (argc != 2 || !parse_number(argv[1], &id)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_reboot(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+const struct command system_commands[] = {
+    { "echo",   "echo TEXT...",      "print TEXT (echo TEXT > FILE saves it)", NEEDS_NOTHING, cmd_echo },
+    { "date",   "date",              "show the date and time (from the CMOS clock)", NEEDS_NOTHING, cmd_date },
+    { "whoami", "whoami",            "show which user you are",                  NEEDS_NOTHING, cmd_whoami },
+    { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
+    { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
+    { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },
+    { "disk",   "disk",              "list the disks",                           NEEDS_DISK,    cmd_disk },
+    { "sector", "sector N",          "show sector N of disk 0",                  NEEDS_DISK,    cmd_sector },
+    { "write",  "write N TEXT",      "put TEXT in sector N of disk 0 (careful!)", NEEDS_DISK,   cmd_write },
+    { "ps",     "ps",                "list the threads",                         NEEDS_NOTHING, cmd_ps },
+    { "spawn",  "spawn",             "count primes in a background thread",      NEEDS_NOTHING, cmd_spawn },
+    { "sleep",  "sleep N",           "wait N seconds",                           NEEDS_NOTHING, cmd_sleep },
+    { "race",   "race [lock]",       "show a race between two threads",          NEEDS_NOTHING, cmd_race },
+    { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
+    { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
+    { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<ExampleFile path="step-31/src/cmd_system.c" />
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> mkdir test && cd test
+root:/home/test> touch file-{001..100}.txt
+root:/home/test> ls | wc -l
+    100
+root:/home/test> ls file-00?.txt
+file-001.txt  file-002.txt  file-003.txt  file-004.txt  file-005.txt
+file-006.txt  file-007.txt  file-008.txt  file-009.txt
+root:/home/test> echo "Hello   World" > hello.txt
+root:/home/test> echo Second line >> hello.txt
+root:/home/test> cat hello.txt
+Hello   World
+Second line
+root:/home/test> find . -name "file-09*" > output.txt
+root:/home/test> cat output.txt
+./file-090.txt
+./file-091.txt
+./file-092.txt
+./file-093.txt
+./file-094.txt
+./file-095.txt
+./file-096.txt
+./file-097.txt
+./file-098.txt
+./file-099.txt
+root:/home/test> find . -empty | wc -l
+    100
+root:/home/test> rm file-*
+root:/home/test> ls
+hello.txt  output.txt
+root:/home/test> cat > notes.txt
+(Type lines. Ctrl+D on an empty line ends, Ctrl+C cancels.)
+a line I typed
+and another
+
+root:/home/test> cat notes.txt hello.txt | grep -i line
+a line I typed
+Second line
+root:/home/test> cd /nope && echo "not printed"
+cd: no such directory: /nope
+root:/home/test> mkdir docs && cd docs && pwd
+/home/test/docs
+root:/home/test/docs> cd ..
+root:/home/test> ls | grep txt | wc -l
+      3
+root:/home/test> grep -i unix ~/timeline.txt | tail -2
+1978: The first BSD, a version of Unix from Berkeley, is released.
+2001: Mac OS X is released, built on a Unix core.
+root:/home/test> man grep
+NAME
+    grep - print the lines that contain WORD
+
+USAGE
+    grep [-in] WORD [FILE...]
+
+NEEDS
+    a mounted file system
+root:/home/test> wc --help
+Usage: wc [-l] [FILE...]
+  count lines, words and bytes (-l: lines only)
+root:/home/test> history | tail -3
+   20  man grep
+   21  wc --help
+   22  history | tail -3
+```
+
+The quotes kept the three spaces in `Hello   World`. `touch` made 100 files from one word, and `rm file-*` removed them all. `find . -empty | wc -l` counted the 100 empty files, and the `cd /nope` that failed stopped the `echo` after `&&`. Close QEMU and `e2fsck -fn root.img` still finds nothing wrong.
+</Checkpoint>
+
+<Callout type="note" title="What is left out">
+This shell covers the everyday commands, but not everything a Unix terminal has. Good next exercises, roughly from easiest to hardest:
+- `||` (run the next command only if this one **failed**) and `;` (run the next one whatever happened).
+- `2>` to send errors to a file, and `<` to read a command's input from a file.
+- Variables such as `$HOME`, and `export`.
+- A text editor like `nano`: it needs a full-screen mode, where the program decides what is on every row of the screen.
+- Symbolic links (`ln -s`), which need a new kind of inode and path resolution that follows them.
+- `tar`, which packs many files into one: a file format to read and write, rather than a kernel feature.
+- Standard input and output for user programs, so their output can go through pipes too.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **Error messages end up in files**: the error was printed with `kprintf`, not `shell_error`.
+- **`ls | grep txt` finds nothing**: `ls` printed in columns, so each line held several names; check it uses `print_capturing()`.
+- **`cat > notes.txt` writes what you typed twice, or the hint ends up in the file**: the line editor must draw with `console_putc` directly (as in step 28), and the hint must go through `shell_screen`.
+- **`touch file-{1..3}.txt` makes one file called `file-{1..3}.txt`**: `expand_word` did not find the braces; check `read_number` moves the pointer past the digits.
+- **`rm *` also deletes `.secret`**: names starting with `.` must only match patterns starting with `.`.
+- **`&&` always runs the second command**: `command_failed` must be cleared before each command and set by `shell_error` and `shell_usage`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A shell works in stages: tokens, then `&&` and `|`, then expansion, then redirection, then running.
+- Quotes stop expansion; wildcards and brace ranges turn one word into many before the command sees them.
+- A pipe connects one command's output to the next one's input. Unix runs both at once through a kernel buffer; we run them in turn and keep the whole output in memory.
+- Errors go to the screen even when output is redirected, which is why Unix has a separate standard error stream.
+- Commands that read their input when given no file can be combined in ways nobody had to plan for.
+
+**Extra 1 complete.** Your shell edits lines, remembers history, completes names, knows where you are, copies, moves, finds and filters files, and connects commands like a Unix shell.
+</Summary>

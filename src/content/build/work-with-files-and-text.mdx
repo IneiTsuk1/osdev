@@ -1,0 +1,1315 @@
+---
+title: "Step 30: Work with files and text"
+description: Add rename to the VFS and ext2, then copy, move and delete whole directories with cp, mv and rm -r, search with find, and read text with cat -n, head, tail, grep and less.
+type: guide
+difficulty: intermediate
+category: better-terminal
+order: 30
+estimatedTime: 55
+architecture: x86-64
+prerequisites:
+  - know-where-you-are
+related:
+  - file-systems
+  - storage
+sources:
+  - title: Linux manual page – rename(2)
+    url: https://man7.org/linux/man-pages/man2/rename.2.html
+  - title: Linux manual page – find(1)
+    url: https://man7.org/linux/man-pages/man1/find.1.html
+  - title: Linux manual page – grep(1)
+    url: https://man7.org/linux/man-pages/man1/grep.1.html
+  - title: The Second Extended File System (Dave Poirier)
+    url: https://www.nongnu.org/ext2-doc/ext2.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn why moving a file is not the same as copying it, and add a `rename` operation to the VFS and to ext2.
+- Add `cp` and `cp -r`, `mv` and `mv -v`, `rm -r`, `rm -i`, `rm -f` and `rmdir`.
+- Walk a directory tree to `find` files by name, find empty ones, and delete what you found.
+- Match names against **wildcards** such as `*.txt`.
+- Read text with `cat -n`, `head`, `tail`, `grep -in` and the pager `less`.
+</LearningObjectives>
+
+## Moving is renaming
+
+A file's name is not part of the file. In ext2 the file is its inode, and a directory is a list of names, each pointing at an inode number. So moving `/home/a.txt` to `/home/notes/b.txt` does not touch the file's data at all: it adds the entry `b.txt` to `notes` and removes `a.txt` from `home`. The inode, and every block of data, stays where it is.
+
+That is why `mv` is instant even for huge files, and why it only works *within* one file system. An inode number only means something on its own disk, so moving from `/` (ext2) to `/fat` (FAT32) would mean copying the data and deleting the original. Real `mv` does exactly that; ours says it cannot, which keeps the code short.
+
+<Diagram
+  caption="Moving notes/a.txt into old/ only changes two directories. The file's inode and data stay where they were."
+  chart={`flowchart LR
+  subgraph Before
+    N1["notes/<br/>a.txt → inode 14"]
+    O1["old/<br/>(empty)"]
+  end
+  subgraph After
+    N2["notes/<br/>(empty)"]
+    O2["old/<br/>a.txt → inode 14"]
+  end
+  I["inode 14<br/>size, blocks"]
+  N1 -.-> I
+  O2 --> I`}
+/>
+
+<LearnMore slugs={['file-systems', 'storage']} />
+
+## Renaming in the VFS: src/vfs.h and src/vfs.c
+
+Add a `rename` operation for file systems, and `vfs_rename` for the shell. Replace `vfs.h`:
+
+```c title="src/vfs.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* The virtual file system (VFS): one set of functions for files, whatever
+   file system they are stored in. Each file system driver fills in a
+   struct vfs_ops, and is "mounted" at a path such as "/" or "/fat". */
+
+#define VFS_NAME_MAX 64
+
+struct vfs_ops;
+
+/* One file or directory. */
+struct vfs_node {
+    char name[VFS_NAME_MAX];
+    bool is_directory;
+    uint64_t size;                  /* in bytes; 0 for directories         */
+    uint16_t mode;                  /* type and permissions, as in ext2    */
+    uint16_t links;                 /* how many names it has               */
+    uint32_t mtime;                 /* last changed, in Unix time          */
+    uint64_t id;                    /* the driver's own number for it      */
+    const struct vfs_ops *ops;      /* the driver that knows how to use it */
+};
+
+/* Called once for each entry when listing a directory.
+   Return false to stop early. */
+typedef bool (*vfs_visit)(const struct vfs_node *entry, void *context);
+
+/* What every file system driver provides. */
+struct vfs_ops {
+    const char *type;                                   /* such as "fat32" */
+    /* The root directory of the file system. */
+    void (*root)(struct vfs_node *out);
+    /* Find `name` (`length` characters, not '\0'-terminated) in a directory. */
+    bool (*lookup)(const struct vfs_node *dir, const char *name, size_t length,
+                   struct vfs_node *out);
+    /* Call `visit` for each entry in a directory. */
+    void (*list)(const struct vfs_node *dir, vfs_visit visit, void *context);
+    /* Copy up to `length` bytes, starting `offset` bytes into the file.
+       Returns how many bytes were copied (0 at the end), or -1 on error. */
+    int64_t (*read)(const struct vfs_node *file, uint64_t offset,
+                    void *buffer, uint64_t length);
+
+    /* The rest change the disk. A read-only driver leaves them NULL. */
+
+    /* Make a new, empty file or directory called `name` in `dir`. */
+    bool (*create)(const struct vfs_node *dir, const char *name, size_t length,
+                   bool directory, struct vfs_node *out);
+    /* Copy `length` bytes into the file at `offset`, growing it if needed.
+       Updates file->size. Returns bytes written, or -1 on error. */
+    int64_t (*write)(struct vfs_node *file, uint64_t offset,
+                     const void *buffer, uint64_t length);
+    /* Make the file empty, giving its blocks back. */
+    bool (*truncate)(struct vfs_node *file);
+    /* Delete `name` from `dir`. Directories must be empty. */
+    bool (*remove)(const struct vfs_node *dir, const char *name, size_t length);
+    /* Move `name` in `from` to `new_name` in `to` (both on this file system).
+       The new name must not exist yet. */
+    bool (*rename)(const struct vfs_node *from, const char *name, size_t length,
+                   const struct vfs_node *to, const char *new_name, size_t new_length);
+};
+
+/* Make a file system appear at `path`. Returns false if the table is full. */
+bool vfs_mount(const char *path, const struct vfs_ops *ops);
+
+/* Print the mount table. */
+void vfs_list_mounts(void);
+
+/* Find a file or directory by its path, such as "/docs/notes.txt".
+   A path without a leading '/' is treated as if it had one. */
+bool vfs_find(const char *path, struct vfs_node *out);
+
+/* List the directory at `path`. False if there is no such directory. */
+bool vfs_list(const char *path, vfs_visit visit, void *context);
+
+/* Read part of a file: see struct vfs_ops. */
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length);
+
+/* Read a whole file into memory from kmalloc, with a '\0' after the last
+   byte. The caller kfrees it. NULL on error. */
+uint8_t *vfs_read_file(const struct vfs_node *file);
+
+/* Make a new empty file (or directory) at `path`. Fails if it exists already,
+   if its directory does not exist, or if the file system is read-only. */
+bool vfs_create(const char *path, bool directory, struct vfs_node *out);
+
+/* Write to a file: see struct vfs_ops. -1 on error or if read-only. */
+int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length);
+
+/* Make a file empty. */
+bool vfs_truncate(struct vfs_node *file);
+
+/* Delete the file or empty directory at `path`. */
+bool vfs_remove(const char *path);
+
+/* Move or rename `from` to `to`. Both must be full paths on the same file
+   system, and `to` must not exist yet. */
+bool vfs_rename(const char *from, const char *to);
+```
+
+Add `vfs_rename` at the end of `vfs.c`:
+
+```c title="src/vfs.c (add at the end)"
+bool vfs_rename(const char *from, const char *to) {
+    char from_parent[256], to_parent[256];
+    const char *from_name = split_path(from, from_parent, sizeof(from_parent));
+    const char *to_name = split_path(to, to_parent, sizeof(to_parent));
+    if (from_name == NULL || to_name == NULL) return false;
+    size_t from_length = name_length(from_name), to_length = name_length(to_name);
+    if (from_length == 0 || to_length == 0 || to_length >= VFS_NAME_MAX) return false;
+
+    /* A directory cannot move inside itself: "mv /a /a/b" would cut it off. */
+    size_t n = strlen(from);
+    if (strncmp(to, from, n) == 0 && to[n] == '/') return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node source_dir, target_dir, existing;
+    bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
+              find_unlocked(from_parent, &source_dir) &&
+              find_unlocked(to_parent, &target_dir) && target_dir.is_directory &&
+              source_dir.ops->rename != NULL &&
+              source_dir.ops->lookup(&source_dir, from_name, from_length, &existing) &&
+              !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
+              source_dir.ops->rename(&source_dir, from_name, from_length,
+                                     &target_dir, to_name, to_length);
+    lock_release(&fs_lock);
+    return ok;
+}
+```
+
+<CodeInfo>
+<What>
+- `vfs_rename` splits both paths into a parent directory and a last name, the same way `vfs_create` and `vfs_remove` do.
+- It refuses to move a directory into itself, to move between file systems, or to replace a name that exists, then calls the file system's `rename`.
+</What>
+<Why>
+- **"Into itself".** `mv /a /a/b` would make `a` a child of its own child. Nothing could reach it from `/` any more, and walking it would loop forever. Checking that `to` does not start with `from` followed by `/` stops it.
+- **One lock for all of it.** The checks and the rename happen while holding the file system lock, so another thread cannot make the target name between the check and the move.
+- **FAT has no `rename`.** The FAT driver is read-only, so its `rename` stays `NULL` and `vfs_rename` returns false.
+</Why>
+</CodeInfo>
+
+## Renaming in ext2: src/ext2.c
+
+Add these three functions before the `ext2_ops` table at the end of `ext2.c`:
+
+```c title="src/ext2.c (add before ext2_ops)"
+/* Point a directory's ".." at a new parent. ".." is always the second
+   entry of the first block. */
+static bool set_parent(uint32_t dir, uint32_t parent) {
+    struct inode in;
+    if (!read_inode(dir, &in)) return false;
+    uint8_t *buffer = kmalloc(block_size);
+    if (buffer == NULL) return false;
+    bool ok = read_block(in.block[0], buffer);
+    if (ok) {
+        struct dir_entry *dot = (struct dir_entry *)buffer;
+        struct dir_entry *dotdot = (struct dir_entry *)(buffer + dot->rec_len);
+        dotdot->inode = parent;
+        ok = write_block(in.block[0], buffer);
+    }
+    kfree(buffer);
+    return ok;
+}
+
+/* Add `change` to the link count of inode `number`. */
+static void adjust_links(uint32_t number, int change) {
+    struct inode in;
+    if (read_inode(number, &in)) {
+        in.links_count += change;
+        write_inode(number, &in, false);
+    }
+}
+
+static bool ext2_rename(const struct vfs_node *from, const char *name, size_t length,
+                        const struct vfs_node *to, const char *new_name, size_t new_length) {
+    if (read_only || new_length > 255) return false;
+    struct lookup l = { name, length, 0 };
+    walk_directory(from->id, match, &l);
+    struct inode in;
+    if (l.found == 0 || !read_inode(l.found, &in)) return false;
+    bool directory = (in.mode & MODE_TYPE) == MODE_DIRECTORY;
+
+    /* The new name first, then the old one goes: if the power failed in
+       between, the file would have two names, which e2fsck can fix,
+       rather than none, which would lose it. */
+    if (!add_entry(to->id, new_name, new_length, l.found, directory)) return false;
+    if (remove_entry(from->id, name, length) == 0) return false;
+
+    if (directory && from->id != to->id) {
+        /* Its ".." now names the new parent: one link moves across. */
+        set_parent(l.found, to->id);
+        adjust_links(from->id, -1);
+        adjust_links(to->id, +1);
+    }
+    in.ctime = rtc_now();
+    return write_inode(l.found, &in, false);
+}
+```
+
+And add `ext2_rename` to the table:
+
+```c title="src/ext2.c (replace ext2_ops)"
+const struct vfs_ops ext2_ops = {
+    .type     = "ext2",
+    .root     = ext2_root,
+    .lookup   = ext2_lookup,
+    .list     = ext2_list,
+    .read     = ext2_read,
+    .create   = ext2_create,
+    .write    = ext2_write,
+    .truncate = ext2_truncate,
+    .remove   = ext2_remove,
+    .rename   = ext2_rename,
+};
+```
+
+<CodeInfo>
+<What>
+- `ext2_rename` finds the entry, adds the new entry pointing at the same inode, and then removes the old entry. It uses `add_entry` and `remove_entry` from step 26.
+- If a directory moved to a different parent, `set_parent` changes its `..` entry to the new parent, and the link counts of the two parents go down and up by one.
+- The inode's change time is set to now.
+</What>
+<Why>
+- **Add first, then remove.** If the computer lost power in between, the file would have two names, and `e2fsck` would fix the link count. Removing first could leave the file with no name at all: lost.
+- **Why the parents' link counts?** A directory's link count includes the `..` entry of every directory inside it. When a directory moves, its `..` stops counting for the old parent and starts counting for the new one. `e2fsck` checks this.
+- **`..` is the second entry.** ext2 always puts `.` first and `..` second in a directory's first block, so `set_parent` can find it without searching. The entry's `rec_len` says where the next entry starts.
+</Why>
+</CodeInfo>
+
+## The screen's height: src/console.h and src/console.c
+
+`less` shows one screen at a time, so it needs to know how many rows fit. Replace `console.h`:
+
+```c title="src/console.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "limine.h"
+
+void console_init(struct limine_framebuffer *fb);
+void console_putc(char c);
+void console_clear(void);
+
+/* How many characters fit on one line, and how many lines on the screen. */
+uint64_t console_columns(void);
+uint64_t console_rows(void);
+
+/* Show or hide a block cursor where the next character will go. */
+void console_show_cursor(bool show);
+```
+
+Add `console_rows` after `console_columns` in `console.c`:
+
+```c title="src/console.c (add after console_columns)"
+uint64_t console_rows(void) {
+    return ready ? rows : 25;
+}
+```
+
+## Wildcards: src/match.h and src/match.c
+
+`find -name *.txt` needs to know if a name fits a pattern. In a pattern, `*` stands for any run of characters (even none), and `?` for exactly one. Create `match.h`:
+
+```c title="src/match.h"
+#pragma once
+#include <stdbool.h>
+
+/* Does `text` fit `pattern`? In the pattern, '*' stands for any run of
+   characters (even none) and '?' for exactly one; everything else must be
+   the same. "file-*.txt" fits "file-001.txt" but not "file-001.md". */
+bool wildcard_match(const char *pattern, const char *text);
+
+/* Does the pattern use '*' or '?' at all? */
+bool has_wildcards(const char *pattern);
+```
+
+And `match.c`:
+
+```c title="src/match.c"
+#include <stddef.h>
+#include "match.h"
+
+bool wildcard_match(const char *pattern, const char *text) {
+    /* Walk both strings. When a '*' is passed, remember where: if a later
+       character does not fit, go back and let the '*' swallow one more
+       character of the text. */
+    const char *star = NULL, *star_text = NULL;
+    while (*text) {
+        if (*pattern == '*') {
+            star = pattern++;
+            star_text = text;
+        } else if (*pattern == '?' || *pattern == *text) {
+            pattern++;
+            text++;
+        } else if (star) {
+            pattern = star + 1;
+            text = ++star_text;
+        } else {
+            return false;
+        }
+    }
+    while (*pattern == '*') pattern++;           /* trailing stars match nothing */
+    return *pattern == '\0';
+}
+
+bool has_wildcards(const char *pattern) {
+    for (; *pattern; pattern++) {
+        if (*pattern == '*' || *pattern == '?') return true;
+    }
+    return false;
+}
+```
+
+<CodeInfo>
+<What>
+`wildcard_match` walks the pattern and the name together. Ordinary characters must be equal, and `?` takes any one character. At a `*`, it remembers where it is, first trying to let the `*` match nothing. If a later character does not fit, it goes back to the last `*` and lets it swallow one more character of the name.
+</What>
+<Why>
+- **Only the last `*` is remembered.** It may look as if every `*` needs its own memory, but going back to the last one is enough: whatever came before it has already matched, and the last `*` can absorb any extra characters just as well as an earlier one. A matcher that tries every possibility for every `*` can take an enormous time on patterns like `*a*a*a*b`; this one does at most about (length of the name) × (length of the pattern) steps.
+- **Trailing stars.** When the name runs out, the pattern must be finished too, except for `*`s, which can match nothing.
+</Why>
+</CodeInfo>
+
+## Copying, moving, deleting and finding: src/cmd_files.c
+
+`cat` moves to a new file for text, and `cmd_files.c` gets `rm -r`, `rmdir`, `cp`, `mv` and `find`. Replace `cmd_files.c`:
+
+```c title="src/cmd_files.c"
+/* Commands for files and directories. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+#include "console.h"
+#include "keyboard.h"
+#include "match.h"
+
+/* ---- Where am I? -------------------------------------------------------- */
+
+static char previous_dir[PATH_MAX] = "/";       /* for "cd -" */
+
+static void cmd_pwd(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%s\n", shell_cwd());
+}
+
+static void cmd_cd(int argc, char **argv) {
+    const char *target = argc > 1 ? argv[1] : "~";      /* no argument: go home */
+    char path[PATH_MAX];
+    if (strcmp(target, "-") == 0) {
+        memcpy(path, previous_dir, sizeof(path));
+        kprintf("%s\n", path);                           /* "cd -" says where it went */
+    } else if (!shell_path(target, path)) {
+        return;
+    }
+    struct vfs_node dir;
+    if (!vfs_find(path, &dir) || !dir.is_directory) {
+        kprintf("cd: no such directory: %s\n", target);
+        return;
+    }
+    memcpy(previous_dir, shell_cwd(), strlen(shell_cwd()) + 1);
+    shell_set_cwd(path);
+}
+
+static void cmd_mounts(int argc, char **argv) {
+    (void)argc; (void)argv;
+    vfs_list_mounts();
+}
+
+/* ---- ls ----------------------------------------------------------------- */
+
+/* The entries of one directory, gathered so they can be sorted. */
+struct listing {
+    struct vfs_node *entries;
+    int count, capacity;
+    bool all;                                    /* -a: hidden names too */
+};
+
+static bool add_entry(struct listing *l, const struct vfs_node *entry) {
+    if (l->count == l->capacity) {               /* full: make room for twice as many */
+        int capacity = l->capacity ? l->capacity * 2 : 16;
+        struct vfs_node *bigger = kmalloc(capacity * sizeof(struct vfs_node));
+        if (bigger == NULL) return false;
+        memcpy(bigger, l->entries, l->count * sizeof(struct vfs_node));
+        kfree(l->entries);
+        l->entries = bigger;
+        l->capacity = capacity;
+    }
+    l->entries[l->count++] = *entry;
+    return true;
+}
+
+static bool collect(const struct vfs_node *entry, void *context) {
+    struct listing *l = context;
+    if (entry->name[0] == '.' && !l->all) return true;   /* hidden: skip */
+    return add_entry(l, entry);
+}
+
+/* "drwxr-xr-x" from a mode. */
+static void mode_string(uint16_t mode, char *out) {
+    out[0] = (mode & 0xF000) == 0x4000 ? 'd' : '-';
+    const char *letters = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
+    out[10] = '\0';
+}
+
+static void print_long(const struct vfs_node *e) {
+    char mode[11];
+    mode_string(e->mode, mode);
+    struct date_time t;
+    unix_to_date(e->mtime, &t);
+    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s\n", mode, e->links, e->size,
+            t.year, t.month, t.day, t.hour, t.minute, e->name, e->is_directory ? "/" : "");
+}
+
+static void cmd_ls(int argc, char **argv) {
+    bool all = false, long_format = false, reverse = false;
+    const char *target = ".";
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') {        /* flags, such as -la */
+            for (const char *f = argv[i] + 1; *f; f++) {
+                if (*f == 'a') all = true;
+                else if (*f == 'l') long_format = true;
+                else if (*f == 'r') reverse = true;
+                else {
+                    kprintf("ls: unknown option -%c\n", *f);
+                    shell_usage(argv[0]);
+                    return;
+                }
+            }
+        } else {
+            target = argv[i];
+        }
+    }
+    char path[PATH_MAX];
+    if (!shell_path(target, path)) return;
+    struct vfs_node node;
+    if (!vfs_find(path, &node)) {
+        kprintf("ls: no such file or directory: %s\n", target);
+        return;
+    }
+
+    struct listing l = { NULL, 0, 0, all };
+    if (!node.is_directory) {
+        add_entry(&l, &node);                    /* ls FILE shows just that file */
+    } else {
+        if (all) {                               /* -a also shows "." and ".." */
+            struct vfs_node dot = node, dotdot;
+            memcpy(dot.name, ".", 2);
+            add_entry(&l, &dot);
+            char parent[PATH_MAX];
+            if (path_resolve(path, "..", parent) && vfs_find(parent, &dotdot)) {
+                memcpy(dotdot.name, "..", 3);
+                add_entry(&l, &dotdot);
+            }
+        }
+        vfs_list(path, collect, &l);
+    }
+
+    /* Sort by name (insertion sort: fine for a few hundred entries). */
+    for (int i = 1; i < l.count; i++) {
+        struct vfs_node e = l.entries[i];
+        int j = i - 1;
+        while (j >= 0 && (strcmp(l.entries[j].name, e.name) > 0) != reverse) {
+            l.entries[j + 1] = l.entries[j];
+            j--;
+        }
+        l.entries[j + 1] = e;
+    }
+
+    if (long_format) {
+        for (int i = 0; i < l.count; i++) print_long(&l.entries[i]);
+    } else {
+        /* Names across the screen, as many as fit on each line. */
+        size_t width = console_columns(), used = 0;
+        for (int i = 0; i < l.count; i++) {
+            size_t n = strlen(l.entries[i].name) + (l.entries[i].is_directory ? 1 : 0) + 2;
+            if (used > 0 && used + n > width) {
+                kprintf("\n");
+                used = 0;
+            }
+            kprintf("%s%s  ", l.entries[i].name, l.entries[i].is_directory ? "/" : "");
+            used += n;
+        }
+        if (used > 0) kprintf("\n");
+    }
+    kfree(l.entries);
+}
+
+/* ---- Walking directories ------------------------------------------------- */
+
+/* Everything in directory `path` (hidden names too), gathered into memory
+   first, so the caller can then change the directory while going through
+   it. vfs_list holds the file system lock while it runs, so its callback
+   must not call the VFS itself. The caller kfrees l->entries. */
+static void gather(const char *path, struct listing *l) {
+    *l = (struct listing){ NULL, 0, 0, true };
+    vfs_list(path, collect, l);
+}
+
+/* The last name in a path: "c.txt" for "/a/b/c.txt". */
+static const char *base_name(const char *path) {
+    const char *name = path;
+    for (const char *p = path; *p; p++) if (*p == '/' && p[1]) name = p + 1;
+    return name;
+}
+
+/* ---- Reading and writing files ------------------------------------------ */
+
+/* "save FILE TEXT" and "append FILE TEXT": put a line of text in a file,
+   making the file if it does not exist. */
+static void save_text(int argc, char **argv, bool append) {
+    if (argc < 3) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char path[PATH_MAX];
+    if (!shell_path(argv[1], path)) return;
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file)) {
+        if (!vfs_create(path, false, &file)) {
+            kprintf("Could not create %s\n", argv[1]);
+            return;
+        }
+    } else if (file.is_directory) {
+        kprintf("%s is a directory\n", argv[1]);
+        return;
+    } else if (!append && !vfs_truncate(&file)) {
+        kprintf("Could not change %s (read-only?)\n", argv[1]);
+        return;
+    }
+    uint64_t offset = append ? file.size : 0;
+    size_t text_length = strlen(text);
+    if (vfs_write(&file, offset, text, text_length) != (int64_t)text_length ||
+        vfs_write(&file, offset + text_length, "\n", 1) != 1) {
+        kprintf("Could not write to %s\n", argv[1]);
+        return;
+    }
+    kprintf("%s is now %lu bytes\n", argv[1], file.size);
+}
+
+static void cmd_save(int argc, char **argv) {
+    save_text(argc, argv, false);
+}
+
+static void cmd_append(int argc, char **argv) {
+    save_text(argc, argv, true);
+}
+
+/* touch: make an empty file, or mark an existing one as changed now. */
+static void cmd_touch(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node file;
+        if (!shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &file)) {
+            if (!vfs_create(path, false, &file)) kprintf("touch: could not create %s\n", argv[i]);
+        } else if (file.is_directory || vfs_write(&file, file.size, "", 0) < 0) {
+            /* Writing 0 bytes at the end changes nothing but the time. */
+            kprintf("touch: could not change %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_mkdir(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node dir;
+        if (shell_path(argv[i], path) && !vfs_create(path, true, &dir)) {
+            kprintf("mkdir: could not make %s\n", argv[i]);
+        }
+    }
+}
+
+/* Ask a yes-or-no question; true for y. */
+static bool confirm(const char *question, const char *name) {
+    kprintf("%s %s? (y/n) ", question, name);
+    int key = keyboard_getchar();
+    kprintf("%c\n", key >= ' ' && key <= '~' ? key : ' ');
+    return key == 'y' || key == 'Y';
+}
+
+/* Remove `path`, and with `recursive`, everything inside it first. */
+static bool remove_path(const char *path, const char *shown, bool recursive, bool ask) {
+    struct vfs_node node;
+    if (!vfs_find(path, &node)) return false;
+    if (node.is_directory) {
+        if (!recursive) {
+            kprintf("rm: %s is a directory (use rm -r, or rmdir if it is empty)\n", shown);
+            return true;                         /* already explained */
+        }
+        struct listing l;
+        gather(path, &l);
+        for (int i = 0; i < l.count; i++) {
+            char child[PATH_MAX];
+            if (path_resolve(path, l.entries[i].name, child)) {
+                remove_path(child, child, true, ask);
+            }
+        }
+        kfree(l.entries);
+    }
+    if (ask && !confirm("rm: remove", shown)) return true;
+    if (!vfs_remove(path)) {
+        kprintf("rm: could not remove %s\n", shown);
+    }
+    return true;
+}
+
+static void cmd_rm(int argc, char **argv) {
+    bool recursive = false, ask = false, force = false;
+    int first = 1;
+    while (first < argc && argv[first][0] == '-' && argv[first][1]) {
+        for (const char *f = argv[first] + 1; *f; f++) {
+            if (*f == 'r') recursive = true;
+            else if (*f == 'i') ask = true;
+            else if (*f == 'f') force = true;     /* no complaints about missing files */
+            else { shell_usage(argv[0]); return; }
+        }
+        first++;
+    }
+    if (first == argc) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = first; i < argc; i++) {
+        char path[PATH_MAX];
+        if (!shell_path(argv[i], path)) continue;
+        if (strcmp(path, "/") == 0) {
+            kprintf("rm: refusing to remove /\n");
+            continue;
+        }
+        if (!remove_path(path, argv[i], recursive, ask) && !force) {
+            kprintf("rm: no such file or directory: %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_rmdir(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX];
+        struct vfs_node dir;
+        if (!shell_path(argv[i], path)) continue;
+        if (!vfs_find(path, &dir) || !dir.is_directory) kprintf("rmdir: not a directory: %s\n", argv[i]);
+        else if (!vfs_remove(path)) kprintf("rmdir: could not remove %s (not empty?)\n", argv[i]);
+    }
+}
+
+/* ---- Copying and moving -------------------------------------------------- */
+
+/* Copy one file's bytes into `to`, making or emptying it first. */
+static bool copy_file(const struct vfs_node *source, const char *to) {
+    struct vfs_node target;
+    if (vfs_find(to, &target)) {
+        if (target.is_directory || !vfs_truncate(&target)) return false;
+    } else if (!vfs_create(to, false, &target)) {
+        return false;
+    }
+    uint8_t *buffer = kmalloc(4096);
+    if (buffer == NULL) return false;
+    bool ok = true;
+    for (uint64_t offset = 0; offset < source->size; ) {
+        int64_t n = vfs_read(source, offset, buffer, 4096);
+        if (n <= 0 || vfs_write(&target, offset, buffer, n) != n) {
+            ok = false;
+            break;
+        }
+        offset += n;
+    }
+    kfree(buffer);
+    return ok;
+}
+
+/* Copy a file, or with `recursive` a whole directory, from `from` to `to`. */
+static bool copy_path(const char *from, const char *to, bool recursive) {
+    struct vfs_node source;
+    if (!vfs_find(from, &source)) return false;
+    if (!source.is_directory) return copy_file(&source, to);
+    if (!recursive) {
+        kprintf("cp: %s is a directory (use cp -r)\n", from);
+        return true;
+    }
+    struct vfs_node made;
+    if (!vfs_find(to, &made) && !vfs_create(to, true, &made)) return false;
+    struct listing l;
+    gather(from, &l);
+    bool ok = true;
+    for (int i = 0; i < l.count; i++) {
+        char child_from[PATH_MAX], child_to[PATH_MAX];
+        if (!path_resolve(from, l.entries[i].name, child_from) ||
+            !path_resolve(to, l.entries[i].name, child_to) ||
+            !copy_path(child_from, child_to, true)) ok = false;
+    }
+    kfree(l.entries);
+    return ok;
+}
+
+/* Where SOURCE goes for "cp SOURCE DEST" and "mv SOURCE DEST": into DEST
+   if DEST is a directory, otherwise DEST itself. */
+static bool destination(const char *source, const char *dest, char *out) {
+    struct vfs_node node;
+    if (vfs_find(dest, &node) && node.is_directory) return path_resolve(dest, base_name(source), out);
+    memcpy(out, dest, strlen(dest) + 1);
+    return true;
+}
+
+static void cmd_cp(int argc, char **argv) {
+    bool recursive = argc > 1 && strcmp(argv[1], "-r") == 0;
+    int first = recursive ? 2 : 1;
+    if (argc - first < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char dest[PATH_MAX];
+    if (!shell_path(argv[argc - 1], dest)) return;
+    for (int i = first; i < argc - 1; i++) {      /* every word but the last is a source */
+        char from[PATH_MAX], to[PATH_MAX];
+        if (!shell_path(argv[i], from) || !destination(from, dest, to)) continue;
+        size_t n = strlen(from);
+        if (strcmp(from, to) == 0) {
+            kprintf("cp: %s and its copy would be the same file\n", argv[i]);
+        } else if (strncmp(to, from, n) == 0 && to[n] == '/') {
+            /* "cp -r a a/b" would copy b into itself, again and again. */
+            kprintf("cp: cannot copy %s into itself\n", argv[i]);
+        } else if (!copy_path(from, to, recursive)) {
+            kprintf("cp: could not copy %s\n", argv[i]);
+        }
+    }
+}
+
+static void cmd_mv(int argc, char **argv) {
+    bool verbose = false;
+    int last = argc - 1;
+    if (last > 0 && strcmp(argv[last], "-v") == 0) {   /* mv A B -v */
+        verbose = true;
+        last--;
+    }
+    int first = 1;
+    if (first < last && strcmp(argv[first], "-v") == 0) {   /* mv -v A B */
+        verbose = true;
+        first++;
+    }
+    if (last - first < 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char dest[PATH_MAX];
+    if (!shell_path(argv[last], dest)) return;
+    for (int i = first; i < last; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        if (!shell_path(argv[i], from) || !destination(from, dest, to)) continue;
+        /* Moving onto an existing file replaces it, as on Unix. */
+        struct vfs_node source, target;
+        if (vfs_find(from, &source) && vfs_find(to, &target) && !source.is_directory &&
+            !target.is_directory && strcmp(from, to) != 0) {
+            vfs_remove(to);
+        }
+        if (!vfs_rename(from, to)) {
+            kprintf("mv: could not move %s to %s (missing, or on another file system?)\n",
+                    argv[i], argv[last]);
+        } else if (verbose) {
+            kprintf("renamed '%s' -> '%s'\n", from, to);
+        }
+    }
+}
+
+/* ---- find ---------------------------------------------------------------- */
+
+struct find_options {
+    const char *name;                            /* -name PATTERN, or NULL      */
+    bool empty;                                  /* -empty                      */
+    bool remove;                                 /* -delete: remove, not print  */
+};
+
+static void find_in(const char *path, const char *shown, const struct find_options *o,
+                    int depth) {
+    struct vfs_node node;
+    if (depth > 16 || !vfs_find(path, &node)) return;
+    struct listing l = { NULL, 0, 0, true };
+    if (node.is_directory) gather(path, &l);
+
+    bool fits = true;
+    if (o->name && !wildcard_match(o->name, base_name(shown))) fits = false;
+    if (o->empty && (node.is_directory ? l.count != 0 : node.size != 0)) fits = false;
+    if (fits && !o->remove) kprintf("%s\n", shown);
+
+    for (int i = 0; i < l.count; i++) {
+        char child[PATH_MAX], child_shown[PATH_MAX];
+        size_t n = strlen(shown);
+        if (n + strlen(l.entries[i].name) + 2 > PATH_MAX ||
+            !path_resolve(path, l.entries[i].name, child)) continue;
+        memcpy(child_shown, shown, n);
+        size_t m = n;
+        if (n == 0 || shown[n - 1] != '/') child_shown[m++] = '/';
+        memcpy(child_shown + m, l.entries[i].name, strlen(l.entries[i].name) + 1);
+        find_in(child, child_shown, o, depth + 1);
+    }
+    kfree(l.entries);
+    /* Delete last, after everything inside: a directory whose contents all
+       fitted is empty by now. Never the directory the search started in. */
+    if (fits && o->remove && depth > 0 && !vfs_remove(path)) {
+        kprintf("find: could not delete %s\n", shown);
+    }
+}
+
+static void cmd_find(int argc, char **argv) {
+    struct find_options o = { NULL, false, false };
+    const char *start = ".";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-name") == 0 && i + 1 < argc) {
+            o.name = argv[++i];
+        } else if (strcmp(argv[i], "-empty") == 0) {
+            o.empty = true;
+        } else if (strcmp(argv[i], "-delete") == 0) {
+            o.remove = true;
+        } else if (argv[i][0] != '-') {
+            start = argv[i];
+        } else {
+            shell_usage(argv[0]);
+            return;
+        }
+    }
+    char path[PATH_MAX];
+    if (shell_path(start, path)) find_in(path, start, &o, 0);
+}
+
+const struct command file_commands[] = {
+    { "pwd",    "pwd",               "show the working directory",               NEEDS_FILES, cmd_pwd },
+    { "cd",     "cd [DIR | ~ | .. | -]", "change the working directory",        NEEDS_FILES, cmd_cd },
+    { "mounts", "mounts",            "list the mounted file systems",            NEEDS_FILES, cmd_mounts },
+    { "ls",     "ls [-alr] [PATH]",  "list a directory (-a hidden, -l long, -r reverse)", NEEDS_FILES, cmd_ls },
+    { "save",   "save FILE TEXT",    "make FILE hold one line, TEXT",            NEEDS_FILES, cmd_save },
+    { "append", "append FILE TEXT",  "add a line of TEXT to the end of FILE",    NEEDS_FILES, cmd_append },
+    { "touch",  "touch FILE...",     "make empty files, or update their time",   NEEDS_FILES, cmd_touch },
+    { "mkdir",  "mkdir DIR...",      "make directories",                         NEEDS_FILES, cmd_mkdir },
+    { "rm",     "rm [-rif] PATH...", "remove files (-r directories too, -i ask, -f quiet)", NEEDS_FILES, cmd_rm },
+    { "rmdir",  "rmdir DIR...",      "remove empty directories",                 NEEDS_FILES, cmd_rmdir },
+    { "cp",     "cp [-r] FROM... TO", "copy files (-r directories too)",         NEEDS_FILES, cmd_cp },
+    { "mv",     "mv [-v] FROM... TO", "move or rename files and directories",    NEEDS_FILES, cmd_mv },
+    { "find",   "find [DIR] [-name PATTERN] [-empty] [-delete]", "search for files below DIR", NEEDS_FILES, cmd_find },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-30/src/cmd_files.c" />
+
+<CodeInfo>
+<What>
+- `gather` reads a whole directory into an array first, so the caller can then change the directory (delete or copy into it) while going through the array.
+- `remove_path` removes a file. For a directory with `-r`, it first removes everything inside, calling itself for each entry, then the directory. With `-i` it asks before each one; with `-f` there is no complaint about names that do not exist.
+- `copy_file` copies 4 KiB at a time. `copy_path` copies a directory by making the new directory and calling itself for each entry.
+- `destination` works out where a source goes: into the destination if it is a directory, otherwise the destination is the new name. That is how `cp a b c dir` and `cp a b` both work.
+- `mv` replaces an existing file at the destination, then calls `vfs_rename`. `-v` prints what it moved.
+- `find_in` visits a path, prints it if it fits all the tests (`-name` and `-empty`), then visits everything inside. With `-delete` it removes what fits instead, after visiting what is inside.
+</What>
+<Why>
+- **Gather first, then change.** `vfs_list` holds the file system lock while it calls back, and the callback must not call the VFS again, or it would wait for the lock forever. Also, deleting entries from a directory while reading it could skip some.
+- **Deepest first.** A directory can only be removed when it is empty, so `rm -r` and `find -delete` must deal with what is inside before the directory itself. That is also why `find -empty -delete` can remove a directory whose files were just removed.
+- **`rm` refuses `/`.** `rm -r /` would delete everything. Real `rm` refuses too, unless you add `--no-preserve-root`.
+- **Copy into itself.** `cp -r notes notes/inner` would copy `inner` into `inner` again and again, so `cmd_cp` refuses, as real `cp` does.
+- **A depth limit for `find`.** We have no symbolic links, so a loop is impossible, but a limit of 16 levels still keeps the kernel stack safe from a very deep tree.
+</Why>
+</CodeInfo>
+
+## Reading text: src/cmd_text.c
+
+The text commands get a file of their own. Create `cmd_text.c`:
+
+```c title="src/cmd_text.c"
+/* Commands that read text files line by line. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "path.h"
+#include "console.h"
+#include "keyboard.h"
+
+/* Read the file a user named into memory, with a '\0' after it.
+   Prints an error and returns NULL if it cannot. The caller kfrees it. */
+static char *load_text(const char *command, const char *name) {
+    char path[PATH_MAX];
+    struct vfs_node file;
+    if (!shell_path(name, path)) return NULL;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        kprintf("%s: no such file: %s\n", command, name);
+        return NULL;
+    }
+    char *text = (char *)vfs_read_file(&file);
+    if (text == NULL) kprintf("%s: could not read %s\n", command, name);
+    return text;
+}
+
+/* Print one line of `text` (up to, not including, its '\n'). */
+static void print_line(const char *line, size_t length) {
+    for (size_t i = 0; i < length; i++) kprintf("%c", line[i]);
+    kprintf("\n");
+}
+
+/* The length of the line starting at `p`, without its '\n'. */
+static size_t line_length(const char *p) {
+    size_t n = 0;
+    while (p[n] && p[n] != '\n') n++;
+    return n;
+}
+
+/* Read "-n N" or "-N" at argv[*i], moving *i past it. */
+static bool parse_count(int argc, char **argv, int *i, int *count) {
+    const char *digits = NULL;
+    if (strcmp(argv[*i], "-n") == 0 && *i + 1 < argc) digits = argv[++*i];
+    else if (argv[*i][0] == '-' && argv[*i][1] >= '0' && argv[*i][1] <= '9') digits = argv[*i] + 1;
+    if (digits == NULL) return false;
+    int n = 0;
+    for (; *digits >= '0' && *digits <= '9'; digits++) n = n * 10 + (*digits - '0');
+    if (*digits != '\0') return false;
+    *count = n;
+    (*i)++;
+    return true;
+}
+
+/* ---- cat ----------------------------------------------------------------- */
+
+static void cmd_cat(int argc, char **argv) {
+    bool numbers = argc > 1 && strcmp(argv[1], "-n") == 0;
+    int first = numbers ? 2 : 1;
+    if (first == argc) {
+        shell_usage(argv[0]);
+        return;
+    }
+    int line_number = 1;                         /* cat -n counts across all the files */
+    for (int i = first; i < argc; i++) {         /* cat A B prints A, then B */
+        char *text = load_text(argv[0], argv[i]);
+        if (text == NULL) continue;
+        for (const char *p = text; *p; ) {
+            size_t n = line_length(p);
+            if (numbers) kprintf("%6d  ", line_number++);
+            print_line(p, n);
+            p += n;
+            if (*p == '\n') p++;
+        }
+        kfree(text);
+    }
+}
+
+/* ---- head and tail ------------------------------------------------------- */
+
+static void head_or_tail(int argc, char **argv, bool tail) {
+    int count = 10, i = 1;
+    if (i < argc && argv[i][0] == '-' && !parse_count(argc, argv, &i, &count)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (i == argc) {
+        shell_usage(argv[0]);
+        return;
+    }
+    bool several = argc - i > 1;
+    for (; i < argc; i++) {
+        char *text = load_text(argv[0], argv[i]);
+        if (text == NULL) continue;
+        if (several) kprintf("==> %s <==\n", argv[i]);   /* which file this is */
+        const char *start = text;
+        if (tail) {
+            /* Walk back from the end, counting line breaks. A '\n' at the
+               very end finishes the last line; it does not start a new one. */
+            size_t length = strlen(text);
+            size_t end = length > 0 && text[length - 1] == '\n' ? length - 1 : length;
+            int seen = 0;
+            size_t p = end;
+            while (p > 0) {
+                if (text[p - 1] == '\n' && ++seen == count) break;
+                p--;
+            }
+            start = text + p;
+        }
+        int printed = 0;
+        for (const char *p = start; *p && printed < count; printed++) {
+            size_t n = line_length(p);
+            print_line(p, n);
+            p += n;
+            if (*p == '\n') p++;
+        }
+        kfree(text);
+    }
+}
+
+static void cmd_head(int argc, char **argv) {
+    head_or_tail(argc, argv, false);
+}
+
+static void cmd_tail(int argc, char **argv) {
+    head_or_tail(argc, argv, true);
+}
+
+/* ---- grep ----------------------------------------------------------------- */
+
+static char lower(char c) {
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+/* Is `word` somewhere in the `length` characters of `line`? */
+static bool line_contains(const char *line, size_t length, const char *word, bool any_case) {
+    size_t n = strlen(word);
+    for (size_t start = 0; start + n <= length; start++) {
+        size_t i = 0;
+        while (i < n && (any_case ? lower(line[start + i]) == lower(word[i])
+                                  : line[start + i] == word[i])) i++;
+        if (i == n) return true;
+    }
+    return false;
+}
+
+static void cmd_grep(int argc, char **argv) {
+    bool any_case = false, numbers = false;
+    int i = 1;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        for (const char *f = argv[i] + 1; *f; f++) {
+            if (*f == 'i') any_case = true;      /* -i: ignore upper and lower case */
+            else if (*f == 'n') numbers = true;  /* -n: show line numbers           */
+            else { shell_usage(argv[0]); return; }
+        }
+    }
+    if (argc - i < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *word = argv[i++];
+    bool several = argc - i > 1;
+    for (; i < argc; i++) {
+        char *text = load_text(argv[0], argv[i]);
+        if (text == NULL) continue;
+        int line_number = 1;
+        for (const char *p = text; *p; line_number++) {
+            size_t n = line_length(p);
+            if (line_contains(p, n, word, any_case)) {
+                if (several) kprintf("%s:", argv[i]);
+                if (numbers) kprintf("%d:", line_number);
+                print_line(p, n);
+            }
+            p += n;
+            if (*p == '\n') p++;
+        }
+        kfree(text);
+    }
+}
+
+/* ---- less ------------------------------------------------------------------ */
+
+static void cmd_less(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char *text = load_text(argv[0], argv[1]);
+    if (text == NULL) return;
+    size_t columns = console_columns();
+    size_t page = console_rows() - 1;            /* keep the last row for the prompt */
+    size_t rows_left = page;
+    for (const char *p = text; *p; ) {
+        if (rows_left == 0) {
+            kprintf("-- more: Space next page, Enter next line, q quit --");
+            int key;
+            do key = keyboard_getchar(); while (key != ' ' && key != '\n' && key != 'q');
+            kprintf("\r                                                     \r");
+            if (key == 'q') break;
+            rows_left = key == ' ' ? page : 1;
+        }
+        size_t n = line_length(p);
+        print_line(p, n);
+        size_t rows = n == 0 ? 1 : (n + columns - 1) / columns;   /* long lines wrap */
+        rows_left = rows_left > rows ? rows_left - rows : 0;
+        p += n;
+        if (*p == '\n') p++;
+    }
+    kfree(text);
+}
+
+const struct command text_commands[] = {
+    { "cat",  "cat [-n] FILE...",    "print files (-n numbers the lines)",       NEEDS_FILES, cmd_cat },
+    { "head", "head [-n N] FILE...", "print the first N lines (10 if not given)", NEEDS_FILES, cmd_head },
+    { "tail", "tail [-n N] FILE...", "print the last N lines (10 if not given)", NEEDS_FILES, cmd_tail },
+    { "grep", "grep [-in] WORD FILE...", "print the lines that contain WORD",   NEEDS_FILES, cmd_grep },
+    { "less", "less FILE",           "show a file a screen at a time",           NEEDS_FILES, cmd_less },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-30/src/cmd_text.c" />
+
+<CodeInfo>
+<What>
+- `load_text` reads a whole file into memory with a `'\0'` at the end. Every command then walks it line by line with `line_length`.
+- `cat` prints each file in turn; `-n` numbers the lines, counting on across files.
+- `head` prints the first 10 lines, or as many as `-n N` or `-N` says. `tail` walks back from the end of the file, counting line breaks, to find where the last N lines start. With several files, each one gets a `==> name <==` heading.
+- `grep WORD FILE...` prints the lines that contain `WORD`. `-i` ignores upper and lower case, `-n` puts the line number in front, and with several files each line starts with the file's name.
+- `less` prints a screen at a time, counting how many rows long lines wrap onto, then waits: Space shows the next screen, Enter one more line, and `q` stops.
+</What>
+<Why>
+- **Whole files in memory.** Our files are small, and having the whole text makes `tail` easy. Real tools read a piece at a time, so they work on files bigger than RAM.
+- **A '\n' at the end finishes a line.** Text files end with a line break. `tail` must not count it as the start of an empty last line, or `tail -n 2` would show one line.
+- **Why `less`?** It is called that because it does more than `more`, the older pager. Ours is closer to `more`; scrolling back would mean keeping the screen's contents, which the console does not do.
+</Why>
+</CodeInfo>
+
+## The new table: src/shell.h and src/shell.c
+
+Register the text commands. In `shell.h`, add this line after the one for `file_commands`:
+
+```c title="src/shell.h (add after file_commands)"
+extern const struct command text_commands[];     /* cmd_text.c   */
+```
+
+And in `shell.c`, replace the list of tables:
+
+```c title="src/shell.c (replace tables)"
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands,
+};
+```
+
+## Something to read: root/home/timeline.txt
+
+`head`, `tail` and `grep` need a file with more than a few lines. Create `root/home/timeline.txt`:
+
+```text title="root/home/timeline.txt"
+1969: Work on Unix starts at Bell Labs.
+1973: Unix is rewritten in C.
+1978: The first BSD, a version of Unix from Berkeley, is released.
+1981: MS-DOS ships with the IBM PC.
+1983: The GNU project is announced.
+1985: Windows 1.0 is released.
+1987: MINIX is published as a teaching operating system.
+1991: Linux 0.01 is released.
+1993: ext2 arrives in Linux.
+1993: Windows NT is released.
+1996: FAT32 arrives with Windows 95 OSR2.
+2001: ext3 adds a journal to ext2.
+2001: Mac OS X is released, built on a Unix core.
+2008: ext4 replaces block pointers with extents.
+2008: Android ships, with a Linux kernel.
+```
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> head -3 timeline.txt
+1969: Work on Unix starts at Bell Labs.
+1973: Unix is rewritten in C.
+1978: The first BSD, a version of Unix from Berkeley, is released.
+root:/home> tail -n 2 timeline.txt
+2008: ext4 replaces block pointers with extents.
+2008: Android ships, with a Linux kernel.
+root:/home> grep -in unix timeline.txt
+1:1969: Work on Unix starts at Bell Labs.
+2:1973: Unix is rewritten in C.
+3:1978: The first BSD, a version of Unix from Berkeley, is released.
+13:2001: Mac OS X is released, built on a Unix core.
+root:/home> cat -n welcome.txt
+     1  This is your home directory. cd with no argument brings you here.
+root:/home> mkdir notes
+root:/home> cp welcome.txt timeline.txt notes
+root:/home> touch notes/empty.txt
+root:/home> cp -r notes backup
+root:/home> cp -r notes notes/inner
+cp: cannot copy notes into itself
+root:/home> find . -name *.txt
+./timeline.txt
+./welcome.txt
+./notes/welcome.txt
+./notes/timeline.txt
+./notes/empty.txt
+./backup/welcome.txt
+./backup/timeline.txt
+./backup/empty.txt
+root:/home> find -empty
+./notes/empty.txt
+./backup/empty.txt
+root:/home> mv -v backup/timeline.txt history.txt
+renamed '/home/backup/timeline.txt' -> '/home/history.txt'
+root:/home> mv backup old
+root:/home> ls
+history.txt  notes/  old/  timeline.txt  welcome.txt
+root:/home> rm -i history.txt
+rm: remove history.txt? (y/n) n
+root:/home> find . -empty -delete
+root:/home> find
+.
+./.secret
+./timeline.txt
+./welcome.txt
+./notes
+./notes/welcome.txt
+./notes/timeline.txt
+./history.txt
+./old
+./old/welcome.txt
+root:/home> rm -r old
+root:/home> rm notes
+rm: notes is a directory (use rm -r, or rmdir if it is empty)
+```
+
+Then try `less timeline.txt`: the screen fills, and Space or Enter shows more. Close QEMU and run `e2fsck -fn root.img`: moving directories changed link counts, and it still finds nothing wrong.
+</Checkpoint>
+
+<Callout type="note" title="Why no quotes around *.txt yet?">
+In a real shell you would type `find . -name "*.txt"`, because the shell itself expands `*.txt` before `find` sees it. Our shell does not know about quotes or wildcards yet, so the pattern reaches `find` as it is. Step 31 teaches the shell both, and then the quotes are needed, as on Linux.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **`e2fsck` says a directory has the wrong link count after `mv`**: the parents' link counts were not adjusted, or were adjusted when the directory stayed in the same parent.
+- **`e2fsck` says '..' in a directory points to the wrong place**: `set_parent` did not run, or wrote to the wrong block.
+- **`rm -r` leaves some files behind**: the directory was changed while it was being listed. Use `gather` to read it into memory first.
+- **The kernel hangs during `rm -r` or `find`**: something calls the VFS from inside a `vfs_list` callback, and waits for the lock it already holds.
+- **`find -name *.txt` finds nothing**: check `wildcard_match` is given the last name of the path (`base_name`), not the whole path.
+- **`tail -n 2` shows one line**: the line break at the end of the file was counted as a line.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A name is an entry in a directory; moving a file within one file system only changes entries, never the data.
+- Add the new name before removing the old one, so a crash can never lose a file.
+- Deleting or copying a tree means visiting it depth first, and reading each directory before changing it.
+- `*` and `?` wildcards can be matched by remembering only the last `*` and backtracking to it.
+
+Next: [Step 31: Connect commands](/build/connect-commands) teaches the shell quotes, `&&`, redirection with `>` and `>>`, pipes, wildcards and `{001..100}`.
+</Summary>

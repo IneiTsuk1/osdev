@@ -1,7 +1,7 @@
 import { ArrowRight, BookOpen, CheckCircle2, Clock, Code2, Flag, Info } from 'lucide-react'
 import { Link } from 'react-router'
 import { useProgress } from '@/app/providers/ProgressProvider'
-import { buildParts } from '@/config/curriculum'
+import { buildPartLabel, buildParts, type BuildPart } from '@/config/curriculum'
 import { site } from '@/config/site'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { buildSteps, hrefFor, stepsInPart } from '@/lib/content'
@@ -63,45 +63,62 @@ export default function BuildPage() {
       </p>
 
       <ol className="mt-10 space-y-6">
-        {buildParts.map((part, i) => {
-          const steps = stepsInPart(part.id)
-          return (
-            <li key={part.id} id={part.id} className="rounded-xl border border-line p-5">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="grid size-8 place-items-center rounded-full bg-accent-soft text-sm font-semibold text-accent">{i + 1}</span>
-                <h2 className="text-xl font-semibold">{part.title}</h2>
-              </div>
-              <p className="mt-2 text-muted">{part.summary}</p>
-              {steps.length ? (
-                <ul className="mt-4 divide-y divide-line rounded-lg border border-line">
-                  {steps.map((s) => (
-                    <li key={s.slug}>
-                      <Link to={hrefFor(s)} className="flex items-center gap-3 px-4 py-3 hover:bg-surface">
-                        {completed.includes(s.slug) ? (
-                          <CheckCircle2 size={18} className="shrink-0 text-tip" aria-label="Completed" />
-                        ) : (
-                          <span className="size-[18px] shrink-0 rounded-full border-2 border-line" aria-hidden />
-                        )}
-                        <span className="flex-1">
-                          <span className="block font-medium">{s.title}</span>
-                          <span className="block text-sm text-muted">{s.description}</span>
-                        </span>
-                        <span className="hidden shrink-0 items-center gap-1 text-xs text-muted sm:flex"><Clock size={12} aria-hidden />{s.estimatedTime} min</span>
-                      </Link>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-4 rounded-lg border border-dashed border-line px-4 py-3 text-sm text-muted">The steps for this part are being written.</p>
-              )}
-              <p className="mt-4 flex items-start gap-2 text-sm">
-                <Flag size={15} className="mt-0.5 shrink-0 text-accent" aria-hidden />
-                <span><span className="font-medium">By the end:</span> <span className="text-muted">{part.result}</span></span>
-              </p>
-            </li>
-          )
-        })}
+        {buildParts.filter((p) => !p.extra).map((part) => (
+          <PartCard key={part.id} part={part} completed={completed} />
+        ))}
+      </ol>
+
+      <h2 className="mt-14 text-2xl font-semibold tracking-tight">Extra features</h2>
+      <p className="mt-2 max-w-2xl text-muted">
+        Optional add-ons for when the main parts are done. They build on the code from the last main step, and you can stop after any of them.
+      </p>
+      <ol className="mt-6 space-y-6">
+        {buildParts.filter((p) => p.extra).map((part) => (
+          <PartCard key={part.id} part={part} completed={completed} />
+        ))}
       </ol>
     </div>
+  )
+}
+
+/** One part of the guide, with its steps and a tick for each one done. */
+function PartCard({ part, completed }: { part: BuildPart; completed: string[] }) {
+  const steps = stepsInPart(part.id)
+  const Heading = part.extra ? 'h3' : 'h2'       // extras sit under their own h2
+  const number = buildPartLabel(part).split(' ')[1]
+  return (
+    <li id={part.id} className="rounded-xl border border-line p-5">
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="grid size-8 place-items-center rounded-full bg-accent-soft text-sm font-semibold text-accent">{part.extra ? `E${number}` : number}</span>
+        <Heading className="text-xl font-semibold">{part.title}</Heading>
+      </div>
+      <p className="mt-2 text-muted">{part.summary}</p>
+      {steps.length ? (
+        <ul className="mt-4 divide-y divide-line rounded-lg border border-line">
+          {steps.map((s) => (
+            <li key={s.slug}>
+              <Link to={hrefFor(s)} className="flex items-center gap-3 px-4 py-3 hover:bg-surface">
+                {completed.includes(s.slug) ? (
+                  <CheckCircle2 size={18} className="shrink-0 text-tip" aria-label="Completed" />
+                ) : (
+                  <span className="size-[18px] shrink-0 rounded-full border-2 border-line" aria-hidden />
+                )}
+                <span className="flex-1">
+                  <span className="block font-medium">{s.title}</span>
+                  <span className="block text-sm text-muted">{s.description}</span>
+                </span>
+                <span className="hidden shrink-0 items-center gap-1 text-xs text-muted sm:flex"><Clock size={12} aria-hidden />{s.estimatedTime} min</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-4 rounded-lg border border-dashed border-line px-4 py-3 text-sm text-muted">The steps for this part are being written.</p>
+      )}
+      <p className="mt-4 flex items-start gap-2 text-sm">
+        <Flag size={15} className="mt-0.5 shrink-0 text-accent" aria-hidden />
+        <span><span className="font-medium">By the end:</span> <span className="text-muted">{part.result}</span></span>
+      </p>
+    </li>
   )
 }

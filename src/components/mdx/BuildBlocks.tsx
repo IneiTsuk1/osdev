@@ -57,11 +57,16 @@ export function LearnMore({ slugs, title = 'Learn more in the learning path' }: 
         <BookOpen size={16} className="text-accent" aria-hidden />
         {title}
       </p>
-      <ul className="grid gap-2 sm:grid-cols-2">
+      {/* Inline styles: the article's own list and link rules would otherwise win. */}
+      <ul className="grid gap-2 sm:grid-cols-2" style={{ listStyle: 'none', paddingLeft: 0 }}>
         {entries.map((e) => (
-          <li key={e.slug}>
-            <Link to={hrefFor(e)} className="block h-full rounded-md border border-line bg-bg px-3 py-2.5 hover:border-accent">
-              <span className="block text-[0.95rem] font-medium">{e.title}</span>
+          <li key={e.slug} style={{ marginTop: 0 }}>
+            <Link
+              to={hrefFor(e)}
+              className="block h-full rounded-md border border-line bg-bg px-3 py-2.5 hover:border-accent"
+              style={{ textDecoration: 'none', color: 'inherit' }}
+            >
+              <span className="block text-[0.95rem] font-medium text-accent">{e.title}</span>
               <span className="mt-0.5 line-clamp-2 block text-xs text-muted">{e.description}</span>
             </Link>
           </li>
