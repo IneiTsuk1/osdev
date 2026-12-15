@@ -8,6 +8,7 @@ Build your own OS, a new "Extra features" area. Extra 1: A better terminal.
 - Step 28 adds arrow keys, Home, End, Delete and Ctrl to the keyboard driver, a block cursor, a line editor with history, Tab completion and Ctrl+R search, Ctrl+C to stop a running program, and a table of shell commands with `help COMMAND`, `history` and `!N`
 - Step 29 adds a working directory per process with `pwd` and `cd`, relative paths with `.`, `..` and `~`, the CMOS real-time clock with `date`, `whoami`, file modes, link counts and times in the VFS, `ls -alr` and `touch`
 - Step 30 adds rename to the VFS and ext2, `cp -r`, `mv -v`, `rm -rif`, `rmdir`, `find -name -empty -delete` with wildcards, and `cat -n`, `head`, `tail`, `grep -in` and `less`
+- The keyboard driver from step 28 on has a UK layout (`KEYBOARD_UK` in `keyboard.h`) and knows the extra key next to left Shift
 - The "Learn more" box on build steps no longer shows list bullets and underlined descriptions
 - Step 31 adds quotes, `&&`, `>` and `>>`, pipes, `*` and `?` wildcards, `{001..100}` ranges, input for `cat`, `head`, `tail`, `grep` and `less` from pipes or the keyboard, `wc`, `man` and `--help`
 

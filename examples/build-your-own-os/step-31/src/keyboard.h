@@ -1,5 +1,10 @@
 #pragma once
 
+/* Which layout the keys are printed with: 0 for a US keyboard, 1 for a
+   UK keyboard. UK keyboards have an extra key next to left Shift (\ and |)
+   and move " @ # ~ to other keys. Change it and run make again. */
+#define KEYBOARD_UK 0
+
 /* Keys that have no character get codes above 127. */
 #define KEY_UP     0x80
 #define KEY_DOWN   0x81

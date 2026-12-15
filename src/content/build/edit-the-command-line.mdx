@@ -66,10 +66,15 @@ When you type in a terminal, the program that runs your commands does not see ea
 
 ## Arrow keys and Ctrl: src/keyboard.h and src/keyboard.c
 
-So far the keyboard driver ignored every key that starts with the extra byte `0xE0`: the arrows, Home, End and Delete. It also did not track Ctrl. Keys without a character now get codes from `0x80` up, and Ctrl with a letter gives the letter's **control code**, as real terminals do: Ctrl+A is 1, Ctrl+C is 3, Ctrl+D is 4. Replace `keyboard.h`:
+So far the keyboard driver only knew the US layout, and ignored every key that starts with the extra byte `0xE0`: the arrows, Home, End and Delete. It also did not track Ctrl. Keys without a character now get codes from `0x80` up, and Ctrl with a letter gives the letter's **control code**, as real terminals do: Ctrl+A is 1, Ctrl+C is 3, Ctrl+D is 4. Replace `keyboard.h`:
 
 ```c title="src/keyboard.h"
 #pragma once
+
+/* Which layout the keys are printed with: 0 for a US keyboard, 1 for a
+   UK keyboard. UK keyboards have an extra key next to left Shift (\ and |)
+   and move " @ # ~ to other keys. Change it and run make again. */
+#define KEYBOARD_UK 0
 
 /* Keys that have no character get codes above 127. */
 #define KEY_UP     0x80
@@ -110,21 +115,45 @@ And replace `keyboard.c`:
 #define KEYBOARD_DATA 0x60
 
 /* Scan code set 1, as sent by the PC keyboard controller: the character for
-   each key, without and with Shift (US layout). 0 means "no character". */
-static const char normal_map[58] = {
+   each key, without and with Shift. 0 means "no character". Scan code 0x56
+   is the extra key next to left Shift that UK and other European keyboards
+   have. Characters outside ASCII, such as the pound sign, are left out. */
+#define MAP_SIZE 0x57
+#if KEYBOARD_UK
+static const char normal_map[MAP_SIZE] = {
+    0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
+    '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
+    0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+    0,   '#', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
+    '*', 0,   ' ',
+    [0x56] = '\\',
+};
+static const char shift_map[MAP_SIZE] = {
+    0,   27,  '!', '"', 0,   '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '@', 0,
+    0,   '~', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
+    '*', 0,   ' ',
+    [0x56] = '|',
+};
+#else
+static const char normal_map[MAP_SIZE] = {
     0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
     '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
     0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
     0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
     '*', 0,   ' ',
+    [0x56] = '\\',
 };
-static const char shift_map[58] = {
+static const char shift_map[MAP_SIZE] = {
     0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
     '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
     0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
     0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
     '*', 0,   ' ',
+    [0x56] = '|',
 };
+#endif
 
 #define LEFT_SHIFT  0x2A
 #define RIGHT_SHIFT 0x36
@@ -235,6 +264,7 @@ int keyboard_poll(void) {
 
 <CodeInfo>
 <What>
+- `KEYBOARD_UK` picks the layout: 0 for US, 1 for UK. The two pairs of tables differ in a few symbols, and both now include scan code `0x56`, the extra key next to left Shift on UK and other European keyboards (`\` and `|` on a UK keyboard).
 - `KEY_UP` to `KEY_DELETE` are the codes for the keys that have no character. `CTRL('c')` is 3.
 - When an extended key arrives (`0xE0`, then a second byte), `extended_key` turns the second byte into a `KEY_` code.
 - `ctrl_held` follows both Ctrl keys, the left one (`0x1D`) and the right one (`0xE0 0x1D`).
@@ -244,10 +274,15 @@ int keyboard_poll(void) {
 <Why>
 - **Codes above 127.** Plain text only uses 32 to 126, so 128 and up can never be mistaken for a typed character.
 - **`& 0x1F` is how control codes were made.** On old terminals, holding Ctrl cleared the top bits of the letter's ASCII code. `'c'` is `0x63`, and `0x63 & 0x1F` is 3. Upper and lower case give the same code.
+- **Scan codes are positions, not letters.** The keyboard reports *which key* was pressed, not what is printed on it. QEMU does the same: it passes on the position of the key you pressed on your own keyboard. So on a UK keyboard, Shift+2 sends the same scan code as on a US one, and only the driver's table decides whether that is `@` or `"`. Real systems load a table (a *keymap*) for the layout the user chose.
 - **A `char` could be negative.** On x86-64, `char` is signed, so 128 would come out as -128. `uint8_t` and `int` keep it as 128.
 - **Why poll?** While a program runs, the shell waits for it. With `keyboard_poll` it can look for Ctrl+C now and then without blocking until a key is pressed.
 </Why>
 </CodeInfo>
+
+<Callout type="tip" title="Using a UK keyboard?">
+Set `KEYBOARD_UK` to 1 in `keyboard.h` and run `make` again. With the US table, the UK `\|` key next to left Shift types nothing, so you cannot type `|`, and `"`, `@`, `#` and `~` come out on the wrong keys. The pound sign is not ASCII, so Shift+3 types nothing.
+</Callout>
 
 ## A cursor: src/console.h and src/console.c
 
@@ -1638,6 +1673,7 @@ Thread 2: I put my id in my_number, at address 0x0000000000402000
 - **Ctrl+C prints `c`**: `ctrl_held` is never set. The left Ctrl key sends `0x1D` when pressed and `0x9D` when released.
 - **The cursor leaves inverted blocks behind**: something draws to the screen without going through `console_putc`, or `console_clear` does not reset `cursor_drawn`.
 - **Up shows nothing**: lines are added to the history after they run; check `line_history_add` is called in `shell_run`.
+- **`|` or `"` will not type, or the wrong symbol appears**: the layout does not match your keyboard. Set `KEYBOARD_UK` in `keyboard.h`.
 - **Tab does nothing**: Tab arrives as `'\t'`. Check your scan code table has `'\t'` for scan code `0x0F`.
 - **Ctrl+C does not stop `run`**: `thread_kill` only stops threads that have an address space, so check that `user_run_program` sets `address_space` before the thread can run.
 </Callout>

@@ -10,21 +10,45 @@
 #define KEYBOARD_DATA 0x60
 
 /* Scan code set 1, as sent by the PC keyboard controller: the character for
-   each key, without and with Shift (US layout). 0 means "no character". */
-static const char normal_map[58] = {
+   each key, without and with Shift. 0 means "no character". Scan code 0x56
+   is the extra key next to left Shift that UK and other European keyboards
+   have. Characters outside ASCII, such as the pound sign, are left out. */
+#define MAP_SIZE 0x57
+#if KEYBOARD_UK
+static const char normal_map[MAP_SIZE] = {
+    0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
+    '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
+    0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+    0,   '#', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
+    '*', 0,   ' ',
+    [0x56] = '\\',
+};
+static const char shift_map[MAP_SIZE] = {
+    0,   27,  '!', '"', 0,   '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '@', 0,
+    0,   '~', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
+    '*', 0,   ' ',
+    [0x56] = '|',
+};
+#else
+static const char normal_map[MAP_SIZE] = {
     0,   27,  '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
     '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
     0,   'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
     0,   '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
     '*', 0,   ' ',
+    [0x56] = '\\',
 };
-static const char shift_map[58] = {
+static const char shift_map[MAP_SIZE] = {
     0,   27,  '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
     '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
     0,   'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
     0,   '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
     '*', 0,   ' ',
+    [0x56] = '|',
 };
+#endif
 
 #define LEFT_SHIFT  0x2A
 #define RIGHT_SHIFT 0x36

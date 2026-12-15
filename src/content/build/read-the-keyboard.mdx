@@ -421,6 +421,7 @@ Unknown command: foo (type help)
 <Callout type="danger" title="If something goes wrong">
 - **Keys do nothing**: check `keyboard_init` is called, `sti` ran before `shell_run`, and IRQ 1 is unmasked. Step 11's `key_pressed` handler must be gone, or the two would fight over IRQ 1.
 - **Every letter appears twice**: you are adding characters on key release too. Check the `if (released) return;` line.
+- **Some symbols are on the wrong keys, or `\` and `|` do nothing**: the tables are for a US keyboard. On a UK keyboard, `"` and `@` swap places, `#` and `~` are on the key by Enter, and `\` and `|` are on an extra key (scan code `0x56`) that the table does not have. [Step 28](/build/edit-the-command-line) adds a UK layout.
 - **Shifted letters stay capital**: the Shift release (`0xAA` or `0xB6`) is not clearing `shift_held`.
 - **Backspace leaves letters on screen**: `console_putc` is missing the `'\b'` case.
 </Callout>
