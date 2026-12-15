@@ -333,11 +333,157 @@ Before switching stacks, `thread_yield` puts the next thread's PML4 into `CR3`. 
 
 ## Load into a new address space: src/elf.c, src/elf.h and src/user.c
 
-The loader now fills a given address space instead of the current one. In `elf.c`, give `map_segment`, `copy_to_user` and `elf_load` a `space` parameter, and use `vmm_map_user(space, ...)` and `vmm_translate_user(space, ...)` in place of `vmm_map` and `vmm_translate`:
+In step 22 the loader always filled the address space that was loaded in `CR3`. Now it must fill a *new* address space, one that is not loaded yet, so every function in the loader takes the address space as its first argument. Replace `elf.h` with this (only the `elf_load` line and its comment change):
 
-```c title="src/elf.h (changed)"
+```c title="src/elf.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* The start of every ELF file. */
+struct elf_header {
+    uint8_t  ident[16];     /* 0x7F 'E' 'L' 'F', class, byte order, version ... */
+    uint16_t type;          /* 2: an executable                                 */
+    uint16_t machine;       /* 0x3E: x86-64                                     */
+    uint32_t version;
+    uint64_t entry;         /* where the program starts                         */
+    uint64_t phoff;         /* where the program headers are in the file        */
+    uint64_t shoff;
+    uint32_t flags;
+    uint16_t ehsize;
+    uint16_t phentsize;     /* size of one program header                       */
+    uint16_t phnum;         /* how many program headers                         */
+    uint16_t shentsize;
+    uint16_t shnum;
+    uint16_t shstrndx;
+};
+
+/* A program header: describes one piece (segment) of the program. */
+struct elf_program_header {
+    uint32_t type;          /* 1: PT_LOAD, "put this in memory"   */
+    uint32_t flags;         /* 1: execute, 2: write, 4: read      */
+    uint64_t offset;        /* where its bytes are in the file    */
+    uint64_t vaddr;         /* where it goes in memory            */
+    uint64_t paddr;
+    uint64_t filesz;        /* bytes to copy from the file        */
+    uint64_t memsz;         /* bytes in memory (the rest is zero) */
+    uint64_t align;
+};
+
+#define PT_LOAD 1
+#define PF_X    1
+#define PF_W    2
+
+/* Check an ELF file and load its segments into the user half of the
+   address space `space`. Sets *entry to the program's start. False if invalid. */
 bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry);
 ```
+
+<CodeInfo>
+<What>
+The header is the same as in step 22, except that `elf_load` now takes `space`: the physical address of the PML4 to load the program into, as returned by `vmm_create_address_space`.
+</What>
+<Why>
+**The caller chooses where the program goes.** The loader no longer assumes "the address space I am running in". That lets the shell, running in the kernel's address space, build a program's address space without ever switching to it.
+</Why>
+</CodeInfo>
+
+Then replace `elf.c`. Compared with step 22 there are six changed lines: `map_segment`, `copy_to_user` and `elf_load` each gain a `uint64_t space` parameter, `vmm_translate(...)` becomes `vmm_translate_user(space, ...)`, `vmm_map(...)` becomes `vmm_map_user(space, ...)`, and `elf_load` passes `space` on to the other two:
+
+```c title="src/elf.c"
+#include "elf.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "user.h"
+#include "string.h"
+#include "print.h"
+
+/* Is the ELF header something we can run? */
+static bool header_ok(const struct elf_header *h, size_t size) {
+    if (size < sizeof(*h)) return false;
+    if (memcmp(h->ident, "\x7F" "ELF", 4) != 0) return false;
+    if (h->ident[4] != 2 || h->ident[5] != 1) return false;   /* 64-bit, little-endian */
+    if (h->type != 2 || h->machine != 0x3E) return false;     /* executable, x86-64    */
+    if (h->phentsize != sizeof(struct elf_program_header)) return false;
+    if (h->phoff > size || (size - h->phoff) / sizeof(struct elf_program_header) < h->phnum) return false;
+    return true;
+}
+
+/* Map fresh, zeroed user pages for [start, end) if they are not mapped yet. */
+static bool map_segment(uint64_t space, uint64_t start, uint64_t end, uint64_t flags) {
+    for (uint64_t page = align_down(start); page < end; page += PAGE_SIZE) {
+        if (vmm_translate_user(space, page)) continue;   /* shared with the previous segment */
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map_user(space, page, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* Copy bytes into user pages through the HHDM, one page at a time.
+   (The address space is not loaded, and the pages may be read-only,
+   so we cannot simply write to `virt`.) */
+static void copy_to_user(uint64_t space, uint64_t virt, const uint8_t *source, uint64_t length) {
+    while (length > 0) {
+        uint64_t in_page = PAGE_SIZE - (virt % PAGE_SIZE);
+        uint64_t chunk = length < in_page ? length : in_page;
+        memcpy(phys_to_virt(vmm_translate_user(space, virt)), source, chunk);
+        virt += chunk;
+        source += chunk;
+        length -= chunk;
+    }
+}
+
+bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry) {
+    const struct elf_header *h = (const struct elf_header *)file;
+    if (!header_ok(h, size)) {
+        kprintf("ELF: not an x86-64 executable\n");
+        return false;
+    }
+
+    const struct elf_program_header *ph = (const struct elf_program_header *)(file + h->phoff);
+    for (int i = 0; i < h->phnum; i++) {
+        const struct elf_program_header *p = &ph[i];
+        if (p->type != PT_LOAD) continue;
+
+        /* Never trust a file: check every number before using it. */
+        if (p->memsz < p->filesz || p->offset > size || size - p->offset < p->filesz ||
+            p->vaddr < USER_CODE_START || p->vaddr + p->memsz < p->vaddr ||
+            p->vaddr + p->memsz > USER_STACK_TOP - USER_STACK_SIZE) {
+            kprintf("ELF: segment %d is invalid\n", i);
+            return false;
+        }
+
+        uint64_t flags = 0;
+        if (p->flags & PF_W) flags |= PTE_WRITABLE;
+        if (!(p->flags & PF_X)) flags |= PTE_NO_EXECUTE;
+        if (!map_segment(space, p->vaddr, p->vaddr + p->memsz, flags)) {
+            kprintf("ELF: out of memory\n");
+            return false;
+        }
+        /* The pages start zeroed, so the part after filesz (.bss) is already 0. */
+        copy_to_user(space, p->vaddr, file + p->offset, p->filesz);
+    }
+    *entry = h->entry;
+    return true;
+}
+```
+
+<CodeInfo>
+<What>
+- `map_segment` maps every page of one segment into `space`, skipping pages that are already there (two segments can share a page).
+- `copy_to_user` copies the segment's bytes from the file into those pages, one page at a time.
+- `elf_load` checks the header, then calls both for each `PT_LOAD` segment, passing `space` along.
+</What>
+<Why>
+- **`vmm_map_user` and `vmm_translate_user`** are the functions you added to `vmm.c` above. They walk the page tables of the address space you give them, not the ones in `CR3`.
+- **Copying through the HHDM.** `copy_to_user` looks up the *physical* frame behind each user page and writes to it through `phys_to_virt`. It cannot write to the user address directly: that address belongs to the new address space, which is not loaded, so in the kernel's address space it points at nothing.
+- **Page by page.** Neighbouring pages of a program are usually in frames that are far apart in physical memory, so each page needs its own lookup.
+</Why>
+</CodeInfo>
 
 `user.c` creates the address space, loads the program into it and hands it to the thread:
 
@@ -413,11 +559,26 @@ int user_run_program(const char *name, const uint8_t *elf, size_t size) {
 
 ## Run programs in the background: src/shell.c
 
-Give `run_program` a `wait` flag, and add a `start FILE` command that does not wait:
+Replace the whole `run_program` function with this version. It has a new `wait` parameter, and returns straight after starting the program when `wait` is false:
 
-```c title="src/shell.c (run_program)"
+```c title="src/shell.c (replace run_program)"
 static void run_program(const char *path, bool wait) {
-    /* ... finding, reading and starting the program, as before ... */
+    struct fat_entry file;
+    if (!fat_find(path, &file) || file.is_directory) {
+        kprintf("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = fat_read_file(&file);
+    if (data == NULL) {
+        kprintf("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        kprintf("Could not start %s\n", path);
+        return;
+    }
     if (!wait) {
         kprintf("Started %s as thread %d\n", file.name, id);
         return;
@@ -428,7 +589,14 @@ static void run_program(const char *path, bool wait) {
 }
 ```
 
-```c title="src/shell.c (run)"
+In `run`, replace the `help` line and the `run` command with these, which add `start`:
+
+```c title="src/shell.c (in run)"
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, ls [DIR], cat FILE,\n          ps, spawn, sleep N, race, race lock,\n          run FILE, start FILE, reboot\n");
+```
+
+```c title="src/shell.c (in run)"
     } else if (strncmp(line, "run ", 4) == 0) {
         if (!files_ready) kprintf("No file system.\n");
         else run_program(line + 4, true);
@@ -436,6 +604,19 @@ static void run_program(const char *path, bool wait) {
         if (!files_ready) kprintf("No file system.\n");
         else run_program(line + 6, false);
 ```
+
+If you get lost, the full file is in `examples/build-your-own-os/step-23/src/shell.c`.
+
+<CodeInfo>
+<What>
+- `run FILE` works as before: it starts the program and waits for it to end.
+- `start FILE` starts the program and gives you the prompt back at once, printing the thread id.
+</What>
+<Why>
+- **Background programs need address spaces.** In step 22 a second program would have overwritten the first at `0x400000`. Now each has its own, so several can run at the same time.
+- **Waiting by sleeping.** `run` checks every 20 ms whether the thread still exists, and sleeps in between, so the shell uses no CPU while it waits.
+</Why>
+</CodeInfo>
 
 ## A program to prove it: user/twins.c
 

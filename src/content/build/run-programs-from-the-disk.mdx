@@ -555,7 +555,7 @@ bool thread_exists(int id) {
 }
 ```
 
-In `shell.c`, replace the `user` command with `run FILE` (and in the help text), and add this function above `write_sector`:
+In `shell.c`, add this function above `write_sector`:
 
 ```c title="src/shell.c (new function)"
 /* Load a program from the disk, run it in user mode, and wait until it ends. */
@@ -582,11 +582,22 @@ static void run_program(const char *path) {
 }
 ```
 
-```c title="src/shell.c (run)"
+In `run`, delete the `user` command from step 21 (the `else if` that calls `user_run_demo`), and put the `run` command in its place:
+
+```c title="src/shell.c (in run)"
     } else if (strncmp(line, "run ", 4) == 0) {
         if (!files_ready) kprintf("No file system.\n");
         else run_program(line + 4);
 ```
+
+Change `user` to `run FILE` in the help text too:
+
+```c title="src/shell.c (in run)"
+    } else if (strcmp(line, "help") == 0) {
+        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, ls [DIR], cat FILE,\n          ps, spawn, sleep N, race, race lock, run FILE, reboot\n");
+```
+
+If you get lost, the full file is in `examples/build-your-own-os/step-22/src/shell.c`.
 
 <CodeInfo>
 <What>
