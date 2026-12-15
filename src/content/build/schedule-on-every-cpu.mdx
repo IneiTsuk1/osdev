@@ -1,0 +1,1213 @@
+---
+title: "Step 41: Schedule threads on every CPU"
+description: "Turn four sleeping CPUs into four workers. Share one ready list under a scheduler lock that is handed across the context switch, give each CPU its own running and idle thread, wake idle CPUs with IPIs, and replace every \"interrupts off\" that only protected one CPU with a real lock."
+type: guide
+difficulty: advanced
+category: smp
+order: 41
+estimatedTime: 90
+architecture: x86-64
+prerequisites:
+  - give-each-cpu-a-timer
+related:
+  - scheduling
+  - multiprocessing
+  - processes-and-threads
+sources:
+  - title: "Operating Systems: Three Easy Pieces – Multiprocessor Scheduling (Advanced)"
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched-multi.pdf
+  - title: "Operating Systems: Three Easy Pieces – Locks"
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf
+  - title: xv6-riscv (MIT's teaching kernel) – the scheduler hands its lock across swtch in proc.c
+    url: https://github.com/mit-pdos/xv6-riscv/blob/riscv/kernel/proc.c
+  - title: OSDev Wiki – Spinlock
+    url: https://wiki.osdev.org/Spinlock
+---
+
+<LearningObjectives title="In this step you will">
+- See why "switch interrupts off" protects data on **one** CPU but not on four.
+- Share one ring of threads between all CPUs, under a single **scheduler lock**.
+- Hand that lock **across** the context switch, so no other CPU can pick a thread whose registers are still being saved.
+- Give each CPU its own `current` and **idle** thread, and end time slices with each CPU's own timer.
+- Fix the **lost wake-up**, start new threads **paused**, and kill a thread that is running on another CPU.
+- Add locks to the keyboard buffer and the physical memory manager.
+- Watch four prime counters finish in the time one used to take, and see the race demo lose updates for real.
+</LearningObjectives>
+
+## Why "interrupts off" is not enough any more
+
+Look for `interrupts_off()` in your kernel. Since step 17 it has protected the thread ring, the keyboard buffer and more, on one idea: if the timer cannot interrupt us, no other thread can run until we are done. With one CPU that was true.
+
+With four CPUs it is false. `cli` stops interrupts on **the CPU that runs it** and nowhere else. While CPU 0 walks the thread ring with interrupts off, CPU 2 can be changing that ring at the same moment. Every piece of data that two CPUs can touch now needs a **lock**, and our `struct lock` from step 19 is ready for it: it uses an atomic exchange, which works between CPUs.
+
+Here is what in the kernel is shared, and how this step protects it:
+
+| Shared data | Used from | Protection |
+| --- | --- | --- |
+| The thread ring, every thread's `state`, `next_id` | every CPU | new `sched_lock` |
+| The keyboard buffer | the keyboard IRQ (BSP) and any reader | new `keyboard_lock` |
+| The PMM bitmap | any CPU allocating frames | new `pmm_lock` |
+| The heap | any CPU | `heap_lock` (step 19, already a real lock) |
+| The screen and serial port | any CPU | `print_lock` (step 19) |
+| Files and disks | any CPU | `fs_lock` (step 24) |
+| Each CPU's running thread and time slice | its own CPU only | nothing: only that CPU writes them |
+
+The kernel's page tables need no new lock: only the heap adds kernel mappings after boot, and it does so while holding `heap_lock`. A program's page tables are only changed while it is being loaded, before it runs.
+
+<LearnMore slugs={['scheduling', 'multiprocessing']} />
+
+## One ring, many CPUs
+
+There are two common designs for an SMP scheduler:
+
+- **One shared queue** of ready threads, which every CPU takes from. It is simple and balances work by itself, but every CPU competes for one lock. OSTEP calls this **single-queue** scheduling.
+- **A queue per CPU**, with threads moved between queues now and then (load balancing). It scales to many CPUs and keeps threads on the CPU whose cache knows them, but it is much more code. Linux works this way.
+
+With four CPUs, one shared ring is the right choice. We keep our ring of threads, and protect it with `sched_lock`. What changes is that "the running thread" is no longer one variable: each CPU has its own, in its `struct cpu`:
+
+```c
+struct thread *current;     /* the thread running on this CPU    */
+struct thread *idle;        /* runs when there is nothing else   */
+int slice_left;             /* ticks left in current's time slice */
+volatile bool need_switch;  /* switch at the end of this interrupt */
+```
+
+Each CPU also has its own **idle thread**. It is not in the ring, so no other CPU can ever pick it. The BSP's is created by `threads_init`. Each AP's is the code it was already running: `ap_main` turns itself into the idle thread, like `kmain` became `main` in step 17.
+
+## The lock that crosses a context switch
+
+This is the hardest idea in this step. Picture CPU 1 switching from thread A to thread B:
+
+1. CPU 1 takes `sched_lock`, marks A as **ready** and B as **running**.
+2. CPU 1 calls `switch_context`, which pushes A's registers and saves A's stack pointer.
+3. CPU 1 is now on B's stack, and lets go of `sched_lock`.
+
+If CPU 1 let go of the lock after step 1, CPU 2 could see A marked ready, pick it, and jump onto A's stack **while CPU 1 is still pushing A's registers onto it**. Both CPUs would be using one stack. So the lock must be held until A is completely saved. But after `switch_context`, CPU 1 is running **B**, not the code that took the lock.
+
+The answer (the same as in xv6 and Linux) is that the lock is **handed over** with the CPU. Whoever calls `schedule()` holds `sched_lock`. The thread that `switch_context` arrives in, B, is the one that lets it go:
+
+- If B was switched out earlier, it arrives back inside its own `thread_yield` (or `thread_sleep`, `thread_block`), right after **its** `schedule()` call, and that function's next line is `spin_unlock(&sched_lock)`.
+- If B is brand new, it arrives in `thread_entry`, whose first line is `spin_unlock(&sched_lock)`.
+
+<Diagram
+  caption="sched_lock is taken by thread A and released by thread B, on the same CPU"
+  chart={`sequenceDiagram
+  participant A as thread A (CPU 1)
+  participant L as sched_lock
+  participant B as thread B (CPU 1)
+  participant C2 as CPU 2
+  A->>L: spin_lock
+  A->>A: A ready, B running
+  A->>B: switch_context saves A, loads B
+  C2->>L: spin_lock (waits)
+  B->>L: spin_unlock
+  L-->>C2: got it: A is fully saved, safe to run`}
+/>
+
+This is also why `schedule()` must not use its `struct cpu *c` after `switch_context` returns. When A runs again, it may be on **a different CPU**.
+
+The interrupt flag cannot travel in the lock either. `lock_acquire` stores the old flags **in the lock**, but A and B each need their own. So the scheduler uses two new pieces of `struct lock`, `spin_lock` and `spin_unlock`, and keeps the flags in a local variable on each thread's own stack.
+
+## Other ways a CPU can trip
+
+- **Lost wake-ups.** A thread waiting for a key does: check the buffer (empty), note "I am waiting", release `keyboard_lock`, then call `thread_block`. On one CPU the keyboard interrupt could not come between those steps. Now the BSP can take a key and call `thread_unblock` **before** the reader on CPU 2 has blocked. `thread_unblock` sees a thread that is still running, does nothing, and the reader then blocks forever. The fix is a flag: `thread_unblock` on a thread that is not blocked yet sets `wakeup_pending`, and `thread_block` checks it (under `sched_lock`) and returns at once.
+- **Half-made threads.** `user_run_program` used to create a thread and then fill in its address space, arguments and files, with interrupts off so it could not start too early. Another CPU does not care about our interrupts: it could pick the thread and run it with no address space. New threads can now be created **paused** (`THREAD_NEW`), filled in, and then released with `thread_resume`.
+- **Freeing a running thread.** `thread_kill` marked a thread dead, and the idle thread freed its stack. If the thread is running on another CPU at that moment, its stack is in use. Now `thread_kill` sets `kill_pending` on a running thread instead, and the thread ends itself at its next interrupt, at most 10 ms later.
+- **Stale pointers.** `thread_create` returned a `struct thread *`. A thread on another CPU can finish and be freed before the caller even reads its id. `thread_create` now returns the id.
+
+## Waking idle CPUs
+
+When a thread becomes ready (a key arrives, a sleep ends, a thread is created), an idle CPU should run it **now**, not at its next timer tick. `wake_a_cpu()` does this: if the CPU running it is idle, it sets its own `need_switch`; otherwise it sends an IPI to the first idle CPU it finds. The IPI handler from step 40 now sets `need_switch`, and `interrupt_dispatch` calls `thread_preempt()`, which switches to the ready thread.
+
+## Spinlock parts: src/lock.h
+
+Replace `lock.h`:
+
+```c title="src/lock.h"
+#pragma once
+#include <stdint.h>
+
+/* Switch interrupts off, and return the old flags so they can be restored. */
+static inline uint64_t interrupts_off(void) {
+    uint64_t flags;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+/* Switch interrupts back on, if they were on when interrupts_off was called. */
+static inline void interrupts_restore(uint64_t flags) {
+    if (flags & 0x200) __asm__ volatile ("sti" : : : "memory");   /* bit 9: IF */
+}
+
+/* A spinlock: only one thread at a time, on any CPU, can hold it. While it
+   is held, interrupts are off on the holder's CPU, so the timer cannot
+   switch that CPU to another thread (which might then wait for the lock
+   forever), and an interrupt handler on that CPU cannot try to take it. */
+struct lock {
+    volatile int locked;
+    uint64_t flags;             /* the interrupt flag from before acquiring */
+};
+
+/* Just the waiting part, for code that switches interrupts off itself. */
+static inline void spin_lock(struct lock *lock) {
+    /* Atomically set locked = 1 and get the old value. If it was already 1,
+       a thread on another CPU holds the lock: wait for it. */
+    while (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile ("pause");   /* tell the CPU we are spinning */
+    }
+}
+
+static inline void spin_unlock(struct lock *lock) {
+    __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
+}
+
+static inline void lock_acquire(struct lock *lock) {
+    uint64_t flags = interrupts_off();
+    spin_lock(lock);
+    lock->flags = flags;        /* only the holder writes this */
+}
+
+static inline void lock_release(struct lock *lock) {
+    uint64_t flags = lock->flags;   /* read it before another CPU can take the lock */
+    spin_unlock(lock);
+    interrupts_restore(flags);
+}
+```
+
+<CodeInfo>
+<What>
+- **`spin_lock` and `spin_unlock`** are the waiting part of a lock on its own, without touching the interrupt flag. The scheduler uses them, because the lock is released by a different thread from the one that took it.
+- **`lock_acquire` and `lock_release`** work as before, now built from those two parts.
+- `pause` tells the CPU it is in a spin loop. It saves power and lets the other hardware thread of the same core run faster.
+</What>
+<Why>
+**Why must interrupts stay off while a spinlock is held?** If the timer switched the holder's CPU to another thread, and that thread wanted the same lock, it would spin forever: the holder cannot run again on that CPU until the spinner stops. And an interrupt handler on the holder's CPU (the keyboard handler wants `keyboard_lock`) would deadlock the same way.
+</Why>
+</CodeInfo>
+
+## The thread interface: src/thread.h
+
+Replace `thread.h`:
+
+```c title="src/thread.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include "path.h"
+
+#define MAX_FILES 8              /* open files per thread         */
+#define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+#define ENV_MAX   512            /* bytes of exported variables    */
+
+struct open_file;                /* defined in syscall.c          */
+
+enum thread_state {
+    THREAD_READY,       /* waiting for its turn on the CPU */
+    THREAD_RUNNING,     /* on the CPU right now            */
+    THREAD_SLEEPING,    /* waiting for a time to pass      */
+    THREAD_BLOCKED,     /* waiting for an event, such as a key press */
+    THREAD_DEAD,        /* finished, waiting to be cleaned up */
+    THREAD_NEW,         /* created, but not allowed to run yet (step 41) */
+};
+
+struct thread {
+    uint64_t rsp;               /* saved stack pointer while not running */
+    int id;
+    char name[16];
+    enum thread_state state;
+    uint64_t cpu_ticks;         /* timer ticks spent running */
+    int cpu;                    /* the CPU it runs (or last ran) on (step 41) */
+    bool wakeup_pending;        /* unblocked before it got to block (step 41) */
+    bool kill_pending;          /* killed while running on another CPU (step 41) */
+    uint64_t wake_tick;         /* when a sleeping thread wakes up */
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    void (*entry)(void *);      /* the function the thread runs */
+    void *arg;
+    void *stack;                /* its stack, from kmalloc */
+    struct open_file *files[MAX_FILES];   /* a user program's open files */
+    char args[ARGS_MAX];        /* the text after the program's name */
+    char cwd[PATH_MAX];         /* its working directory, for relative paths */
+    /* Standard input and output, for a program the shell runs (step 34). */
+    struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
+    char *input;                /* what came down a pipe, from kmalloc, or NULL */
+    uint64_t input_length, input_offset;
+    bool keyboard_input;        /* no pipe: read standard input from the keyboard */
+    bool reading_keyboard;      /* inside a keyboard read now: let it end itself */
+    int *exit_code;             /* where exit() puts its code, or NULL */
+    char env[ENV_MAX];          /* exported variables: "NAME=value\n" lines */
+    struct thread *next;        /* all threads form a ring */
+};
+
+/* Turn the code that is running now (kmain) into thread 0, "main",
+   and give this CPU (the BSP) an idle thread. */
+void threads_init(void);
+
+/* On an AP: turn the code running now into this CPU's idle thread, and
+   start taking threads to run. Never returns. */
+__attribute__((noreturn)) void threads_run_ap(void);
+
+/* The thread that is running now. */
+struct thread *thread_current(void);
+
+/* Let other threads run for at least `ms` milliseconds. */
+void thread_sleep(uint64_t ms);
+
+/* Stop running until thread_unblock is called, after recording somewhere
+   that this thread is waiting. If thread_unblock already came (from another
+   CPU) since then, return at once. It can also return early, so call it in
+   a loop that checks what you are waiting for. */
+void thread_block(void);
+
+/* Make a blocked thread ready to run again. Safe to call from interrupts. */
+void thread_unblock(struct thread *t);
+
+/* Start a new thread that runs entry(arg). Returns its id, or -1 if out of
+   memory. (Not a pointer: on another CPU it may finish, and be freed,
+   before we even look at it.) */
+int thread_create(const char *name, void (*entry)(void *), void *arg);
+
+/* The same, but the thread does not run until thread_resume: fill in its
+   fields first. Returns NULL if out of memory. */
+struct thread *thread_create_paused(const char *name, void (*entry)(void *), void *arg);
+
+/* Let a paused thread run. */
+void thread_resume(struct thread *t);
+
+/* Throw away a paused thread instead (the idle thread frees it). */
+void thread_discard(struct thread *t);
+
+/* Give the CPU to the next ready thread. Returns when it is our turn again. */
+void thread_yield(void);
+
+/* End the running thread. Called automatically when its function returns. */
+__attribute__((noreturn)) void thread_exit(void);
+
+/* Called by the PIT on every tick (only on the BSP): wakes sleeping threads. */
+void scheduler_tick(uint64_t now);
+
+/* Called by each CPU's own local APIC timer: counts CPU time and decides
+   when the running thread's time slice is used up. */
+void scheduler_tick_cpu(void);
+
+/* Called at the end of every hardware interrupt: switch threads if the
+   time slice is used up. */
+void thread_preempt(void);
+
+/* Is the thread with this id still alive (not finished)? */
+bool thread_exists(int id);
+
+/* Stop the user program running in thread `id` (as Ctrl+C does).
+   False if there is no such user thread. */
+bool thread_kill(int id);
+
+/* How many threads have not finished yet. */
+int threads_alive(void);
+
+/* Print a line for every thread. */
+void thread_list(void);
+
+/* Copy the name of the thread running on `cpu` into `name` (16 bytes). */
+void thread_running_on(int cpu, char *name);
+```
+
+<CodeInfo>
+<What>
+- **`THREAD_NEW`**: created but not yet allowed to run. It goes at the end of the list so the other states keep their numbers.
+- **`cpu`** records which CPU the thread runs on, for `ps`.
+- **`wakeup_pending`** and **`kill_pending`** are the two notes described above.
+- **`threads_run_ap`** turns an AP into a scheduler worker.
+- **`thread_create`** now returns an id. **`thread_create_paused`**, **`thread_resume`** and **`thread_discard`** let a caller fill in a thread before it can run.
+- **`scheduler_tick`** (PIT, BSP only) wakes sleepers; **`scheduler_tick_cpu`** (each CPU's own timer) counts time slices.
+- **`thread_running_on`** copies the name of a CPU's running thread, for `cpus`.
+</What>
+</CodeInfo>
+
+## The SMP scheduler: src/thread.c
+
+Replace `thread.c`:
+
+```c title="src/thread.c"
+#include <stdbool.h>
+#include "thread.h"
+#include "lock.h"
+#include "heap.h"
+#include "string.h"
+#include "print.h"
+#include "gdt.h"
+#include "vmm.h"
+#include "cpu.h"
+#include "lapic.h"
+
+#define STACK_SIZE 16384
+#define TIME_SLICE 5            /* ticks: 50 ms at 100 Hz */
+
+/* In switch.asm. */
+void switch_context(uint64_t *old_rsp, uint64_t new_rsp);
+
+/* One lock for everything the CPUs share in the scheduler: the ring of
+   threads, every thread's state, next_id and now_tick. Each CPU's own
+   current, idle, slice_left and need_switch are in its struct cpu. */
+static struct lock sched_lock;
+static struct thread *first;    /* main: the ring starts here, and it never ends */
+static struct thread *last;     /* the newest thread in the ring */
+static int next_id;
+static uint64_t now_tick;       /* the PIT's tick count */
+static bool started;            /* has threads_init run? */
+
+static void idle_main(void *arg);
+
+struct thread *thread_current(void) {
+    /* kprintf asks before GS is set up: don't read through it then. */
+    if (!started) return NULL;
+    /* Interrupts off between the two reads: if the timer moved this thread
+       to another CPU in between, we would read that CPU's thread. */
+    uint64_t flags = interrupts_off();
+    struct thread *t = cpu_current()->current;
+    interrupts_restore(flags);
+    return t;
+}
+
+/* Every new thread starts here, on its own stack. */
+static void thread_entry(void) {
+    /* We arrive from schedule(), on whichever CPU picked us, holding
+       sched_lock with interrupts off: the old thread's switch is done, so
+       let the other CPUs into the scheduler again. */
+    spin_unlock(&sched_lock);
+    __asm__ volatile ("sti");
+    struct thread *t = thread_current();
+    t->entry(t->arg);
+    thread_exit();
+}
+
+/* Make a thread record and stack. Not in the ring yet, and no id. */
+static struct thread *new_thread(const char *name, void (*entry)(void *), void *arg) {
+    struct thread *t = kmalloc(sizeof(struct thread));
+    void *stack = kmalloc(STACK_SIZE);
+    if (t == NULL || stack == NULL) {
+        kfree(t);
+        kfree(stack);
+        return NULL;
+    }
+    memset(t, 0, sizeof(*t));
+    size_t length = strlen(name);
+    if (length > sizeof(t->name) - 1) length = sizeof(t->name) - 1;
+    memcpy(t->name, name, length);
+    t->entry = entry;
+    t->arg = arg;
+    t->stack = stack;
+
+    /* Build the stack so that switch_context's pops and ret "return" into
+       thread_entry. From the top down: a fake return address (never used),
+       the address of thread_entry, then 6 zeroed saved registers. */
+    uint64_t *sp = (uint64_t *)((uint8_t *)stack + STACK_SIZE);
+    *--sp = 0;
+    *--sp = (uint64_t)thread_entry;
+    for (int i = 0; i < 6; i++) *--sp = 0;     /* rbx, rbp, r12-r15 */
+    t->rsp = (uint64_t)sp;
+    return t;
+}
+
+/* A thread record for the code that is running right now. */
+static struct thread *thread_for_running_code(const char *name, int id) {
+    struct thread *t = kmalloc(sizeof(struct thread));
+    memset(t, 0, sizeof(*t));
+    t->id = id;
+    memcpy(t->name, name, strlen(name) + 1);
+    t->state = THREAD_RUNNING;
+    t->cpu = cpu_current()->index;
+    return t;
+}
+
+void threads_init(void) {
+    struct cpu *c = cpu_current();
+    struct thread *t = thread_for_running_code("main", next_id++);
+    t->next = t;                /* a ring of one */
+    first = last = t;
+    /* No stack to set up: main already runs on the stack Limine gave us. */
+
+    /* Each CPU has its own idle thread, outside the ring: no other CPU
+       may run it. */
+    c->idle = new_thread("idle", idle_main, NULL);
+    c->idle->id = -1;
+    c->slice_left = TIME_SLICE;
+    c->current = t;             /* from now on, the scheduler is working */
+    started = true;
+}
+
+void threads_run_ap(void) {
+    /* The code running now (ap_main, on the stack smp_init gave this CPU)
+       becomes this CPU's idle thread. Its stack is the CPU's, not ours to free. */
+    struct cpu *c = cpu_current();
+    struct thread *t = thread_for_running_code("idle", -1);
+    c->idle = t;
+    c->slice_left = TIME_SLICE;
+    c->current = t;
+    idle_main(NULL);
+    __builtin_unreachable();
+}
+
+/* A thread has just become ready. If a CPU is idle, get it to run the
+   thread now instead of at its next timer tick. Called with sched_lock held. */
+static void wake_a_cpu(void) {
+    struct cpu *me = cpu_current();
+    if (me->current == me->idle) {      /* we are idle: switch after this interrupt */
+        me->need_switch = true;
+        return;
+    }
+    for (int i = 0; i < cpu_count; i++) {
+        struct cpu *c = &cpus[i];
+        if (c != me && c->idle != NULL && c->current == c->idle) {
+            lapic_send_ipi(c->lapic_id, IPI_VECTOR);   /* see ipi_received */
+            return;
+        }
+    }
+}
+
+struct thread *thread_create_paused(const char *name, void (*entry)(void *), void *arg) {
+    struct thread *t = new_thread(name, entry, arg);
+    if (t == NULL) return NULL;
+    lock_acquire(&sched_lock);
+    t->id = next_id++;
+    t->state = THREAD_NEW;      /* in the ring, but no CPU will pick it */
+    t->next = last->next;       /* add it after the newest thread */
+    last->next = t;
+    last = t;
+    lock_release(&sched_lock);
+    return t;
+}
+
+void thread_resume(struct thread *t) {
+    lock_acquire(&sched_lock);
+    if (t->state == THREAD_NEW) {
+        t->state = THREAD_READY;
+        wake_a_cpu();
+    }
+    lock_release(&sched_lock);
+}
+
+void thread_discard(struct thread *t) {
+    lock_acquire(&sched_lock);
+    if (t->state == THREAD_NEW) t->state = THREAD_DEAD;
+    lock_release(&sched_lock);
+}
+
+int thread_create(const char *name, void (*entry)(void *), void *arg) {
+    struct thread *t = thread_create_paused(name, entry, arg);
+    if (t == NULL) return -1;
+    int id = t->id;             /* read it before the thread can run */
+    thread_resume(t);
+    return id;
+}
+
+/* Pick the next thread for this CPU and switch to it. Call with sched_lock
+   held and interrupts off. It returns in the OLD thread, when some CPU
+   (maybe a different one) switches back to it, holding sched_lock again:
+   the lock is handed from thread to thread across the switch. */
+static void schedule(void) {
+    struct cpu *c = cpu_current();
+    struct thread *old = c->current;
+    c->slice_left = TIME_SLICE;     /* whoever runs next gets a full slice */
+    c->need_switch = false;
+
+    /* Find a ready thread, starting after the old one so threads take
+       turns. (The idle thread is not in the ring: start at the beginning.) */
+    struct thread *start = (old == c->idle) ? first : old->next;
+    struct thread *next = NULL;
+    struct thread *t = start;
+    do {
+        if (t->state == THREAD_READY) { next = t; break; }
+        t = t->next;
+    } while (t != start);
+    if (next == NULL) next = (old->state == THREAD_RUNNING) ? old : c->idle;
+    if (next == old) return;
+
+    /* `old` becomes READY, and another CPU may want it. That CPU has to
+       wait for sched_lock, which we keep until old's registers are saved. */
+    if (old->state == THREAD_RUNNING) old->state = THREAD_READY;
+    next->state = THREAD_RUNNING;
+    next->cpu = c->index;
+    c->current = next;
+    /* If this thread is interrupted in user mode, this CPU will switch to
+       the top of its own kernel stack. (main and the AP idle threads have
+       no stack of ours, but they never run in user mode.) */
+    if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
+    /* Load the next thread's address space, unless it is already loaded
+       (writing CR3 flushes this CPU's TLB, which costs time). */
+    uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
+    uint64_t loaded;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
+    if (loaded != space) __asm__ volatile ("mov %0, %%cr3" : : "r"(space) : "memory");
+    switch_context(&old->rsp, next->rsp);
+    /* Back in `old`, perhaps on another CPU: `c` may be the wrong CPU now. */
+}
+
+void thread_yield(void) {
+    uint64_t flags = interrupts_off();
+    spin_lock(&sched_lock);
+    schedule();
+    spin_unlock(&sched_lock);   /* the lock we got back from whoever switched to us */
+    interrupts_restore(flags);
+}
+
+void scheduler_tick(uint64_t now) {
+    if (cpu_current()->current == NULL) return;    /* threads_init has not run yet */
+    spin_lock(&sched_lock);                         /* interrupts are already off */
+    now_tick = now;
+    /* Wake every sleeping thread whose time has come. */
+    struct thread *t = first;
+    do {
+        if (t->state == THREAD_SLEEPING && now >= t->wake_tick) {
+            t->state = THREAD_READY;
+            wake_a_cpu();
+        }
+        t = t->next;
+    } while (t != first);
+    spin_unlock(&sched_lock);
+}
+
+void scheduler_tick_cpu(void) {
+    /* Only this CPU touches its own slice_left and need_switch, and its
+       current thread's cpu_ticks, so no lock is needed here. */
+    struct cpu *c = cpu_current();
+    if (c->current == NULL) return;
+    if (c->current == c->idle) {
+        c->idle_ticks++;
+        return;
+    }
+    c->current->cpu_ticks++;
+    if (--c->slice_left <= 0) c->need_switch = true;
+}
+
+void thread_sleep(uint64_t ms) {
+    uint64_t flags = interrupts_off();
+    spin_lock(&sched_lock);
+    struct thread *t = cpu_current()->current;
+    t->wake_tick = now_tick + (ms + 9) / 10;    /* 10 ms per tick, rounded up */
+    t->state = THREAD_SLEEPING;
+    schedule();
+    spin_unlock(&sched_lock);
+    interrupts_restore(flags);
+}
+
+void thread_block(void) {
+    uint64_t flags = interrupts_off();
+    spin_lock(&sched_lock);
+    struct thread *t = cpu_current()->current;
+    if (t->wakeup_pending) {
+        t->wakeup_pending = false;      /* the wake-up already came: don't wait */
+    } else {
+        t->state = THREAD_BLOCKED;
+        schedule();
+    }
+    spin_unlock(&sched_lock);
+    interrupts_restore(flags);
+}
+
+void thread_unblock(struct thread *t) {
+    lock_acquire(&sched_lock);
+    if (t->state == THREAD_BLOCKED) {
+        t->state = THREAD_READY;
+        wake_a_cpu();
+    } else if (t->state != THREAD_DEAD) {
+        /* It has not blocked yet: it is on its way to thread_block, on
+           another CPU. Leave it a note, or it would wait forever. */
+        t->wakeup_pending = true;
+    }
+    lock_release(&sched_lock);
+}
+
+/* Free the stacks and records of finished threads. A DEAD thread in the
+   ring is not running anywhere: thread_exit switches away while holding
+   sched_lock, so by the time we get the lock, it is off its CPU. */
+static void reap_dead_threads(void) {
+    struct thread *dead = NULL;
+    lock_acquire(&sched_lock);
+    struct thread *prev = first;        /* first is main, which never ends */
+    struct thread *t = first->next;
+    while (t != first) {
+        struct thread *following = t->next;
+        if (t->state == THREAD_DEAD) {
+            prev->next = following;             /* unlink it from the ring */
+            if (last == t) last = prev;
+            t->next = dead;                     /* and keep it for below */
+            dead = t;
+        } else {
+            prev = t;
+        }
+        t = following;
+    }
+    lock_release(&sched_lock);
+
+    /* Freeing takes other locks (the heap, the PMM): do it after letting
+       go of sched_lock, so the other CPUs are not kept waiting. */
+    while (dead) {
+        struct thread *following = dead->next;
+        if (dead->address_space) vmm_free_address_space(dead->address_space);
+        for (int i = 0; i < MAX_FILES; i++) kfree(dead->files[i]);   /* files left open */
+        kfree(dead->input);                     /* piped input it did not read */
+        kfree(dead->stack);
+        kfree(dead);
+        dead = following;
+    }
+}
+
+/* The idle thread: tidy up, then sleep the CPU until the next interrupt. */
+static void idle_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        reap_dead_threads();
+        __asm__ volatile ("sti; hlt");
+    }
+}
+
+void thread_preempt(void) {
+    struct cpu *c = cpu_current();
+    if (c->current == NULL) return;
+    if (c->current->kill_pending) thread_exit();   /* killed from another CPU */
+    if (c->need_switch) thread_yield();
+}
+
+void thread_exit(void) {
+    __asm__ volatile ("cli");
+    spin_lock(&sched_lock);
+    cpu_current()->current->state = THREAD_DEAD;
+    schedule();
+    for (;;) __asm__ volatile ("hlt");   /* never reached: nobody runs a dead thread */
+}
+
+bool thread_exists(int id) {
+    lock_acquire(&sched_lock);
+    bool found = false;
+    struct thread *t = first;
+    do {
+        if (t->id == id && t->state != THREAD_DEAD) found = true;
+        t = t->next;
+    } while (t != first);
+    lock_release(&sched_lock);
+    return found;
+}
+
+bool thread_kill(int id) {
+    lock_acquire(&sched_lock);
+    bool killed = false;
+    struct thread *t = first;
+    do {
+        /* Only user programs: kernel threads may be holding things that
+           would never be given back. A user thread that is not running is
+           ready, asleep in a system call, or waiting for its turn, and
+           holds no locks (spinlocks keep interrupts off), so it is safe
+           to stop it where it is. */
+        /* A program waiting in a keyboard read is blocked inside the
+           keyboard driver, which would wake it after it was freed. It
+           sees the Ctrl+C itself and ends (see syscall.c). */
+        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD &&
+            !t->reading_keyboard) {
+            if (t->state == THREAD_RUNNING) {
+                /* Running on another CPU (we are the one running here).
+                   Its stack is in use, so it cannot be freed now: ask it
+                   to end itself at its next interrupt (thread_preempt),
+                   which its timer sends within 10 ms. */
+                t->kill_pending = true;
+            } else {
+                t->state = THREAD_DEAD;          /* the idle thread frees it */
+            }
+            killed = true;
+            break;
+        }
+        t = t->next;
+    } while (t != first);
+    lock_release(&sched_lock);
+    return killed;
+}
+
+int threads_alive(void) {
+    lock_acquire(&sched_lock);
+    int count = 0;
+    struct thread *t = first;
+    do {
+        if (t->state != THREAD_DEAD) count++;
+        t = t->next;
+    } while (t != first);
+    lock_release(&sched_lock);
+    return count;
+}
+
+void thread_list(void) {
+    /* Padded by hand to the width of "running on CPU N": kprintf has no %-16s. */
+    static const char *names[] = { "ready           ", "running         ", "sleeping        ",
+                                   "blocked         ", "dead            ", "new             " };
+    lock_acquire(&sched_lock);          /* keep the ring still while we walk it */
+    struct thread *t = first;
+    do {
+        if (t->state == THREAD_RUNNING) {
+            kprintf("  %2d  running on CPU %d  %5lu ticks  %s\n", t->id, t->cpu, t->cpu_ticks, t->name);
+        } else {
+            kprintf("  %2d  %s  %5lu ticks  %s\n", t->id, names[t->state], t->cpu_ticks, t->name);
+        }
+        t = t->next;
+    } while (t != first);
+    lock_release(&sched_lock);
+}
+
+void thread_running_on(int cpu, char *name) {
+    lock_acquire(&sched_lock);          /* so the thread cannot end while we copy */
+    struct thread *t = cpus[cpu].current;
+    const char *from = t ? t->name : "-";
+    size_t length = strlen(from);
+    memcpy(name, from, length + 1);     /* names are at most 15 characters */
+    lock_release(&sched_lock);
+}
+```
+
+<ExampleFile path="step-41/src/thread.c" />
+
+<CodeInfo>
+<What>
+- **`sched_lock`** protects the ring, every `state`, `next_id` and `now_tick`. `first` is `main`, which never ends, so walks of the ring start there (the running thread may be an idle thread, which is not in the ring).
+- **`thread_current()`** reads `cpu_current()->current` with interrupts off, so the thread cannot be moved to another CPU between finding the CPU and reading its thread. Before `threads_init` it returns `NULL`.
+- **`thread_entry`** (was `thread_start`) first releases the `sched_lock` handed over by `schedule()`.
+- **`threads_init`** makes `main` and the BSP's idle thread. **`threads_run_ap`** makes the running AP code into its idle thread and enters `idle_main`.
+- **`wake_a_cpu`** is called with `sched_lock` held each time a thread becomes ready.
+- **`schedule()`** picks the next ready thread for **this** CPU, sets this CPU's `current`, TSS `rsp0` and CR3, and switches. Searching starts after the old thread so threads take turns.
+- **`thread_yield`, `thread_sleep`, `thread_block`, `thread_exit`** all take `sched_lock` with `spin_lock`, change the state, call `schedule()`, and release the lock they get back.
+- **`scheduler_tick_cpu`** runs on every CPU's own timer: it counts the running thread's ticks (or the idle ticks) and ends its time slice. **`scheduler_tick`** runs only on the PIT, on the BSP, and wakes sleepers.
+- **`reap_dead_threads`** unlinks dead threads while holding the lock, then frees them after letting it go.
+- **`thread_kill`** marks a running thread `kill_pending`; **`thread_preempt`** ends such a thread.
+- **`thread_list`** shows which CPU each running thread is on.
+</What>
+<Why>
+- **Why is a DEAD thread safe to free once the reaper has the lock?** A thread only becomes DEAD while holding `sched_lock` (in `thread_exit`), and keeps it through `switch_context`. So when any other CPU gets the lock, the dead thread is off its CPU for good.
+- **Why does `wake_a_cpu` only send one IPI?** One thread became ready, so one CPU is enough. If it is already busy by the time the IPI arrives, it finds nothing and goes back to idle.
+- **Why `__builtin_unreachable()`?** `threads_run_ap` is marked `noreturn`; this tells the compiler `idle_main` never comes back either.
+</Why>
+</CodeInfo>
+
+## Joining in: src/cpu.h, src/cpu.c and src/main.c
+
+In `cpu.h`, add a forward declaration after the includes:
+
+```c title="src/cpu.h (after the includes)"
+struct thread;
+```
+
+And the scheduler's fields at the end of the first group in `struct cpu`, after `ipis`:
+
+```c title="src/cpu.h (in struct cpu)"
+    /* The scheduler's per-CPU part (step 41). Only this CPU changes them,
+       except current, which changes under sched_lock. */
+    struct thread *current;     /* the thread running on this CPU              */
+    struct thread *idle;        /* runs when there is nothing else to run      */
+    int slice_left;             /* ticks left in current's time slice          */
+    volatile bool need_switch;  /* switch threads at the end of this interrupt */
+    uint64_t idle_ticks;        /* ticks spent in the idle thread              */
+```
+
+In `cpu.c`, include `thread.h` after `lapic.h`:
+
+```c title="src/cpu.c (includes)"
+#include "thread.h"
+```
+
+The end of `ap_main` becomes:
+
+```c title="src/cpu.c (end of ap_main)"
+    kprintf("CPU %d: online, local APIC ID %u\n", c->index, c->lapic_id);
+    threads_run_ap();           /* become this CPU's idle thread, and run threads */
+}
+```
+
+And `cpu_list` shows how busy each CPU has been and what it runs:
+
+```c title="src/cpu.c (cpu_list)"
+void cpu_list(void) {
+    for (int i = 0; i < cpu_count; i++) {
+        char running[16];
+        thread_running_on(i, running);
+        /* How busy it has been: the share of its timer ticks not spent idle. */
+        uint64_t ticks = cpus[i].timer_ticks ? cpus[i].timer_ticks : 1;
+        uint64_t busy = 100 - cpus[i].idle_ticks * 100 / ticks;
+        kprintf("  CPU %d  %s  %s  %3lu%% busy  %6lu interrupts  %4lu IPIs  running %s\n",
+                i, i == 0 ? "BSP" : "AP ", cpus[i].online ? "online " : "offline",
+                busy, cpus[i].interrupts, cpus[i].ipis, running);
+    }
+}
+```
+
+In `main.c`, the scheduler must be working before the APs start. Move `threads_init();` up from just before `shell_run`, to just before `smp_init`:
+
+```c title="src/main.c (in kmain)"
+    threads_init();                         /* kmain becomes thread 0 */
+    smp_init();                             /* wake the other CPUs: they run threads too */
+```
+
+<CodeInfo>
+<What>
+- Each AP's `ap_main` ends by calling `threads_run_ap`, so the AP starts taking threads as soon as it is online.
+- "Busy" is the share of a CPU's timer ticks that it did not spend in its idle thread, since boot.
+</What>
+</CodeInfo>
+
+## Time slices and IPIs: src/lapic.c and src/idt.c
+
+In `lapic.c`, include `thread.h` after `print.h`:
+
+```c title="src/lapic.c (includes)"
+#include "thread.h"
+```
+
+The timer handler now counts time slices, and the IPI handler asks for a switch instead of printing:
+
+```c title="src/lapic.c (lapic_timer_tick)"
+void lapic_timer_tick(void) {
+    cpu_current()->timer_ticks++;
+    scheduler_tick_cpu();       /* this CPU's time slice (thread.c) */
+    lapic_eoi();
+}
+```
+
+```c title="src/lapic.c (ipi_received)"
+void ipi_received(void) {
+    /* Another CPU made a thread ready while we were idle (wake_a_cpu in
+       thread.c): look for it at the end of this interrupt. */
+    struct cpu *c = cpu_current();
+    c->ipis++;
+    c->need_switch = true;
+    lapic_eoi();
+}
+```
+
+In `idt.c`, both handlers are followed by `thread_preempt()`:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    if (frame->vector == LAPIC_TIMER_VECTOR) {
+        lapic_timer_tick();
+        thread_preempt();       /* this CPU's time slice used up? */
+        return;
+    }
+    if (frame->vector == IPI_VECTOR) {
+        ipi_received();
+        thread_preempt();       /* run the thread we were woken for */
+        return;
+    }
+```
+
+<CodeInfo>
+<What>
+- Each CPU's own timer now ends its time slices, so every CPU switches threads every 50 ms. The PIT still runs on the BSP alone, for `timer_ticks()` and waking sleepers.
+- The EOI is sent **before** `thread_preempt()`. If we switched threads first, the EOI would wait until this thread ran again, and the APIC would send this CPU no more timer interrupts until then.
+</What>
+</CodeInfo>
+
+The `ipi` command from step 40 no longer prints anything on the other CPU, so remove it from `cmd_system.c`: delete `cmd_ipi`, its row in the command table, and the `#include "lapic.h"` line.
+
+## A lock for the keyboard: src/keyboard.c
+
+Add the lock after `waiting`:
+
+```c title="src/keyboard.c (after waiting)"
+static struct thread *waiting;     /* a thread blocked in keyboard_getchar */
+/* The interrupt runs on the BSP; keyboard_getchar may run on any CPU.
+   Turning interrupts off only stops this CPU, so the buffer needs a lock. */
+static struct lock keyboard_lock;
+```
+
+`key_typed` takes it:
+
+```c title="src/keyboard.c (key_typed)"
+static void key_typed(uint8_t c) {
+    lock_acquire(&keyboard_lock);
+    buffer_put(c);
+    if (waiting) {
+        thread_unblock(waiting);
+        waiting = NULL;
+    }
+    lock_release(&keyboard_lock);
+}
+```
+
+`keyboard_interrupted` reads and clears the Ctrl+C flag in one atomic step:
+
+```c title="src/keyboard.c (keyboard_interrupted)"
+bool keyboard_interrupted(void) {
+    /* Read and clear in one atomic step, so a Ctrl+C typed in between is
+       not lost. */
+    return __atomic_exchange_n(&interrupted, false, __ATOMIC_ACQ_REL);
+}
+```
+
+And `keyboard_getchar` and `keyboard_poll` use the lock instead of turning interrupts off:
+
+```c title="src/keyboard.c (keyboard_getchar and keyboard_poll)"
+int keyboard_getchar(void) {
+    lock_acquire(&keyboard_lock);
+    while (head == tail) {
+        waiting = thread_current();
+        /* We cannot block while holding the lock (the interrupt needs it to
+           wake us). A key that arrives between this release and the block
+           is not lost: thread_unblock leaves a note, and thread_block
+           returns at once. */
+        lock_release(&keyboard_lock);
+        thread_block();             /* the keyboard interrupt will wake us */
+        lock_acquire(&keyboard_lock);
+    }
+    int c = buffer[tail];
+    tail = (tail + 1) % BUFFER_SIZE;
+    lock_release(&keyboard_lock);
+    return c;
+}
+
+int keyboard_poll(void) {
+    lock_acquire(&keyboard_lock);
+    int c = -1;
+    if (head != tail) {
+        c = buffer[tail];
+        tail = (tail + 1) % BUFFER_SIZE;
+    }
+    lock_release(&keyboard_lock);
+    return c;
+}
+```
+
+<CodeInfo>
+<What>
+- The keyboard interrupt only ever runs on the BSP, but a program reading keys may be on any CPU. Both sides now take `keyboard_lock`.
+- `keyboard_getchar` must let go of the lock before blocking: the interrupt needs it to put the key in and wake us. A key that arrives in that gap sets `wakeup_pending`, so `thread_block` returns at once and the loop finds the key.
+- `__atomic_exchange_n` sets `interrupted` to false and returns its old value as one step, so a Ctrl+C that arrives between a read and a clear cannot be lost.
+</What>
+</CodeInfo>
+
+## A lock for physical memory: src/pmm.c
+
+Include `lock.h` after `print.h`, and add the lock after `next_hint`:
+
+```c title="src/pmm.c"
+#include "lock.h"
+```
+
+```c title="src/pmm.c (after next_hint)"
+static struct lock pmm_lock;    /* two CPUs must not take the same frame */
+```
+
+Replace `pmm_alloc` and `pmm_free`:
+
+```c title="src/pmm.c (pmm_alloc and pmm_free)"
+uint64_t pmm_alloc(void) {
+    lock_acquire(&pmm_lock);
+    for (uint64_t n = 0; n < total_frames; n++) {
+        uint64_t frame = (next_hint + n) % total_frames;
+        if (!is_used(frame)) {
+            set_used(frame);
+            free_frames--;
+            next_hint = frame + 1;
+            lock_release(&pmm_lock);
+            return frame * PAGE_SIZE;
+        }
+    }
+    lock_release(&pmm_lock);
+    return 0;   /* out of memory */
+}
+
+void pmm_free(uint64_t phys) {
+    uint64_t frame = phys / PAGE_SIZE;
+    lock_acquire(&pmm_lock);
+    bool bad = phys == 0 || frame >= total_frames || !is_used(frame);
+    if (!bad) {
+        set_free(frame);
+        free_frames++;
+        if (frame < next_hint) next_hint = frame;
+    }
+    lock_release(&pmm_lock);
+    if (bad) kprintf("PMM: bad free of %p\n", (void *)phys);
+}
+```
+
+<CodeInfo>
+<What>
+Without the lock, two CPUs could both see the same frame free, both mark it used, and both get it: two programs sharing a page by accident. The bad-free message is printed after letting go of the lock, so `pmm_lock` is never held while waiting for `print_lock`.
+</What>
+</CodeInfo>
+
+## Starting programs safely: src/user.c
+
+In `user_run_program`, replace everything from the comment `/* Interrupts off, so the new thread...` to the end of the function:
+
+```c title="src/user.c (end of user_run_program)"
+    /* Paused, so it cannot start on another CPU before it knows its
+       address space. (Turning interrupts off here would only stop this CPU.) */
+    struct thread *t = thread_create_paused(name, user_thread_entry, (void *)entry);
+    if (t) {
+        t->address_space = space;
+        size_t length = strlen(args);
+        if (length > ARGS_MAX - 1) length = ARGS_MAX - 1;
+        memcpy(t->args, args, length);          /* thread_create zeroed the rest */
+        length = strlen(cwd);
+        if (length > PATH_MAX - 1) length = PATH_MAX - 1;
+        memcpy(t->cwd, cwd, length);
+        length = strlen(io->env);
+        if (length > ENV_MAX - 1) length = ENV_MAX - 1;
+        memcpy(t->env, io->env, length);
+        t->prints_for = io->prints_for;
+        t->input = input;
+        t->input_length = io->input_length;
+        t->keyboard_input = io->keyboard && input == NULL;
+        t->exit_code = io->exit_code;
+    }
+    if (t == NULL) {
+        kfree(input);
+        vmm_free_address_space(space);
+        return -1;
+    }
+    int id = t->id;             /* once it runs, it may end and be freed at any time */
+    if (syscall_open_standard(t)) thread_resume(t);
+    else thread_discard(t);     /* out of memory: the idle thread frees it all */
+    return id;
+}
+```
+
+<CodeInfo>
+<What>
+- The thread is created paused, so no CPU can run it while its fields are half filled in.
+- The id is read **before** `thread_resume`: from then on, the program may run, finish and be freed on another CPU at any moment.
+- If its standard files cannot be opened, `thread_discard` hands the thread to the idle thread to free, without it ever running.
+</What>
+</CodeInfo>
+
+## The shell: src/cmd_system.c
+
+`spawn` uses the id that `thread_create` now returns:
+
+```c title="src/cmd_system.c (cmd_spawn)"
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int id = thread_create("primes", count_primes, NULL);
+    if (id >= 0) kprintf("Started thread %d\n", id);
+    else shell_error("Out of memory\n");
+}
+```
+
+When Ctrl+C kills a program that is running on another CPU, it ends itself at its next interrupt, and could still write its exit code until then. So `run` waits for it to be gone. Replace the wait loop at the end of `run_program`:
+
+```c title="src/cmd_system.c (the wait loop in run_program)"
+    while (thread_exists(id)) {
+        if (keyboard_interrupted() && thread_kill(id)) {
+            kprintf_error("^C\n");
+            /* On another CPU it may still be running for a moment (until
+               its next interrupt), and it could still write exit_code:
+               wait until it is gone. */
+            while (thread_exists(id)) thread_sleep(10);
+            exit_code = 130;                     /* what Unix shells report for Ctrl+C */
+            while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
+            break;
+        }
+        thread_sleep(20);
+    }
+```
+
+## Something to watch: user/spin.c
+
+Create `user/spin.c`, a program that keeps one CPU busy until it is stopped:
+
+```c title="user/spin.c"
+#include "syscall.h"
+
+/* Use the CPU and never stop: something to kill with Ctrl+C or kill,
+   and to watch with cpus. Each copy keeps one CPU busy. */
+int main(void) {
+    print("Spinning: press Ctrl+C (or use kill) to stop me.\n");
+    volatile uint64_t count = 0;
+    for (;;) count++;
+}
+```
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> cpus
+  CPU 0  BSP  online     2% busy     656 interrupts     0 IPIs  running main
+  CPU 1  AP   online     0% busy     319 interrupts     0 IPIs  running idle
+  CPU 2  AP   online     0% busy     319 interrupts     0 IPIs  running idle
+  CPU 3  AP   online     0% busy     320 interrupts     0 IPIs  running idle
+root:/home> spawn; spawn; spawn; spawn
+Started thread 1
+Started thread 2
+Started thread 3
+Started thread 4
+
+[primes] 216816 primes below 3000000, took 1.14 s
+
+[primes] 216816 primes below 3000000, took 1.31 s
+
+[primes] 216816 primes below 3000000, took 1.57 s
+
+[primes] 216816 primes below 3000000, took 1.92 s
+root:/home> race
+Two threads are each adding 1 to a counter 20000000 times.
+
+[race] counter = 22867729, expected 40000000 (updates were lost!)
+root:/home> race lock
+Two threads are each adding 1 to a counter 20000000 times, with a lock.
+
+[race] counter = 40000000, expected 40000000 (correct)
+root:/home> start spin
+Started spin as thread 9
+Spinning: press Ctrl+C (or use kill) to stop me.
+root:/home> start spin
+Started spin as thread 10
+Spinning: press Ctrl+C (or use kill) to stop me.
+root:/home> ps
+   0  running on CPU 0     21 ticks  main
+   9  running on CPU 1    391 ticks  spin
+  10  running on CPU 2    187 ticks  spin
+root:/home> cpus
+  CPU 0  BSP  online    15% busy   12899 interrupts     0 IPIs  running main
+  CPU 1  AP   online    22% busy    6383 interrupts     4 IPIs  running spin
+  CPU 2  AP   online     8% busy    6382 interrupts     2 IPIs  running spin
+  CPU 3  AP   online     3% busy    6381 interrupts     1 IPIs  running idle
+root:/home> kill 9
+root:/home> kill 10
+root:/home> run spin
+Spinning: press Ctrl+C (or use kill) to stop me.
+^C
+root:/home> echo $?
+130
+root:/home> ps
+   0  running on CPU 0     42 ticks  main
+```
+
+The four prime counts ran **at the same time**, one per CPU, and each took 1.1 to 1.9 seconds. Change `-smp 4` to `-smp 1` in the `Makefile` and try again: the same kernel runs all four on one CPU, and each takes about 4.6 seconds. The race demo now loses almost half of its updates, because two CPUs really do read and write the counter at the same moment; with the lock, the count is exact. `kill` and Ctrl+C stop programs that are running on other CPUs.
+</Checkpoint>
+
+<Callout type="tip" title="Try it">
+Run `start spin` four times: all four CPUs show `running spin` and the shell still answers, because every CPU switches threads every 50 ms. Then `kill` them all.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **The kernel freezes as soon as a thread is created**: `sched_lock` was never released. `thread_entry` must start with `spin_unlock(&sched_lock)`, and every function that calls `schedule()` must release the lock afterwards.
+- **Random crashes, often a page fault in `switch_context` or a garbage RIP**: two CPUs ran one thread. Check that `schedule()` sets the old thread READY and switches while still holding the lock, and that nothing releases it in between.
+- **The shell sometimes stops reacting to keys until another key is pressed**: a lost wake-up. Check `wakeup_pending` in `thread_unblock` and `thread_block`.
+- **`run hello` sometimes crashes at once, in user mode at a strange address**: the thread ran before its address space was set. `user_run_program` must use `thread_create_paused` and call `thread_resume` last.
+- **A crash a moment after `kill` or Ctrl+C**: a running thread was freed. `thread_kill` must only set `kill_pending` for a RUNNING thread.
+- **Everything works with `-smp 1` but not `-smp 4`**: look for `interrupts_off()` protecting data that another CPU can reach. That is exactly the kind of bug this step is about.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+- **Per-CPU run queues** with load balancing, so CPUs do not all wait on one lock, and threads stay on the CPU whose caches hold their data (**cache affinity**).
+- **TLB shootdowns**: when a mapping is removed or changed, other CPUs may still have the old one cached in their TLB. The kernel sends them an IPI asking them to `invlpg` it. Our kernel never removes a kernel mapping, and a program's address space runs on one CPU at a time and is only freed after it ends, so it needs none yet.
+- **Interrupt routing** through the I/O APIC, so devices can interrupt any CPU, not only the BSP.
+- **Sleeping locks** (mutexes), which put a waiting thread to sleep instead of spinning, for things held a long time such as a disk read.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Turning interrupts off only protects data from the CPU that did it. Every piece of data that two CPUs can reach needs a real lock.
+- A shared scheduler needs one lock for its ring, held across the context switch and released by the thread that is switched to.
+- Each CPU has its own current thread, idle thread and time slice. Each CPU's own timer ends its time slices.
+- New SMP bugs have SMP fixes: a pending wake-up for lost wake-ups, paused threads for half-built threads, a pending kill for threads running elsewhere, and ids instead of pointers that may already be freed.
+- An IPI lets one CPU hand work to another that is idle.
+
+This is the end of the guide so far. Your kernel boots on all the CPUs of a PC, runs programs in their own address spaces on all of them at once, and keeps a real ext2 disk. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.
+</Summary>

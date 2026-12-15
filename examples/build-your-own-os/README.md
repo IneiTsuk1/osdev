@@ -41,6 +41,10 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-35` | Step 35: Edit text on the screen (extra: bigger tools) |
 | `step-36` | Step 36: Link files |
 | `step-37` | Step 37: Pack files with tar |
+| `step-38` | Step 38: Wake the other CPUs (advanced: use every CPU) |
+| `step-39` | Step 39: Give each CPU its own data |
+| `step-40` | Step 40: Give each CPU a timer |
+| `step-41` | Step 41: Schedule threads on every CPU |
 
 Step 1 only installs tools, so it has no folder.
 

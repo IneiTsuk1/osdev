@@ -1,0 +1,692 @@
+---
+title: "Step 40: Give each CPU a timer"
+description: "Every CPU has a timer of its own inside its local APIC. Measure its speed against the PIT, start it at 100 Hz on every CPU, and send inter-processor interrupts (IPIs) from one CPU to another with a new ipi command."
+type: guide
+difficulty: advanced
+category: smp
+order: 40
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - give-each-cpu-its-own-data
+related:
+  - apic
+  - timers
+  - interrupt-controllers
+  - multiprocessing
+sources:
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A – Chapter 11 (APIC)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – APIC Timer
+    url: https://wiki.osdev.org/APIC_Timer
+  - title: OSDev Wiki – APIC (Inter-Processor Interrupts)
+    url: https://wiki.osdev.org/APIC
+---
+
+<LearningObjectives title="In this step you will">
+- Learn why the PIT cannot drive a scheduler on every CPU, and what the **local APIC timer** is.
+- **Calibrate** the local APIC timer: count how far it gets in 100 ms of PIT time.
+- Start it in **periodic** mode at 100 Hz on every CPU, on a new vector, 48.
+- Send an **inter-processor interrupt** (IPI) from one CPU to another through the interrupt command register.
+- Handle **spurious** interrupts, and learn which interrupts need an end-of-interrupt (EOI).
+- Move the local APIC code into a driver of its own, `lapic.c`.
+</LearningObjectives>
+
+## One timer is not enough
+
+Since step 12 the PIT has raised IRQ 0 a hundred times a second. In step 11 we wired the PIC to the BSP's local APIC (its LINT0 pin) and nowhere else, so **only the BSP** hears the PIT and the keyboard. That is how we want it for the keyboard: one CPU should read each key. But in step 41 every CPU will run threads, and every CPU needs its own clock tick to know when the running thread's time slice is over.
+
+Every local APIC contains a **timer** for this. It counts down from a number we choose, raises an interrupt **on its own CPU only** when it reaches zero, and in **periodic** mode reloads and repeats, like the PIT. It is programmed through three registers:
+
+| Register | Offset | What it does |
+| --- | --- | --- |
+| Divide configuration | `0x3E0` | Slows the timer's clock: `0x3` divides it by 16 |
+| LVT timer | `0x320` | The vector to raise, bit 16 to mask it, bit 17 for periodic mode |
+| Initial count | `0x380` | Where to count down from. Writing it starts the timer |
+| Current count | `0x390` | Where the countdown is now (read only) |
+
+The catch: the timer counts at the speed of the CPU's **bus clock**, which differs from machine to machine, and nothing tells us what it is. So we **measure** it, using a clock whose speed we do know: the PIT.
+
+<Diagram
+  caption="Calibrating: let the local APIC timer run for 10 PIT ticks, and see how far it counted"
+  chart={`sequenceDiagram
+  participant BSP
+  participant PIT as PIT (100 Hz)
+  participant T as local APIC timer
+  BSP->>PIT: wait for the next tick
+  BSP->>T: initial count = 0xFFFFFFFF (masked: no interrupt)
+  PIT-->>BSP: 10 ticks = 100 ms
+  BSP->>T: read current count
+  Note over BSP: counted = 0xFFFFFFFF - current<br/>per 10 ms = counted / 10
+  BSP->>T: periodic, vector 48, initial = per 10 ms`}
+/>
+
+All CPUs share one bus clock, so the BSP measures once and every AP uses the same number.
+
+<LearnMore slugs={['apic', 'timers']} />
+
+## CPUs interrupting each other
+
+A local APIC can also **send** an interrupt to another CPU: an **inter-processor interrupt**, or IPI. Limine used INIT and STARTUP IPIs to start the APs. Kernels use ordinary "fixed" IPIs for messages such as "there is a thread ready for you, wake up" (step 41), "stop, the system is shutting down", or "flush that page from your TLB".
+
+An IPI is sent through the two halves of the **interrupt command register** (ICR):
+
+1. Write the destination CPU's local APIC ID into bits 24-31 of the **high** half (`0x310`).
+2. Write the vector, the delivery mode (0 = fixed) and bit 14 (**assert**) into the **low** half (`0x300`). Writing the low half sends it.
+3. Bit 12 of the low half (**delivery status**) stays 1 while the IPI is still being sent. Wait for it to clear before sending the next one.
+
+## Which interrupts need an EOI?
+
+The local APIC remembers which interrupt each CPU is handling, and will not send another of the same or lower priority until it gets an **end of interrupt** (EOI): a write of 0 to its register at `0x0B0`. So the timer and IPI handlers must send one. A **spurious** interrupt is different: the APIC sends it when an interrupt was withdrawn at the last moment, and it is not marked as being handled. Its handler must **not** send an EOI. The spurious vector is set in the **spurious interrupt vector register** (`0x0F0`), whose bit 8 also switches the APIC on. We use vector 255.
+
+Our new vectors:
+
+| Vector | Source |
+| --- | --- |
+| 32-47 | The PIC (IRQ 0-15), on the BSP only |
+| **48** | Each CPU's local APIC timer |
+| **49** | IPIs |
+| **255** | Spurious interrupts |
+
+## The local APIC driver: src/lapic.h
+
+Create `lapic.h`:
+
+```c title="src/lapic.h"
+#pragma once
+#include <stdint.h>
+
+/* Interrupt vectors that come from the local APIC, not the PIC. */
+#define LAPIC_TIMER_VECTOR 48     /* each CPU's own timer                    */
+#define IPI_VECTOR         49     /* "a message from another CPU"            */
+#define SPURIOUS_VECTOR    255    /* a cancelled interrupt: ignore it        */
+
+/* Map the local APIC and let PIC interrupts through on this CPU (the BSP). */
+void lapic_init_bsp(void);
+
+/* Switch on the local APIC of the CPU running this. */
+void lapic_enable(void);
+
+/* Tell this CPU's local APIC that we have handled its interrupt. */
+void lapic_eoi(void);
+
+/* Measure the local APIC timer against the PIT (BSP, interrupts on),
+   then start it on this CPU. */
+void lapic_timer_init(void);
+
+/* Start this CPU's local APIC timer at 100 Hz (after lapic_timer_init). */
+void lapic_timer_start(void);
+
+/* Called for LAPIC_TIMER_VECTOR. */
+void lapic_timer_tick(void);
+
+/* Send interrupt `vector` to the CPU whose local APIC ID is `lapic_id`. */
+void lapic_send_ipi(uint32_t lapic_id, uint8_t vector);
+
+/* Called for IPI_VECTOR. */
+void ipi_received(void);
+```
+
+<CodeInfo>
+<What>
+- The three new vectors, named so `idt.c` can use them.
+- `lapic_init_bsp` maps the local APIC and lets PIC interrupts in, as `irq.c` did since step 11.
+- `lapic_enable`, `lapic_eoi`, the timer functions and `lapic_send_ipi` work on **the CPU that calls them**: every CPU sees its own local APIC at the same address.
+</What>
+</CodeInfo>
+
+## src/lapic.c
+
+Create `lapic.c`:
+
+```c title="src/lapic.c"
+#include "lapic.h"
+#include "memory.h"
+#include "vmm.h"
+#include "cpu.h"
+#include "timer.h"
+#include "print.h"
+
+/* Local APIC registers: offsets from its base address. Each is 32 bits,
+   on a 16-byte boundary. Every CPU sees ITS OWN local APIC at the same address. */
+#define LAPIC_ID            0x020
+#define LAPIC_EOI           0x0B0   /* write 0: "end of interrupt"            */
+#define LAPIC_SPURIOUS      0x0F0   /* spurious vector + the APIC on/off bit  */
+#define LAPIC_ICR_LOW       0x300   /* interrupt command: what to send ...    */
+#define LAPIC_ICR_HIGH      0x310   /* ... and to whom                        */
+#define LAPIC_LVT_TIMER     0x320   /* the timer's vector and mode            */
+#define LAPIC_LVT_LINT0     0x350   /* the LINT0 pin, where the PIC is wired  */
+#define LAPIC_TIMER_INITIAL 0x380   /* the timer counts down from this ...    */
+#define LAPIC_TIMER_CURRENT 0x390   /* ... and this is where it is now        */
+#define LAPIC_TIMER_DIVIDE  0x3E0   /* how much to slow the timer's clock     */
+
+#define LVT_MASKED       (1u << 16)
+#define TIMER_PERIODIC   (1u << 17)  /* reload and repeat, like the PIT      */
+#define TIMER_DIVIDE_16  0x3
+#define ICR_PENDING      (1u << 12)  /* "still being sent"                   */
+#define ICR_ASSERT       (1u << 14)  /* level "assert": needed for fixed IPIs */
+
+static volatile uint32_t *lapic;
+static uint32_t counts_per_tick;     /* timer counts in 10 ms (one 100 Hz tick) */
+
+static uint32_t lapic_read(uint32_t reg) {
+    return lapic[reg / 4];
+}
+
+static void lapic_write(uint32_t reg, uint32_t value) {
+    lapic[reg / 4] = value;
+}
+
+static uint64_t read_msr(uint32_t msr) {
+    uint32_t low, high;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+void lapic_init_bsp(void) {
+    uint64_t lapic_phys = read_msr(0x1B) & 0xFFFFF000;   /* IA32_APIC_BASE */
+    uint64_t lapic_virt = lapic_phys + hhdm_offset;
+    vmm_map(lapic_virt, lapic_phys, PTE_WRITABLE | PTE_NO_CACHE | PTE_NO_EXECUTE);
+    lapic = (volatile uint32_t *)lapic_virt;
+
+    lapic_enable();
+    /* Limine masks LINT0, which is where the PIC is wired on PCs. Set it
+       to "ExtINT" so PIC interrupts get through. Only on the BSP: the
+       keyboard and the PIT should interrupt one CPU, not all of them. */
+    lapic_write(LAPIC_LVT_LINT0, 0x700);   /* delivery mode ExtINT, not masked */
+}
+
+void lapic_enable(void) {
+    /* Bit 8 switches the APIC on; the low byte is the vector it uses for a
+       spurious interrupt (one that was cancelled before it was delivered). */
+    lapic_write(LAPIC_SPURIOUS, 0x100 | SPURIOUS_VECTOR);
+}
+
+void lapic_eoi(void) {
+    lapic_write(LAPIC_EOI, 0);
+}
+
+void lapic_timer_init(void) {
+    /* The timer runs at the CPU's bus clock, which differs between machines.
+       Count how far it gets in 100 ms of PIT time, then divide. */
+    lapic_write(LAPIC_TIMER_DIVIDE, TIMER_DIVIDE_16);
+    lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);            /* count, but no interrupt */
+
+    uint64_t start = timer_ticks();
+    while (timer_ticks() == start) __asm__ volatile ("hlt");   /* line up with a tick */
+    lapic_write(LAPIC_TIMER_INITIAL, 0xFFFFFFFF);
+    start = timer_ticks();
+    while (timer_ticks() < start + 10) __asm__ volatile ("hlt");  /* 10 ticks = 100 ms */
+    uint32_t left = lapic_read(LAPIC_TIMER_CURRENT);
+    lapic_write(LAPIC_TIMER_INITIAL, 0);                 /* stop it */
+
+    counts_per_tick = (0xFFFFFFFF - left) / 10;
+    kprintf("Local APIC timer: %u counts per 10 ms\n", counts_per_tick);
+    lapic_timer_start();
+}
+
+void lapic_timer_start(void) {
+    lapic_write(LAPIC_TIMER_DIVIDE, TIMER_DIVIDE_16);
+    lapic_write(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | TIMER_PERIODIC);
+    lapic_write(LAPIC_TIMER_INITIAL, counts_per_tick);   /* writing this starts it */
+}
+
+void lapic_timer_tick(void) {
+    cpu_current()->timer_ticks++;
+    lapic_eoi();
+}
+
+void lapic_send_ipi(uint32_t lapic_id, uint8_t vector) {
+    /* Wait for the last IPI from this CPU to go out. */
+    while (lapic_read(LAPIC_ICR_LOW) & ICR_PENDING) __asm__ volatile ("pause");
+    lapic_write(LAPIC_ICR_HIGH, lapic_id << 24);         /* destination: bits 24-31 */
+    lapic_write(LAPIC_ICR_LOW, vector | ICR_ASSERT);     /* writing the low half sends it */
+}
+
+void ipi_received(void) {
+    struct cpu *c = cpu_current();
+    c->ipis++;
+    kprintf("CPU %d: got an IPI\n", c->index);
+    lapic_eoi();
+}
+```
+
+<ExampleFile path="step-40/src/lapic.c" />
+
+<CodeInfo>
+<What>
+- **`lapic_read` and `lapic_write`** access a register as a 32-bit value. The registers are 16 bytes apart, so `lapic[reg / 4]` with a `uint32_t` pointer reaches them.
+- **`lapic_init_bsp`** is the code from `irq.c`'s old `lapic_pass_through_pic`: map the page (uncached, it is device memory), then set LINT0 to ExtINT. It also calls `lapic_enable`.
+- **`lapic_enable`** sets bit 8 of the spurious register (APIC on) and the spurious vector, 255.
+- **`lapic_timer_init`** first waits for a PIT tick to start, so the 10 ticks we measure are 10 whole ticks. It counts with the timer **masked** (bit 16), so the measuring raises no interrupt. Then it stops the timer, works out `counts_per_tick` and starts it for real.
+- **`lapic_timer_start`** sets divide-by-16, periodic mode on vector 48, and the count for 10 ms. The APs call it too.
+- **`lapic_timer_tick`** counts the tick in this CPU's `struct cpu`, then sends the EOI.
+- **`lapic_send_ipi`** waits for the last IPI to leave, then writes the two halves of the ICR.
+- **`ipi_received`** counts the IPI, prints a message so you can see it arrive, and sends the EOI.
+</What>
+<Why>
+- **Why divide by 16?** Without it the 32-bit counter runs faster and a long period might not fit. QEMU shows about 625,000 counts per 10 ms with divide-by-16. Real CPUs differ, which is why we measure.
+- **Why can an IPI handler print safely?** `kprintf` takes `print_lock`, which switches interrupts off while held. So the CPU holding it is never interrupted by a handler that wants it again, and another CPU simply waits.
+</Why>
+</CodeInfo>
+
+## src/irq.c
+
+The local APIC code moves out of `irq.c`. Replace `irq.c`:
+
+```c title="src/irq.c"
+#include "irq.h"
+#include "io.h"
+#include "lapic.h"
+#include "print.h"
+
+/* The two 8259 PICs: a "master" for IRQ 0-7 and a "slave" for IRQ 8-15,
+   chained to the master's IRQ 2. Each has a command and a data port. */
+#define PIC1_COMMAND 0x20
+#define PIC1_DATA    0x21
+#define PIC2_COMMAND 0xA0
+#define PIC2_DATA    0xA1
+#define PIC_EOI      0x20    /* "end of interrupt" command */
+#define PIC_READ_ISR 0x0B    /* ask which IRQ is being serviced */
+
+#define IRQ_BASE_VECTOR 32   /* IRQ 0 becomes vector 32, IRQ 15 vector 47 */
+
+static irq_handler handlers[16];
+
+/* Old hardware needs a moment between PIC commands; writing to port 0x80
+   (an unused port) is the traditional way to wait a little. */
+static void io_wait(void) {
+    outb(0x80, 0);
+}
+
+static void pic_remap(void) {
+    /* ICW1: start the setup sequence; an ICW4 will follow. */
+    outb(PIC1_COMMAND, 0x11); io_wait();
+    outb(PIC2_COMMAND, 0x11); io_wait();
+    /* ICW2: the first vector each PIC uses. */
+    outb(PIC1_DATA, IRQ_BASE_VECTOR);     io_wait();
+    outb(PIC2_DATA, IRQ_BASE_VECTOR + 8); io_wait();
+    /* ICW3: the slave is connected to the master's IRQ 2. */
+    outb(PIC1_DATA, 0x04); io_wait();     /* master: "slave on line 2" (bit 2) */
+    outb(PIC2_DATA, 0x02); io_wait();     /* slave: "my number is 2"          */
+    /* ICW4: 8086 mode. */
+    outb(PIC1_DATA, 0x01); io_wait();
+    outb(PIC2_DATA, 0x01); io_wait();
+    /* Mask every IRQ except line 2, which the slave needs to reach the CPU. */
+    outb(PIC1_DATA, 0xFB);
+    outb(PIC2_DATA, 0xFF);
+}
+
+void irq_init(void) {
+    pic_remap();
+    lapic_init_bsp();          /* lapic.c: lets PIC interrupts through */
+}
+
+void irq_register(uint8_t irq, irq_handler handler) {
+    handlers[irq] = handler;
+    if (irq < 8) {
+        outb(PIC1_DATA, inb(PIC1_DATA) & ~(1 << irq));
+    } else {
+        outb(PIC2_DATA, inb(PIC2_DATA) & ~(1 << (irq - 8)));
+    }
+}
+
+/* Is the PIC really servicing this IRQ? (bit set in its In-Service Register) */
+static int in_service(uint16_t command_port, uint8_t line) {
+    outb(command_port, PIC_READ_ISR);
+    return inb(command_port) & (1 << line);
+}
+
+void irq_dispatch(uint8_t irq) {
+    /* IRQ 7 and 15 can be "spurious": electrical noise that the PIC reports
+       but did not really raise. Ignore them, and don't send an EOI for them
+       (except to the master for a spurious 15, which it did see on line 2). */
+    if (irq == 7 && !in_service(PIC1_COMMAND, 7)) return;
+    if (irq == 15 && !in_service(PIC2_COMMAND, 7)) {
+        outb(PIC1_COMMAND, PIC_EOI);
+        return;
+    }
+
+    if (handlers[irq]) handlers[irq]();
+
+    /* Tell the PIC(s) we are done, so they can send the next interrupt. */
+    if (irq >= 8) outb(PIC2_COMMAND, PIC_EOI);
+    outb(PIC1_COMMAND, PIC_EOI);
+}
+```
+
+<ExampleFile path="step-40/src/irq.c" />
+
+<CodeInfo>
+<What>
+- `read_msr` and `lapic_pass_through_pic` are gone, and so are the `memory.h` and `vmm.h` includes they needed.
+- `irq_init` calls `lapic_init_bsp()` instead.
+- The PIC code itself does not change.
+</What>
+</CodeInfo>
+
+## Three new stubs: src/interrupts.asm
+
+After the `%rep` block that makes stubs 32-47, and before the system call stub, add:
+
+```nasm title="src/interrupts.asm (before stub_128)"
+; Vectors 48, 49 and 255 come from the local APIC (lapic.h): its timer,
+; IPIs from other CPUs, and spurious interrupts.
+global stub_48, stub_49, stub_255
+STUB_NO_ERROR 48
+STUB_NO_ERROR 49
+STUB_NO_ERROR 255
+```
+
+<CodeInfo>
+<What>
+Three more entry points made by the `STUB_NO_ERROR` macro: none of these vectors pushes an error code. They go through `common_stub` like every other interrupt, so `swapgs` and the register saving all work.
+</What>
+</CodeInfo>
+
+## The new vectors: src/idt.c
+
+Include the header after `#include "cpu.h"`:
+
+```c title="src/idt.c (includes)"
+#include "lapic.h"
+```
+
+Below `extern char stub_128[];`, declare the new stubs:
+
+```c title="src/idt.c (after stub_128)"
+extern char stub_48[], stub_49[], stub_255[];   /* from the local APIC */
+```
+
+In `idt_init`, before the system call entry, add them to the table:
+
+```c title="src/idt.c (in idt_init)"
+    idt_set(LAPIC_TIMER_VECTOR, (uint64_t)stub_48, 0, INTERRUPT_GATE);
+    idt_set(IPI_VECTOR, (uint64_t)stub_49, 0, INTERRUPT_GATE);
+    idt_set(SPURIOUS_VECTOR, (uint64_t)stub_255, 0, INTERRUPT_GATE);
+```
+
+And in `interrupt_dispatch`, after the block for vectors 32-47, handle them:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    /* The local APIC's own interrupts (step 40). A spurious interrupt must
+       NOT get an EOI: the APIC did not count it as in service. */
+    if (frame->vector == LAPIC_TIMER_VECTOR) {
+        lapic_timer_tick();
+        return;
+    }
+    if (frame->vector == IPI_VECTOR) {
+        ipi_received();
+        return;
+    }
+    if (frame->vector == SPURIOUS_VECTOR) return;
+```
+
+<CodeInfo>
+<What>
+- The timer and IPI handlers send their own EOI (in `lapic.c`). The spurious vector does nothing at all.
+- Step 41 will add `thread_preempt()` after the timer, so it can end time slices.
+</What>
+</CodeInfo>
+
+## Starting the timers: src/cpu.c and src/main.c
+
+Replace `cpu.c`:
+
+```c title="src/cpu.c"
+#include <stddef.h>
+#include "cpu.h"
+#include "limine.h"
+#include "print.h"
+#include "heap.h"
+#include "vmm.h"
+#include "idt.h"
+#include "timer.h"
+#include "lapic.h"
+
+struct cpu cpus[MAX_CPUS];
+int cpu_count;
+
+/* smp.asm loads cpu->stack_top from offset 8. */
+_Static_assert(offsetof(struct cpu, stack_top) == 8, "smp.asm expects stack_top at offset 8");
+
+/* Ask Limine to start the other CPUs and park them, waiting for us. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request = {
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0,
+    .flags = 0,                 /* xAPIC mode: no x2APIC */
+};
+
+/* The kernel's page tables, for smp.asm: an AP starts on Limine's. */
+uint64_t kernel_cr3;
+
+/* In smp.asm. */
+void ap_entry(struct limine_mp_info *info);
+
+/* The local APIC ID of the CPU running this, from the CPUID instruction
+   (leaf 1, bits 24-31 of EBX). */
+static uint32_t lapic_id_now(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    return ebx >> 24;
+}
+
+void cpu_init_bsp(void) {
+    struct cpu *c = &cpus[0];
+    c->self = c;
+    c->index = 0;
+    c->lapic_id = lapic_id_now();
+    c->online = true;
+    cpu_count = 1;
+    cpu_set_gs(c);
+}
+
+#define MSR_GS_BASE        0xC0000101   /* the GS base the CPU uses now          */
+#define MSR_KERNEL_GS_BASE 0xC0000102   /* the other one: swapgs exchanges them  */
+
+static void write_msr(uint32_t msr, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
+}
+
+void cpu_set_gs(struct cpu *cpu) {
+    /* In the kernel, GS points at this CPU's struct cpu. The value user
+       programs get starts as 0; swapgs swaps the two on every entry to and
+       exit from the kernel. */
+    write_msr(MSR_GS_BASE, (uint64_t)cpu);
+    write_msr(MSR_KERNEL_GS_BASE, 0);
+}
+
+/* Where an AP arrives, on its own stack and our page tables (smp.asm). */
+void ap_main(struct cpu *c) {
+    gdt_load(c);
+    cpu_set_gs(c);              /* after gdt_load, which loads a 0 selector into GS */
+    idt_load();
+    lapic_enable();
+    lapic_timer_start();        /* its own timer, 100 times a second */
+    __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);
+    kprintf("CPU %d: online, local APIC ID %u\n", c->index, c->lapic_id);
+    /* Nothing to run yet: sleep, but wake for interrupts (timer, IPIs). */
+    for (;;) __asm__ volatile ("sti; hlt");
+}
+
+static int cpus_online(void) {
+    int n = 0;
+    for (int i = 0; i < cpu_count; i++) {
+        if (__atomic_load_n(&cpus[i].online, __ATOMIC_ACQUIRE)) n++;
+    }
+    return n;
+}
+
+void smp_init(void) {
+    struct limine_mp_response *r = mp_request.response;
+    if (r == NULL) {
+        kprintf("SMP: the bootloader started no other CPUs.\n");
+        return;
+    }
+    kprintf("SMP: %lu CPUs, the BSP has local APIC ID %u\n", r->cpu_count, r->bsp_lapic_id);
+    kernel_cr3 = vmm_kernel_space();
+
+    for (uint64_t i = 0; i < r->cpu_count; i++) {
+        struct limine_mp_info *info = r->cpus[i];
+        if (info->lapic_id == r->bsp_lapic_id) continue;      /* that is us */
+        if (cpu_count == MAX_CPUS) break;
+        void *stack = kmalloc(CPU_STACK_SIZE);
+        if (stack == NULL) break;
+
+        struct cpu *c = &cpus[cpu_count];
+        c->self = c;
+        c->index = cpu_count;
+        c->lapic_id = info->lapic_id;
+        c->stack_top = (uint64_t)stack + CPU_STACK_SIZE;
+        cpu_count++;
+
+        /* Everything the AP needs must be written before it is released:
+           the "release" store makes sure it sees all of it. */
+        info->extra_argument = (uint64_t)c;
+        __atomic_store_n((uint64_t *)&info->goto_address, (uint64_t)ap_entry, __ATOMIC_RELEASE);
+    }
+
+    /* Wait up to a second for them all to say hello. */
+    uint64_t give_up = timer_ticks() + 100;
+    while (cpus_online() < cpu_count && timer_ticks() < give_up) {
+        __asm__ volatile ("hlt");
+    }
+    kprintf("SMP: %d of %d CPUs online\n", cpus_online(), cpu_count);
+}
+
+void cpu_list(void) {
+    for (int i = 0; i < cpu_count; i++) {
+        kprintf("  CPU %d  APIC %2u  %s  %s  %6lu interrupts  %6lu timer  %2lu IPIs%s\n",
+                i, cpus[i].lapic_id, i == 0 ? "BSP" : "AP ",
+                cpus[i].online ? "online " : "offline", cpus[i].interrupts,
+                cpus[i].timer_ticks, cpus[i].ipis, &cpus[i] == cpu_current() ? "  <-" : "");
+    }
+}
+```
+
+<ExampleFile path="step-40/src/cpu.c" />
+
+<CodeInfo>
+<What>
+- `ap_main` now switches on its local APIC and starts its timer. Then, instead of `cli; hlt` forever, it sleeps with interrupts **on**: `sti; hlt` wakes for each timer tick or IPI, handles it, and sleeps again.
+- `cpu_list` shows each CPU's timer ticks and IPIs. The line is shortened to fit in 80 columns, and `<-` marks the CPU running the command.
+</What>
+</CodeInfo>
+
+Add the two new fields to `struct cpu` in `cpu.h`, after `interrupts`:
+
+```c title="src/cpu.h (in struct cpu)"
+    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 40)      */
+    uint64_t ipis;              /* IPIs it has received (step 40)              */
+```
+
+In `main.c`, include the header after `#include "cpu.h"`:
+
+```c title="src/main.c (includes)"
+#include "lapic.h"
+```
+
+And start the BSP's own timer right after the PIT, while interrupts are on:
+
+```c title="src/main.c (in kmain)"
+    kprintf("Timer started at 100 Hz.\n");
+    lapic_timer_init();                     /* this CPU's own timer, measured against the PIT */
+```
+
+## The ipi command: src/cmd_system.c
+
+Include the header after `#include "cpu.h"`:
+
+```c title="src/cmd_system.c (includes)"
+#include "lapic.h"
+```
+
+Add the command before `cmd_reboot`:
+
+```c title="src/cmd_system.c (before cmd_reboot)"
+static void cmd_ipi(int argc, char **argv) {
+    uint32_t n;
+    if (argc != 2 || !parse_number(argv[1], &n)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if ((int)n >= cpu_count || !cpus[n].online) {
+        shell_error("ipi: there is no CPU %u running\n", n);
+        return;
+    }
+    kprintf("CPU %d: sending an IPI to CPU %u\n", cpu_current()->index, n);
+    lapic_send_ipi(cpus[n].lapic_id, IPI_VECTOR);
+    timer_sleep(20);            /* give its message time to appear first */
+}
+```
+
+And its row in the table, before `reboot`:
+
+```c title="src/cmd_system.c (command table)"
+    { "ipi",    "ipi N",             "interrupt CPU N from this one",            NEEDS_NOTHING, cmd_ipi },
+```
+
+<CodeInfo>
+<What>
+- `ipi N` checks that CPU `N` exists and is online, then sends it vector 49.
+- It waits 20 ms afterwards, so the other CPU's message appears before the next prompt.
+</What>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+Timer started at 100 Hz.
+Local APIC timer: 624531 counts per 10 ms
+Keyboard ready.
+SMP: 4 CPUs, the BSP has local APIC ID 0
+CPU 1: online, local APIC ID 1
+CPU 3: online, local APIC ID 3
+CPU 2: online, local APIC ID 2
+SMP: 4 of 4 CPUs online
+...
+root:/home> cpus
+  CPU 0  APIC  0  BSP  online      666 interrupts     323 timer   0 IPIs  <-
+  CPU 1  APIC  1  AP   online      323 interrupts     323 timer   0 IPIs
+  CPU 2  APIC  2  AP   online      324 interrupts     324 timer   0 IPIs
+  CPU 3  APIC  3  AP   online      324 interrupts     324 timer   0 IPIs
+root:/home> ipi 2
+CPU 0: sending an IPI to CPU 2
+CPU 2: got an IPI
+root:/home> ipi 3
+CPU 0: sending an IPI to CPU 3
+CPU 3: got an IPI
+root:/home> ipi 9
+ipi: there is no CPU 9 running
+root:/home> cpus
+  CPU 0  APIC  0  BSP  online     1723 interrupts     829 timer   0 IPIs  <-
+  CPU 1  APIC  1  AP   online      829 interrupts     829 timer   0 IPIs
+  CPU 2  APIC  2  AP   online      830 interrupts     829 timer   1 IPIs
+  CPU 3  APIC  3  AP   online      831 interrupts     830 timer   1 IPIs
+```
+
+Every CPU's timer ticks at the same rate, which shows the calibration worked: 829 ticks in about 8.3 seconds. The BSP has about twice as many interrupts as the others, because it also gets the PIT's 100 a second. The count per 10 ms will be different on your machine.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **`Local APIC timer: 0 counts per 10 ms`, or the boot stops there**: interrupts must be on (`sti`) before `lapic_timer_init`, or the PIT never ticks and the wait never ends.
+- **The APs show 0 timer ticks**: `ap_main` must call `lapic_enable` and `lapic_timer_start`, and sleep with `sti; hlt`, not `cli; hlt`.
+- **Each CPU gets one timer tick and then no more**: the EOI is missing. The APIC waits for it before sending the next timer interrupt.
+- **`ipi 2` prints nothing from CPU 2**: check the destination goes in bits 24-31 of the **high** half, and that the high half is written first.
+- **A "Segment not present" or "General protection fault" panic now and then**: an interrupt arrived on a vector with no IDT entry. Check that 48, 49 and 255 are all set in `idt_init`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The PIT and keyboard reach only the BSP. Each CPU has a timer of its own in its local APIC, which interrupts only that CPU.
+- The local APIC timer runs at the bus clock, so we measure it once against the PIT, then use periodic mode with that count on every CPU.
+- An IPI is sent by writing the destination to the ICR's high half, then the vector to its low half.
+- The timer and IPIs need an EOI; spurious interrupts must not get one.
+
+**Next:** [Step 41: Schedule threads on every CPU](/build/schedule-on-every-cpu) turns the four sleeping CPUs into four workers, with one scheduler they share safely.
+</Summary>

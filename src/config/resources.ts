@@ -336,6 +336,19 @@ export const furtherReading: Record<string, Reading[]> = {
   'pack-files-with-tar': [
     { book: 'ostep', parts: ['Interlude: Files and Directories'] },
   ],
+  'wake-the-other-cpus': [
+    { book: 'ostep', parts: ['10.1 Background: Multiprocessor Architecture'] },
+    { book: 'osc', parts: ['1.3 Computer-System Architecture (multiprocessor systems)'] },
+    { book: 'stallings', parts: ['4.3 Multicore and Multithreading'] },
+  ],
+  'give-each-cpu-its-own-data': [
+    { book: 'ostep', parts: ['29.1 Concurrent Counters (per-CPU counters)'] },
+  ],
+  'schedule-on-every-cpu': [
+    { book: 'ostep', parts: ['10 Multiprocessor Scheduling (Advanced): 10.2 to 10.5', '28.7 Building A Working Spin Lock'] },
+    { book: 'osc', parts: ['5.5 Multiple-Processor Scheduling', '6.4 Synchronization Hardware'] },
+    { book: 'stallings', parts: ['10.1 Multiprocessor Scheduling', '5.2 Mutual Exclusion: Hardware Support'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

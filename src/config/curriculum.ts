@@ -95,6 +95,8 @@ export interface BuildPart {
   result: string
   /** An optional add-on, listed under "Extra features" after the main parts. */
   extra?: boolean
+  /** A harder topic, listed under "Advanced" after the extra features. */
+  advanced?: boolean
 }
 
 /** Parts of the "Build your own OS" guide. A build step's `category` must be one of these ids. */
@@ -168,10 +170,37 @@ export const buildParts: BuildPart[] = [
     result: 'You can edit files on screen, link files with ln and ln -s, and pack and unpack directory trees with tar.',
     extra: true,
   },
+  {
+    id: 'smp',
+    title: 'Use every CPU',
+    summary: 'Wake the other processors, give each its own data and timer, let them interrupt each other, and schedule threads on all of them at once with real locks.',
+    result: 'Your kernel runs threads and programs on every CPU at the same time: four jobs finish in the time one used to take.',
+    advanced: true,
+  },
 ]
 
-/** "Part 3" for a main part, "Extra 1" for an extra one. */
+/** Which list on the build page a part belongs to. */
+export type BuildPartGroup = 'main' | 'extra' | 'advanced'
+
+export function buildPartGroup(part: BuildPart): BuildPartGroup {
+  if (part.advanced) return 'advanced'
+  return part.extra ? 'extra' : 'main'
+}
+
+const groupWord: Record<BuildPartGroup, string> = { main: 'Part', extra: 'Extra', advanced: 'Advanced' }
+const groupBadge: Record<BuildPartGroup, string> = { main: '', extra: 'E', advanced: 'A' }
+
+function numberInGroup(part: BuildPart): number {
+  const group = buildPartGroup(part)
+  return buildParts.filter((p) => buildPartGroup(p) === group).indexOf(part) + 1
+}
+
+/** "Part 3" for a main part, "Extra 1" for an extra one, "Advanced 1" for an advanced one. */
 export function buildPartLabel(part: BuildPart): string {
-  const same = buildParts.filter((p) => !!p.extra === !!part.extra)
-  return `${part.extra ? 'Extra' : 'Part'} ${same.indexOf(part) + 1}`
+  return `${groupWord[buildPartGroup(part)]} ${numberInGroup(part)}`
+}
+
+/** The short badge on the build page: "3", "E1" or "A1". */
+export function buildPartBadge(part: BuildPart): string {
+  return `${groupBadge[buildPartGroup(part)]}${numberInGroup(part)}`
 }

@@ -1,7 +1,7 @@
 import { ArrowRight, BookOpen, CheckCircle2, Clock, Code2, Flag, Info } from 'lucide-react'
 import { Link } from 'react-router'
 import { useProgress } from '@/app/providers/ProgressProvider'
-import { buildPartLabel, buildParts, type BuildPart } from '@/config/curriculum'
+import { buildPartBadge, buildPartGroup, buildParts, type BuildPart } from '@/config/curriculum'
 import { site } from '@/config/site'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { buildSteps, hrefFor, stepsInPart } from '@/lib/content'
@@ -63,7 +63,7 @@ export default function BuildPage() {
       </p>
 
       <ol className="mt-10 space-y-6">
-        {buildParts.filter((p) => !p.extra).map((part) => (
+        {buildParts.filter((p) => buildPartGroup(p) === 'main').map((part) => (
           <PartCard key={part.id} part={part} completed={completed} />
         ))}
       </ol>
@@ -73,7 +73,17 @@ export default function BuildPage() {
         Optional add-ons for when the main parts are done. They build on the code from the last main step, and you can stop after any of them.
       </p>
       <ol className="mt-6 space-y-6">
-        {buildParts.filter((p) => p.extra).map((part) => (
+        {buildParts.filter((p) => buildPartGroup(p) === 'extra').map((part) => (
+          <PartCard key={part.id} part={part} completed={completed} />
+        ))}
+      </ol>
+
+      <h2 className="mt-14 text-2xl font-semibold tracking-tight">Advanced</h2>
+      <p className="mt-2 max-w-2xl text-muted">
+        Harder topics that change how the kernel works inside. They build on the code from step 37, so do the extra features first.
+      </p>
+      <ol className="mt-6 space-y-6">
+        {buildParts.filter((p) => buildPartGroup(p) === 'advanced').map((part) => (
           <PartCard key={part.id} part={part} completed={completed} />
         ))}
       </ol>
@@ -84,12 +94,11 @@ export default function BuildPage() {
 /** One part of the guide, with its steps and a tick for each one done. */
 function PartCard({ part, completed }: { part: BuildPart; completed: string[] }) {
   const steps = stepsInPart(part.id)
-  const Heading = part.extra ? 'h3' : 'h2'       // extras sit under their own h2
-  const number = buildPartLabel(part).split(' ')[1]
+  const Heading = buildPartGroup(part) === 'main' ? 'h2' : 'h3'   // extras and advanced parts sit under their own h2
   return (
     <li id={part.id} className="rounded-xl border border-line p-5">
       <div className="flex flex-wrap items-center gap-3">
-        <span className="grid size-8 place-items-center rounded-full bg-accent-soft text-sm font-semibold text-accent">{part.extra ? `E${number}` : number}</span>
+        <span className="grid size-8 place-items-center rounded-full bg-accent-soft text-sm font-semibold text-accent">{buildPartBadge(part)}</span>
         <Heading className="text-xl font-semibold">{part.title}</Heading>
       </div>
       <p className="mt-2 text-muted">{part.summary}</p>

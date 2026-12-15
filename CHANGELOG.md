@@ -14,6 +14,17 @@ The reference library now covers every category, with 21 new pages checked again
 - Lessons list the matching reference pages under Related, and each reference page links back to its lessons and build steps
 - The Assembly and Drivers categories are renamed "Assembly and binaries" and "Drivers and firmware"
 
+## 0.12.0
+
+Build your own OS: a new "Advanced" area after the extra features, starting with Advanced 1, use every CPU (steps 38 to 41).
+
+- Step 38 asks Limine to start the other CPUs, gives each one its own stack, GDT, TSS and double fault stack, moves it onto the kernel's page tables in a few lines of assembly, and adds a `cpus` command. QEMU now runs with `-smp 4`
+- Step 39 points each CPU's GS base at its own `struct cpu`, so `cpu_current()` is one instruction, and adds `swapgs` on every way into and out of user mode. A new program, `gs`, shows that user mode cannot reach the kernel's GS
+- Step 40 adds a local APIC driver: each CPU's own timer, calibrated against the PIT, at 100 Hz; IPIs through the interrupt command register; spurious interrupts; and an `ipi` command
+- Step 41 runs threads on every CPU: one scheduler lock handed across the context switch, a current and idle thread per CPU, time slices from each CPU's own timer, IPIs to wake idle CPUs, fixes for lost wake-ups, half-built threads and killing a thread that runs on another CPU, and locks for the keyboard buffer and the PMM. Four prime counts finish in the time one took; the race demo now loses updates for real. New program `spin`
+- The build page lists parts in three groups: the main parts, extra features and advanced. Labels are "Part N", "Extra N" (E1) and "Advanced N" (A1)
+- Book pointers for the new steps on the Resources page
+
 ## 0.11.0
 
 Build your own OS: Extra 2, a Unix-style shell, and Extra 3, bigger tools.

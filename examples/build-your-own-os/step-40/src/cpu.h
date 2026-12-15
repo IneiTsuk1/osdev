@@ -1,0 +1,46 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include "gdt.h"
+
+#define MAX_CPUS       16
+#define CPU_STACK_SIZE 16384
+
+/* Everything the kernel keeps for one CPU. */
+struct cpu {
+    struct cpu *self;           /* points to itself: gs:0 reads it (step 39)   */
+    uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
+    int index;                  /* 0 is the CPU that booted, the BSP           */
+    uint32_t lapic_id;          /* its local APIC's ID: how hardware names it  */
+    volatile bool online;       /* has it started running our code?           */
+    uint64_t interrupts;        /* interrupts handled on this CPU (step 39)    */
+    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 40)      */
+    uint64_t ipis;              /* IPIs it has received (step 40)              */
+    uint64_t gdt[7];            /* its own GDT ...                             */
+    struct tss tss;             /* ... and TSS                                  */
+    uint8_t fault_stack[4096] __attribute__((aligned(16)));   /* for double faults */
+};
+
+extern struct cpu cpus[MAX_CPUS];
+extern int cpu_count;           /* how many entries of cpus[] are in use */
+
+/* Fill in cpus[0] for the CPU that is running now: call first in kmain. */
+void cpu_init_bsp(void);
+
+/* Point this CPU's GS base at `cpu`, so cpu_current() can find it. */
+void cpu_set_gs(struct cpu *cpu);
+
+/* The CPU this code is running on: one memory read through GS. Only
+   valid in the kernel, where GS holds the kernel's value (see swapgs in
+   interrupts.asm). */
+static inline struct cpu *cpu_current(void) {
+    struct cpu *cpu;
+    __asm__ volatile ("mov %%gs:0, %0" : "=r"(cpu));
+    return cpu;
+}
+
+/* Start the other CPUs (the APs) with Limine's help. Needs the heap. */
+void smp_init(void);
+
+/* Print a line for each CPU. */
+void cpu_list(void);

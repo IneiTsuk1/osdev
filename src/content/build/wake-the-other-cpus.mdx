@@ -1,0 +1,638 @@
+---
+title: "Step 38: Wake the other CPUs"
+description: "Your PC has more than one CPU, but so far only one runs your kernel. Ask Limine to start the others, give each one its own stack, GDT and TSS, move it onto your page tables, and list them all with a new cpus command."
+type: guide
+difficulty: advanced
+category: smp
+order: 38
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - pack-files-with-tar
+related:
+  - multiprocessing
+  - limine-protocol
+  - gdt-and-tss
+sources:
+  - title: The Limine Boot Protocol – MP (multiprocessor) feature
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md#mp-multiprocessor-feature
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A – Chapter 10 (Multiple-Processor Management)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Symmetric Multiprocessing
+    url: https://wiki.osdev.org/Symmetric_Multiprocessing
+---
+
+<LearningObjectives title="In this step you will">
+- Learn the words: **SMP**, the **BSP** that boots, and the **APs** that wait.
+- See how APs are started on a PC (INIT and STARTUP interrupts, a 16-bit trampoline), and why we let Limine do it.
+- Decide what every CPU needs **of its own** (a stack, a GDT, a TSS, a double fault stack) and what they can **share** (memory, page tables, the IDT).
+- Release each AP from Limine with one atomic write, and move it onto your page tables and its own stack.
+- Add a `cpus` command, and run QEMU with 4 CPUs.
+</LearningObjectives>
+
+<Callout type="note" title="Advanced 1: Use every CPU">
+This is the first step of the **Advanced** part of the guide. It builds on the code from step 37. The four steps of this part are:
+
+1. **Step 38** (this one): wake the other CPUs and give each one its own tables.
+2. **Step 39**: give each CPU its own data, found through the GS register.
+3. **Step 40**: give each CPU its own timer, and let CPUs interrupt each other.
+4. **Step 41**: run threads on every CPU at once, with real locks.
+
+Until step 41 the new CPUs do no useful work. That is on purpose: each step adds one idea and you can test it on its own.
+</Callout>
+
+## One CPU, or many?
+
+Every PC sold today has several CPU **cores**, and many have two "hardware threads" per core. To software they all look the same: each is a complete CPU with its own registers, its own instruction pointer and its own **local APIC** (the interrupt controller we met in step 11). They all share the same RAM. This design is called **symmetric multiprocessing** (SMP): any CPU can run any code, and no CPU is the boss.
+
+When the machine powers on, the firmware picks **one** of them to run the boot code. That one is the **bootstrap processor** (BSP). Every other CPU is an **application processor** (AP), and it sits waiting, doing nothing, until someone wakes it. Everything your kernel has done since step 2 has run on the BSP alone.
+
+<Diagram
+  caption="All CPUs share memory; each has its own registers and local APIC"
+  chart={`flowchart TB
+  subgraph C0["CPU 0 (BSP)"]
+    R0["registers, GDT, TSS"]
+    L0["local APIC 0"]
+  end
+  subgraph C1["CPU 1 (AP)"]
+    R1["registers, GDT, TSS"]
+    L1["local APIC 1"]
+  end
+  subgraph C2["CPU 2 (AP)"]
+    R2["registers, GDT, TSS"]
+    L2["local APIC 2"]
+  end
+  C0 --- RAM["shared RAM: kernel code, data, page tables, IDT"]
+  C1 --- RAM
+  C2 --- RAM`}
+/>
+
+<LearnMore slugs={['multiprocessing', 'limine-protocol']} />
+
+## How an AP is woken up
+
+On a PC, the BSP wakes an AP by sending it two kinds of **inter-processor interrupt** (IPI) through its local APIC:
+
+1. An **INIT** IPI, which resets the AP.
+2. One or two **STARTUP** IPIs (SIPIs). A SIPI carries a page number, and the AP starts running at that address in **16-bit real mode**, like a PC from 1981.
+
+So the BSP has to put a small **trampoline** below 1 MiB that takes the AP from 16-bit mode through 32-bit mode into 64-bit long mode, with a GDT and page tables, before it can call any C code. The list of CPUs comes from an ACPI table called the **MADT**. It is all well documented, and fiddly, and done the same way by everyone.
+
+Limine already does all of this. If the kernel asks with an **MP request**, Limine finds every CPU in the MADT, starts each AP, brings it into 64-bit mode, and **parks** it: the AP spins, watching one field of a `struct limine_mp_info`:
+
+```c title="limine.h (x86-64, simplified)"
+struct limine_mp_info {
+    uint32_t processor_id;
+    uint32_t lapic_id;          /* this CPU's local APIC ID              */
+    uint64_t reserved;
+    limine_goto_address goto_address;   /* offset 16: write here to start it */
+    uint64_t extra_argument;    /* offset 24: anything we want to pass   */
+};
+```
+
+When the kernel writes a function's address into `goto_address`, that AP jumps to the function, with a pointer to its own `limine_mp_info` as the first argument (in `rdi`). It arrives with interrupts off, on a small stack from Limine, using **Limine's** page tables. Our job is to move it onto **our** page tables and **our** stack, then load our tables.
+
+<Callout type="tip" title="The write must be atomic">
+The AP is already running and reading `goto_address` in a loop. A store that was split into two halves could let it jump to half of an address. We use `__atomic_store_n` with **release** order: it is one 8-byte write, and every store we made before it (the `struct cpu` we fill in) is visible to the AP before the address is.
+</Callout>
+
+## What each CPU needs of its own
+
+Some kernel state now has to exist once **per CPU**:
+
+| Thing | Why one per CPU |
+| --- | --- |
+| A kernel stack | Two CPUs pushing onto one stack would overwrite each other's data at once. |
+| A TSS | The TSS holds `rsp0`, the stack a CPU switches to when an interrupt arrives in user mode. Each CPU runs a different thread, so each needs a different `rsp0`. |
+| A double fault stack (IST 1) | Two CPUs could fault at the same moment. |
+| A GDT | The TSS descriptor in the GDT has a **busy** bit that `ltr` sets. A second CPU loading the same TSS descriptor would fault. Giving each CPU its own GDT, with its own TSS descriptor, is the simplest fix. |
+
+Other things are shared: all CPUs use the same page tables for the kernel (one `CR3` value), the same heap, and the same **IDT**, since every CPU should run the same handlers.
+
+We keep the per-CPU things together in one `struct cpu`, in an array `cpus[]`. `cpus[0]` is always the BSP.
+
+## Four CPUs in QEMU: Makefile
+
+QEMU gives a machine one CPU unless you ask. In the `Makefile`, add `-smp 4` to `QEMUFLAGS`:
+
+```makefile title="Makefile"
+QEMUFLAGS := -M q35 -smp 4 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+<CodeInfo>
+<What>
+`-smp 4` gives the virtual machine 4 CPUs. QEMU lists them in the MADT, where Limine finds them.
+</What>
+</CodeInfo>
+
+## A GDT and TSS per CPU: src/gdt.h
+
+Replace `gdt.h`:
+
+```c title="src/gdt.h"
+#pragma once
+#include <stdint.h>
+
+/* Selectors: the byte offset of each entry in the GDT. */
+#define KERNEL_CODE 0x08
+#define KERNEL_DATA 0x10
+#define USER_DATA   0x18
+#define USER_CODE   0x20
+#define TSS_SELECTOR 0x28
+
+/* The task state segment. In 64-bit mode it only holds stack pointers.
+   Every CPU needs its own (step 38): each one switches to its own stack
+   when an interrupt arrives in user mode. */
+struct __attribute__((packed)) tss {
+    uint32_t reserved0;
+    uint64_t rsp[3];        /* stacks for entering ring 0, 1, 2 from user mode */
+    uint64_t reserved1;
+    uint64_t ist[7];        /* interrupt stack table: known-good stacks       */
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iopb_offset;   /* no I/O permission map: point past the end     */
+};
+_Static_assert(sizeof(struct tss) == 104, "the TSS must be 104 bytes");
+
+struct cpu;
+
+/* Fill in this CPU's own GDT and TSS, and load them. Each CPU calls it
+   once, for itself. */
+void gdt_load(struct cpu *cpu);
+
+/* Set the stack the CPU we are running on switches to when an interrupt
+   arrives in user mode. */
+void tss_set_rsp0(uint64_t stack_top);
+```
+
+<CodeInfo>
+<What>
+- `struct tss` moves here from `gdt.c`, so `struct cpu` can contain one.
+- `gdt_init()` becomes `gdt_load(cpu)`: it builds and loads the GDT and TSS **of that CPU**.
+- `tss_set_ist` is gone: each CPU's double fault stack is set up inside `gdt_load`.
+- `tss_set_rsp0` stays, but now changes the TSS of the CPU that calls it.
+</What>
+</CodeInfo>
+
+## src/gdt.c
+
+Replace `gdt.c`:
+
+```c title="src/gdt.c"
+#include <stdint.h>
+#include "gdt.h"
+#include "cpu.h"
+
+/* What lgdt needs: the table's size minus one, and its address. */
+struct __attribute__((packed)) gdt_pointer {
+    uint16_t limit;
+    uint64_t base;
+};
+
+void gdt_load(struct cpu *cpu) {
+    uint64_t *gdt = cpu->gdt;
+    struct tss *tss = &cpu->tss;
+    gdt[0] = 0;                        /* the CPU requires an empty first entry */
+    gdt[1] = 0x00AF9A000000FFFF;       /* 0x08 kernel code: ring 0, 64-bit      */
+    gdt[2] = 0x00CF92000000FFFF;       /* 0x10 kernel data: ring 0, writable    */
+    gdt[3] = 0x00CFF2000000FFFF;       /* 0x18 user data:   ring 3, writable    */
+    gdt[4] = 0x00AFFA000000FFFF;       /* 0x20 user code:   ring 3, 64-bit      */
+
+    /* A known-good stack for double faults (IST 1), one per CPU: two CPUs
+       faulting at once must not share it. */
+    tss->ist[0] = (uint64_t)cpu->fault_stack + sizeof(cpu->fault_stack);
+    tss->iopb_offset = sizeof(*tss);
+
+    /* The TSS descriptor is 16 bytes, so it fills entries 5 and 6. */
+    uint64_t base = (uint64_t)tss;
+    uint64_t limit = sizeof(*tss) - 1;
+    gdt[5] = (limit & 0xFFFF)
+           | ((base & 0xFFFFFF) << 16)
+           | (0x89ull << 40)                    /* present, type 9: 64-bit TSS */
+           | (((limit >> 16) & 0xF) << 48)
+           | (((base >> 24) & 0xFF) << 56);
+    gdt[6] = base >> 32;
+
+    struct gdt_pointer pointer = { sizeof(cpu->gdt) - 1, (uint64_t)gdt };
+
+    __asm__ volatile (
+        "lgdt %0\n\t"
+        /* Point the data segment registers at the kernel data entry. */
+        "mov $0x10, %%ax\n\t"
+        "mov %%ax, %%ds\n\t"
+        "mov %%ax, %%es\n\t"
+        "mov %%ax, %%ss\n\t"
+        "xor %%ax, %%ax\n\t"
+        "mov %%ax, %%fs\n\t"
+        "mov %%ax, %%gs\n\t"
+        /* CS can't be set with mov: push the new CS and a return
+           address, then "return" to the very next line. */
+        "pushq $0x08\n\t"
+        "lea 1f(%%rip), %%rax\n\t"
+        "pushq %%rax\n\t"
+        "lretq\n"
+        "1:\n\t"
+        /* Tell the CPU where the TSS is. */
+        "mov $0x28, %%ax\n\t"
+        "ltr %%ax\n\t"
+        : : "m"(pointer) : "rax", "memory");
+}
+
+void tss_set_rsp0(uint64_t stack_top) {
+    cpu_current()->tss.rsp[0] = stack_top;
+}
+```
+
+<CodeInfo>
+<What>
+- The five segment descriptors are the same as in step 5; they are written into `cpu->gdt` instead of one global table.
+- The TSS descriptor points at `cpu->tss`, and `ist[0]` (IST 1) at the top of `cpu->fault_stack`.
+- `lgdt` loads **this** CPU's GDT, and `ltr` this CPU's TSS. Each CPU must run this code itself: `lgdt` and `ltr` only change the CPU that runs them.
+- `tss_set_rsp0` finds "this CPU" with `cpu_current()`, from `cpu.c`.
+</What>
+<Why>
+**Why not share one GDT?** `ltr` marks the TSS descriptor as busy. If CPU 1 ran `ltr 0x28` on the same descriptor that CPU 0 had loaded, it would get a general protection fault. Each CPU's GDT has its own descriptor, pointing at its own TSS.
+</Why>
+</CodeInfo>
+
+## The CPU table: src/cpu.h
+
+Create `cpu.h`:
+
+```c title="src/cpu.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include "gdt.h"
+
+#define MAX_CPUS       16
+#define CPU_STACK_SIZE 16384
+
+/* Everything the kernel keeps for one CPU. */
+struct cpu {
+    struct cpu *self;           /* points to itself (used from step 39)        */
+    uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
+    int index;                  /* 0 is the CPU that booted, the BSP           */
+    uint32_t lapic_id;          /* its local APIC's ID: how hardware names it  */
+    volatile bool online;       /* has it started running our code?           */
+    uint64_t gdt[7];            /* its own GDT ...                             */
+    struct tss tss;             /* ... and TSS                                  */
+    uint8_t fault_stack[4096] __attribute__((aligned(16)));   /* for double faults */
+};
+
+extern struct cpu cpus[MAX_CPUS];
+extern int cpu_count;           /* how many entries of cpus[] are in use */
+
+/* Fill in cpus[0] for the CPU that is running now: call first in kmain. */
+void cpu_init_bsp(void);
+
+/* The CPU this code is running on. */
+struct cpu *cpu_current(void);
+
+/* Start the other CPUs (the APs) with Limine's help. Needs the heap. */
+void smp_init(void);
+
+/* Print a line for each CPU. */
+void cpu_list(void);
+```
+
+<CodeInfo>
+<What>
+- `struct cpu` holds everything the kernel keeps for one CPU. `self` is not used yet: step 39 needs it.
+- `stack_top` must stay the **second** field (offset 8): the assembly in `smp.asm` reads it from there.
+- `online` is `volatile` because the AP writes it while the BSP waits for it to change.
+- `MAX_CPUS` is 16, plenty for QEMU. Raise it for big machines.
+</What>
+</CodeInfo>
+
+## Starting the APs: src/cpu.c
+
+Create `cpu.c`:
+
+```c title="src/cpu.c"
+#include <stddef.h>
+#include "cpu.h"
+#include "limine.h"
+#include "print.h"
+#include "heap.h"
+#include "vmm.h"
+#include "idt.h"
+#include "timer.h"
+
+struct cpu cpus[MAX_CPUS];
+int cpu_count;
+
+/* smp.asm loads cpu->stack_top from offset 8. */
+_Static_assert(offsetof(struct cpu, stack_top) == 8, "smp.asm expects stack_top at offset 8");
+
+/* Ask Limine to start the other CPUs and park them, waiting for us. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request = {
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0,
+    .flags = 0,                 /* xAPIC mode: no x2APIC */
+};
+
+/* The kernel's page tables, for smp.asm: an AP starts on Limine's. */
+uint64_t kernel_cr3;
+
+/* In smp.asm. */
+void ap_entry(struct limine_mp_info *info);
+
+/* The local APIC ID of the CPU running this, from the CPUID instruction
+   (leaf 1, bits 24-31 of EBX). */
+static uint32_t lapic_id_now(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    return ebx >> 24;
+}
+
+void cpu_init_bsp(void) {
+    struct cpu *c = &cpus[0];
+    c->self = c;
+    c->index = 0;
+    c->lapic_id = lapic_id_now();
+    c->online = true;
+    cpu_count = 1;
+}
+
+struct cpu *cpu_current(void) {
+    /* Look ourselves up by APIC ID. Simple, but CPUID is slow (and in a
+       virtual machine it traps to the hypervisor): step 39 replaces this. */
+    uint32_t id = lapic_id_now();
+    for (int i = 0; i < cpu_count; i++) {
+        if (cpus[i].lapic_id == id) return &cpus[i];
+    }
+    return &cpus[0];
+}
+
+/* Where an AP arrives, on its own stack and our page tables (smp.asm). */
+void ap_main(struct cpu *c) {
+    gdt_load(c);
+    idt_load();
+    __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);
+    kprintf("CPU %d: online, local APIC ID %u\n", c->index, c->lapic_id);
+    /* Nothing to do yet: sleep, with interrupts off, for good. */
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
+static int cpus_online(void) {
+    int n = 0;
+    for (int i = 0; i < cpu_count; i++) {
+        if (__atomic_load_n(&cpus[i].online, __ATOMIC_ACQUIRE)) n++;
+    }
+    return n;
+}
+
+void smp_init(void) {
+    struct limine_mp_response *r = mp_request.response;
+    if (r == NULL) {
+        kprintf("SMP: the bootloader started no other CPUs.\n");
+        return;
+    }
+    kprintf("SMP: %lu CPUs, the BSP has local APIC ID %u\n", r->cpu_count, r->bsp_lapic_id);
+    kernel_cr3 = vmm_kernel_space();
+
+    for (uint64_t i = 0; i < r->cpu_count; i++) {
+        struct limine_mp_info *info = r->cpus[i];
+        if (info->lapic_id == r->bsp_lapic_id) continue;      /* that is us */
+        if (cpu_count == MAX_CPUS) break;
+        void *stack = kmalloc(CPU_STACK_SIZE);
+        if (stack == NULL) break;
+
+        struct cpu *c = &cpus[cpu_count];
+        c->self = c;
+        c->index = cpu_count;
+        c->lapic_id = info->lapic_id;
+        c->stack_top = (uint64_t)stack + CPU_STACK_SIZE;
+        cpu_count++;
+
+        /* Everything the AP needs must be written before it is released:
+           the "release" store makes sure it sees all of it. */
+        info->extra_argument = (uint64_t)c;
+        __atomic_store_n((uint64_t *)&info->goto_address, (uint64_t)ap_entry, __ATOMIC_RELEASE);
+    }
+
+    /* Wait up to a second for them all to say hello. */
+    uint64_t give_up = timer_ticks() + 100;
+    while (cpus_online() < cpu_count && timer_ticks() < give_up) {
+        __asm__ volatile ("hlt");
+    }
+    kprintf("SMP: %d of %d CPUs online\n", cpus_online(), cpu_count);
+}
+
+void cpu_list(void) {
+    for (int i = 0; i < cpu_count; i++) {
+        kprintf("  CPU %d  APIC ID %2u  %s  %s\n", i, cpus[i].lapic_id,
+                i == 0 ? "BSP" : "AP ", cpus[i].online ? "online" : "did not start");
+    }
+}
+```
+
+<ExampleFile path="step-38/src/cpu.c" />
+
+<CodeInfo>
+<What>
+- **`mp_request`** asks Limine to start the APs and park them. `flags = 0` asks for the normal xAPIC mode, not x2APIC.
+- **`lapic_id_now()`** asks the CPU who it is: the `cpuid` instruction, leaf 1, returns the initial local APIC ID in bits 24-31 of EBX.
+- **`cpu_current()`** looks up the running CPU by its APIC ID. It is slow (CPUID is a heavy instruction, and in a virtual machine it traps to the hypervisor), which is why step 39 replaces it.
+- **`smp_init()`** goes through Limine's CPU list, skips the BSP, and for each AP: allocates a 16 KiB stack, fills in its `struct cpu`, passes it in `extra_argument`, and releases it by storing `ap_entry` in `goto_address`. Then it waits up to a second for the APs to report in.
+- **`ap_main(c)`** is the first C code each AP runs: it loads its own GDT and TSS, loads the shared IDT, marks itself online, says hello, and stops with interrupts off. It has no work yet.
+- **`kernel_cr3`** is our page table address, for `smp.asm`.
+</What>
+<Why>
+- **Why allocate the stacks with `kmalloc`?** The heap memory is mapped in our page tables. Limine's stacks are in memory marked "bootloader reclaimable", which our PMM never hands out, so they are safe, but they are small and belong to Limine.
+- **Why can an AP print?** `kprintf` takes `print_lock` (step 19), a real spinlock made with an atomic exchange. It works across CPUs already. Many other parts of the kernel are not safe yet, which is why the APs do nothing else until step 41.
+</Why>
+</CodeInfo>
+
+## The first instructions: src/smp.asm
+
+Create `smp.asm`:
+
+```nasm title="src/smp.asm"
+; ap_entry(struct limine_mp_info *info)
+; Where Limine sends each application processor (AP) once we release it.
+; It arrives in 64-bit mode on a small Limine stack, using Limine's page
+; tables. Move it onto our page tables and its own stack, then call C.
+
+bits 64
+section .text
+global ap_entry
+extern ap_main
+extern kernel_cr3
+
+ap_entry:
+    mov rsi, [rdi + 24]     ; info->extra_argument: our struct cpu for this CPU
+    mov rax, [rel kernel_cr3]
+    mov cr3, rax            ; our page tables, as on the BSP
+    mov rsp, [rsi + 8]      ; cpu->stack_top: its own kernel stack
+    xor ebp, ebp            ; no caller frame (helps debuggers)
+    mov rdi, rsi            ; ap_main(cpu)
+    call ap_main
+.hang:                      ; ap_main never returns
+    cli
+    hlt
+    jmp .hang
+```
+
+<CodeInfo>
+<What>
+- Limine calls `ap_entry(info)`, so `rdi` holds the `limine_mp_info` pointer. `[rdi + 24]` is `extra_argument`: our `struct cpu`.
+- `mov cr3, rax` switches the AP to our page tables. Our kernel is mapped at the same addresses in both, so the next instruction is found.
+- `mov rsp, [rsi + 8]` loads `cpu->stack_top`. From here on the AP uses only our memory.
+- `ap_main(cpu)` never returns; the `.hang` loop is there in case it ever does.
+</What>
+<Why>
+**Why assembly?** C code would use the stack before we had a chance to change it, and C cannot load `cr3` and `rsp` and then carry on safely. A few lines of assembly put everything in place for C.
+</Why>
+</CodeInfo>
+
+## Loading the IDT on every CPU: src/idt.h and src/idt.c
+
+Replace `idt.h`'s last line, `void idt_init(void);`, with:
+
+```c title="src/idt.h (end)"
+/* Fill in the IDT and load it on this CPU. */
+void idt_init(void);
+
+/* Load the IDT that idt_init made, on another CPU (step 38). */
+void idt_load(void);
+```
+
+In `idt.c`, delete the old double fault stack (each CPU has one in its `struct cpu` now):
+
+```c title="src/idt.c (delete these lines)"
+/* A separate stack for double faults, in case the normal stack is broken. */
+static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
+```
+
+Then replace `idt_init` with `idt_init` and `idt_load`:
+
+```c title="src/idt.c (idt_init and idt_load)"
+void idt_init(void) {
+    /* Double faults (vector 8) switch to IST 1: a separate stack, in case
+       the normal stack is broken. Each CPU's TSS has its own (gdt.c). */
+    for (int vector = 0; vector < 48; vector++) {
+        uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
+        idt_set(vector, interrupt_stubs[vector], ist, INTERRUPT_GATE);
+    }
+    idt_set(0x80, (uint64_t)stub_128, 0, SYSCALL_GATE);   /* system calls */
+    idt_load();
+}
+
+void idt_load(void) {
+    /* All CPUs share one IDT: the same handlers work on every CPU. */
+    struct idt_pointer pointer = { sizeof(idt) - 1, (uint64_t)idt };
+    __asm__ volatile ("lidt %0" : : "m"(pointer));
+}
+```
+
+<CodeInfo>
+<What>
+- `idt_init` fills in the table once, on the BSP, and then calls `idt_load`.
+- `idt_load` runs `lidt`. Each AP calls it in `ap_main`: like `lgdt`, `lidt` only changes the CPU that runs it.
+- The double fault entry still asks for IST 1; each CPU's TSS now points IST 1 at that CPU's `fault_stack`.
+</What>
+</CodeInfo>
+
+## Calling it: src/main.c
+
+Include the new header, after `#include "thread.h"`:
+
+```c title="src/main.c (includes)"
+#include "cpu.h"
+```
+
+Replace `gdt_init();` with:
+
+```c title="src/main.c (in kmain)"
+    cpu_init_bsp();                         /* cpus[0] is the CPU we boot on */
+    gdt_load(&cpus[0]);
+```
+
+And after `kprintf("Keyboard ready.\n");`, start the APs:
+
+```c title="src/main.c (in kmain)"
+    smp_init();                             /* wake the other CPUs */
+```
+
+<CodeInfo>
+<What>
+- `cpu_init_bsp` fills in `cpus[0]` for the CPU we are on, and `gdt_load` gives it its own GDT and TSS.
+- `smp_init` comes after the heap (for the AP stacks) and after the timer (to wait up to one second).
+</What>
+</CodeInfo>
+
+## The cpus command: src/cmd_system.c
+
+Include the header after `#include "lock.h"`:
+
+```c title="src/cmd_system.c (includes)"
+#include "cpu.h"
+```
+
+Add the command before `cmd_reboot`:
+
+```c title="src/cmd_system.c (before cmd_reboot)"
+static void cmd_cpus(int argc, char **argv) {
+    (void)argc; (void)argv;
+    cpu_list();
+}
+```
+
+And a row in the command table, before `reboot`:
+
+```c title="src/cmd_system.c (command table)"
+    { "cpus",   "cpus",              "list the processors",                      NEEDS_NOTHING, cmd_cpus },
+```
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+Timer started at 100 Hz.
+Keyboard ready.
+SMP: 4 CPUs, the BSP has local APIC ID 0
+CPU 3: online, local APIC ID 3
+CPU 2: online, local APIC ID 2
+CPU 1: online, local APIC ID 1
+SMP: 4 of 4 CPUs online
+...
+root:/home> cpus
+  CPU 0  APIC ID  0  BSP  online
+  CPU 1  APIC ID  1  AP   online
+  CPU 2  APIC ID  2  AP   online
+  CPU 3  APIC ID  3  AP   online
+root:/home> run hello
+Hello from a C program in user mode!
+My thread id is 2
+Counting: 1
+Counting: 2
+Counting: 3
+The system has been up for 8230 ms. Goodbye!
+```
+
+The APs report in a different order each time you boot: they run at the same time, and whichever gets `print_lock` first prints first. Everything else works as before, because only the BSP runs the kernel's work.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **`SMP: the bootloader started no other CPUs`**: the request is missing from the `.limine_requests` section, or QEMU has no `-smp 4`.
+- **`SMP: 1 of 4 CPUs online`, and nothing else from the APs**: an AP crashed before printing. Check the offsets in `smp.asm` (24 for `extra_argument`, 8 for `stack_top`) and the `_Static_assert` in `cpu.c`.
+- **QEMU resets when the APs start**: an AP faulted with no IDT loaded yet (a triple fault). Run QEMU with `-d int,cpu_reset -no-reboot` and look at the CPU number in the log. A common cause is `ltr` on a shared TSS descriptor.
+- **A later `run` crashes on the BSP**: `tss_set_rsp0` must change the running CPU's TSS. If `gdt_load(&cpus[0])` was not called, `cpus[0].tss` is not the TSS the BSP loaded.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- An SMP machine has several identical CPUs sharing memory. The firmware boots one (the BSP); the others (APs) wait.
+- APs are started with INIT and STARTUP IPIs and a 16-bit trampoline; Limine does this for us and parks each AP until we write `goto_address`.
+- Each CPU needs its own stack, TSS, double fault stack and (because of the TSS busy bit) GDT. Memory, page tables and the IDT can be shared.
+- `lgdt`, `ltr` and `lidt` only affect the CPU that runs them, so every AP loads its own.
+- Releasing an AP is one atomic store with release order, so it sees everything we prepared for it.
+
+**Next:** [Step 39: Give each CPU its own data](/build/give-each-cpu-its-own-data) makes "which CPU am I?" a single instruction, using the GS register.
+</Summary>
