@@ -6,7 +6,7 @@ import { FetchDecodeExecute } from '@/components/diagrams/FetchDecodeExecute'
 import { MemoryHierarchy } from '@/components/diagrams/MemoryHierarchy'
 import { Callout } from '@/components/ui/Callout'
 import { CodeBlock } from '@/components/ui/CodeBlock'
-import { Checkpoint, CodeInfo, LearnMore, What, Why } from './BuildBlocks'
+import { Checkpoint, CodeInfo, ExampleFile, LearnMore, What, Why } from './BuildBlocks'
 import { Diagram } from './Diagram'
 import { LearningObjectives, PracticalExample, Steps, Summary, Terminology } from './LessonBlocks'
 import { Term } from './Term'
@@ -26,6 +26,7 @@ export const mdxComponents: MDXComponents = {
   What,
   Why,
   LearnMore,
+  ExampleFile,
   Checkpoint,
   Diagram,
   Term,

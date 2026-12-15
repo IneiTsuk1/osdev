@@ -1,6 +1,7 @@
 import { BookOpen, CircleCheckBig, Info, Lightbulb, Wrench } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { Link } from 'react-router'
+import { site } from '@/config/site'
 import { getEntry, hrefFor } from '@/lib/content'
 import type { ContentEntry } from '@/types/content'
 
@@ -83,5 +84,17 @@ export function Checkpoint({ title = 'Checkpoint', children }: { title?: string;
       </p>
       <div className="article space-y-3 !text-[0.97rem]">{children}</div>
     </section>
+  )
+}
+
+/** Link to one file of a build step's example code in the GitHub repository. `path` is relative to examples/build-your-own-os, such as "step-23/src/shell.c". */
+export function ExampleFile({ path, children = 'See the whole file on GitHub' }: { path: string; children?: ReactNode }) {
+  const href = `${site.repository}/blob/main/examples/build-your-own-os/${path}`
+  return (
+    <p>
+      <a href={href} rel="noreferrer" target="_blank">
+        {children}: <code>{path}</code>
+      </a>
+    </p>
   )
 }
