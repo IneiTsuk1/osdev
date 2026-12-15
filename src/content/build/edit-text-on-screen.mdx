@@ -1,0 +1,890 @@
+---
+title: "Step 35: Edit text on the screen"
+description: "Write edit, a full-screen text editor with keys like nano: the text as an array of lines, a cursor that moves and scrolls, insert and delete, cut and paste lines, find, and save with a question before quitting. The screen is redrawn by comparing it with a copy of what is shown."
+type: guide
+difficulty: advanced
+category: bigger-tools
+order: 35
+estimatedTime: 75
+architecture: x86-64
+prerequisites:
+  - give-programs-standard-io
+related:
+  - keyboard
+  - file-systems
+sources:
+  - title: GNU nano – Documentation
+    url: https://www.nano-editor.org/docs.php
+  - title: Linux manual page – termios(3) (canonical and non-canonical mode)
+    url: https://man7.org/linux/man-pages/man3/termios.3.html
+  - title: The Craft of Text Editing – Craig A. Finseth (chapter 6, the internal sub-editor)
+    url: https://www.finseth.com/craft/
+---
+
+import editScreenshot from '../../assets/build/edit-step-35.png'
+
+<LearningObjectives title="In this step you will">
+- Learn how a **full-screen** program differs from a line-by-line one: it decides what is on every row.
+- Draw any character at any cell of the screen, in normal or inverted colours, and move the cursor anywhere.
+- Keep a document as an **array of lines**, each a growable buffer.
+- Move the cursor with the arrows, Home, End, Page Up and Page Down, and **scroll** so it stays visible.
+- Insert, delete, split and join lines; cut and paste whole lines; find text.
+- Redraw quickly by comparing with a copy of what is already on the screen.
+- Save with Ctrl+S, and ask before quitting with unsaved changes.
+</LearningObjectives>
+
+## Line mode and full-screen mode
+
+Everything so far printed text at the bottom of the screen and let it scroll up. That is **line mode**: a program adds lines, and old ones move away. An editor cannot work like that. When you press Backspace in the middle of a file, the editor must change one row in the middle of the screen, and leave the rest alone.
+
+So an editor uses the screen in **full-screen mode**: a grid of cells, 80 columns by 50 rows on our 1280×800 framebuffer, that the program fills in itself. On Linux, `nano` and `vim` ask the terminal to switch into this mode, and then send escape sequences such as "move the cursor to row 5, column 10". Our console is part of the kernel, so the editor can simply call a function to draw a character at a cell.
+
+Our editor, `edit`, uses the screen like this:
+
+```text
+row 0         edit: notes.txt  (modified)                      line 3/20   <- title bar, inverted
+rows 1..47    the text                                                     <- 47 rows of the file
+row 48        Saved 20 lines                                               <- messages and questions
+row 49        ^S Save  ^X Exit  ^K Cut line  ^U Paste  ^W Find  PgUp/PgDn  <- key help, inverted
+```
+
+`^S` means Ctrl+S, a convention from old terminals that `nano` still uses.
+
+<LearnMore slugs={['keyboard', 'file-systems']} />
+
+## Keeping the text
+
+The simplest way to keep a file in memory is one big string, but then typing a letter near the start means moving every byte after it. Editors use smarter structures:
+
+| Structure | Typing a character | Used by |
+| --- | --- | --- |
+| one big string | moves the whole rest of the file | tiny editors |
+| **array of lines** | moves the rest of one line | `nano`, our `edit` |
+| gap buffer | moves almost nothing: the empty "gap" sits at the cursor | GNU Emacs |
+| piece table | never moves text; keeps a list of pieces | VS Code, Microsoft Word |
+
+An array of lines fits how we draw (one line per row) and how we move (up and down by lines). Each line is a buffer from `kmalloc` that doubles when it fills up, so typing at the end of a line is cheap. The array of lines grows the same way.
+
+<Diagram
+  caption="The document as an array of lines"
+  chart={`flowchart LR
+  A["lines[0]: text 'Shopping list', length 13"]
+  B["lines[1]: text '- eggs', length 6"]
+  C["lines[2]: text '- milk', length 6"]
+  A --- B --- C`}
+/>
+
+The file on disk ends every line with `'\n'`. Loading splits at each `'\n'`; saving puts one after every line. A file that ends in `'\n'` does not get an extra empty line at the end.
+
+## Redrawing only what changed
+
+Drawing one character means setting 256 pixels (8×8 dots, each scaled 2×2). Redrawing the whole 80×50 screen after every key press would set a million pixels, which is slow in QEMU. So the editor keeps `shown`, a copy of the character in every cell, and only draws a cell when its new character differs. Typing one letter usually redraws two cells: the letter and the one after it. This is the same idea as the **diff** that terminal libraries such as curses use to keep the bytes sent to a terminal small.
+
+## Drawing anywhere: src/console.h and src/console.c
+
+The console gets two functions for full-screen programs: draw a character at a cell, and put the cursor at a cell. Replace `console.h`:
+
+```c title="src/console.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "limine.h"
+
+void console_init(struct limine_framebuffer *fb);
+void console_putc(char c);
+void console_clear(void);
+
+/* How many characters fit on one line, and how many lines on the screen. */
+uint64_t console_columns(void);
+uint64_t console_rows(void);
+
+/* Show or hide a block cursor where the next character will go. */
+void console_show_cursor(bool show);
+
+/* For full-screen programs such as the editor (step 35). */
+
+/* Draw `c` in the cell at (column, row), with the colours swapped if
+   `inverted`. Never moves the cursor or scrolls. */
+void console_draw_at(uint64_t column, uint64_t row, char c, bool inverted);
+
+/* Put the cursor (where the next character goes) at (column, row). */
+void console_move_cursor(uint64_t column, uint64_t row);
+```
+
+And replace `console.c`:
+
+```c title="src/console.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include "console.h"
+#include "string.h"
+#include "font8x8_basic.h"
+
+/* Each character in the font is 8 x 8 pixels. We draw every font pixel
+   as a SCALE x SCALE square, so characters are big enough to read. */
+#define SCALE   2
+#define CHAR_W  (8 * SCALE)
+#define CHAR_H  (8 * SCALE)
+
+#define FOREGROUND 0x00E5E7EB   /* light grey */
+#define BACKGROUND 0x001E3A8A   /* dark blue  */
+
+static struct limine_framebuffer *screen;
+static uint64_t columns, rows;      /* how many characters fit         */
+static uint64_t cursor_x, cursor_y; /* where the next character goes   */
+static bool ready = false;
+static bool cursor_wanted;          /* console_show_cursor(true) was called */
+static bool cursor_drawn;           /* the cursor's cell is inverted now    */
+
+/* Address of the first pixel of row y. */
+static uint32_t *pixel_row(uint64_t y) {
+    return (uint32_t *)((uint8_t *)screen->address + y * screen->pitch);
+}
+
+static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t colour) {
+    for (uint64_t row = y; row < y + h; row++) {
+        uint32_t *line = pixel_row(row);
+        for (uint64_t col = x; col < x + w; col++) line[col] = colour;
+    }
+}
+
+/* Draw character c in the text cell at (cx, cy), in the given colours. */
+static void draw_char_in(char c, uint64_t cx, uint64_t cy, uint32_t fg, uint32_t bg) {
+    const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)c & 0x7F];
+    for (int gy = 0; gy < 8; gy++) {
+        for (int gx = 0; gx < 8; gx++) {
+            /* Bit 0 of each byte is the leftmost pixel of that row. */
+            bool on = (glyph[gy] >> gx) & 1;
+            fill_rect(cx * CHAR_W + gx * SCALE, cy * CHAR_H + gy * SCALE,
+                      SCALE, SCALE, on ? fg : bg);
+        }
+    }
+}
+
+static void draw_char(char c, uint64_t cx, uint64_t cy) {
+    draw_char_in(c, cx, cy, FOREGROUND, BACKGROUND);
+}
+
+/* Swap the two colours in the cell at (cx, cy). Doing it twice puts the
+   cell back exactly, so the cursor never needs to know which character
+   is under it. */
+static void invert_cell(uint64_t cx, uint64_t cy) {
+    for (uint64_t y = cy * CHAR_H; y < (cy + 1) * CHAR_H; y++) {
+        uint32_t *line = pixel_row(y);
+        for (uint64_t x = cx * CHAR_W; x < (cx + 1) * CHAR_W; x++) {
+            line[x] = line[x] == FOREGROUND ? BACKGROUND : FOREGROUND;
+        }
+    }
+}
+
+static void hide_cursor(void) {
+    if (cursor_drawn) invert_cell(cursor_x, cursor_y);
+    cursor_drawn = false;
+}
+
+static void draw_cursor(void) {
+    if (cursor_wanted && !cursor_drawn) {
+        invert_cell(cursor_x, cursor_y);
+        cursor_drawn = true;
+    }
+}
+
+/* Move every line of text up by one and clear the bottom line. */
+static void scroll(void) {
+    uint64_t line_bytes = CHAR_H * screen->pitch;
+    memmove(pixel_row(0), pixel_row(CHAR_H), (rows - 1) * line_bytes);
+    fill_rect(0, (rows - 1) * CHAR_H, columns * CHAR_W, CHAR_H, BACKGROUND);
+}
+
+static void new_line(void) {
+    cursor_x = 0;
+    if (cursor_y + 1 < rows) {
+        cursor_y++;
+    } else {
+        scroll();
+    }
+}
+
+void console_clear(void) {
+    if (!ready) return;
+    fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
+    cursor_x = cursor_y = 0;
+    cursor_drawn = false;
+    draw_cursor();
+}
+
+uint64_t console_columns(void) {
+    return ready ? columns : 80;
+}
+
+uint64_t console_rows(void) {
+    return ready ? rows : 25;
+}
+
+void console_show_cursor(bool show) {
+    if (!ready) return;
+    cursor_wanted = show;
+    if (show) draw_cursor();
+    else hide_cursor();
+}
+
+void console_draw_at(uint64_t column, uint64_t row, char c, bool inverted) {
+    if (!ready || column >= columns || row >= rows) return;
+    bool on_cursor = cursor_drawn && column == cursor_x && row == cursor_y;
+    if (on_cursor) hide_cursor();
+    draw_char_in(c, column, row, inverted ? BACKGROUND : FOREGROUND,
+                 inverted ? FOREGROUND : BACKGROUND);
+    if (on_cursor) draw_cursor();
+}
+
+void console_move_cursor(uint64_t column, uint64_t row) {
+    if (!ready || column >= columns || row >= rows) return;
+    hide_cursor();
+    cursor_x = column;
+    cursor_y = row;
+    draw_cursor();
+}
+
+void console_init(struct limine_framebuffer *fb) {
+    /* We only know how to draw 32-bit pixels. */
+    if (fb->bpp != 32) return;
+    screen = fb;
+    columns = fb->width / CHAR_W;
+    rows = fb->height / CHAR_H;
+    ready = true;
+    console_clear();
+}
+
+static void put(char c) {
+    switch (c) {
+    case '\n':
+        new_line();
+        return;
+    case '\r':
+        cursor_x = 0;
+        return;
+    case '\b':                       /* move back one character */
+        if (cursor_x > 0) cursor_x--;
+        return;
+    case '\t':
+        do put(' '); while (cursor_x % 4 != 0);
+        return;
+    }
+    draw_char(c, cursor_x, cursor_y);
+    if (++cursor_x == columns) new_line();
+}
+
+void console_putc(char c) {
+    if (!ready) return;
+    hide_cursor();                   /* never draw over (or scroll) the cursor */
+    put(c);
+    draw_cursor();
+}
+```
+
+<CodeInfo>
+<What>
+- `draw_char_in` is the old `draw_char` with the two colours as arguments. `draw_char` now calls it with the normal colours.
+- `console_draw_at(column, row, c, inverted)` draws one cell, swapping the colours if `inverted`. If the cursor is on that cell, it hides the cursor first and draws it again after, so the cursor never leaves a mark.
+- `console_move_cursor(column, row)` hides the cursor, moves it, and draws it again.
+- Neither moves the "next character" position used by `kprintf`, and neither ever scrolls.
+</What>
+<Why>
+**Why no scrolling?** If writing the bottom-right cell scrolled the screen, as `console_putc` does at the end of the last line, the editor's key help would jump up a row. Full-screen programs need writes that land exactly where they asked.
+</Why>
+</CodeInfo>
+
+## Page Up and Page Down: src/keyboard.h and src/keyboard.c
+
+Page Up and Page Down are "extended" keys: the keyboard sends `0xE0` first, like the arrows. In `keyboard.h`, add two codes after `KEY_DELETE`:
+
+```c title="src/keyboard.h (after KEY_DELETE)"
+#define KEY_DELETE 0x86
+#define KEY_PAGE_UP   0x87
+#define KEY_PAGE_DOWN 0x88
+```
+
+In `keyboard.c`, add their scan codes to `extended_key`:
+
+```c title="src/keyboard.c (in extended_key)"
+    case 0x47: return KEY_HOME;
+    case 0x4F: return KEY_END;
+    case 0x53: return KEY_DELETE;
+    case 0x49: return KEY_PAGE_UP;
+    case 0x51: return KEY_PAGE_DOWN;
+    default:   return 0;
+```
+
+<CodeInfo>
+<What>
+In scan code set 1, Page Up is `0xE0 0x49` and Page Down is `0xE0 0x51`. They are the same keys as 9 and 3 on the number pad, which send `0x49` and `0x51` without the `0xE0`.
+</What>
+</CodeInfo>
+
+## The editor: src/edit.c
+
+Create `edit.c`:
+
+```c title="src/edit.c"
+/* edit FILE: a small full-screen text editor, with keys like nano's. */
+#include <stdint.h>
+#include "shell.h"
+#include "console.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "heap.h"
+#include "vfs.h"
+#include "path.h"
+
+/* ---- The text: an array of lines ------------------------------------------ */
+
+struct line {
+    char *text;                     /* from kmalloc; no '\n', no '\0' */
+    size_t length, capacity;
+};
+
+static struct line *lines;          /* the document                     */
+static size_t line_count, line_capacity;
+static struct line clipboard;       /* the last line cut with Ctrl+K     */
+static bool have_clipboard;
+
+/* Make room in `l` for at least `needed` characters. */
+static bool line_reserve(struct line *l, size_t needed) {
+    if (needed <= l->capacity) return true;
+    size_t capacity = l->capacity ? l->capacity : 16;
+    while (capacity < needed) capacity *= 2;
+    char *bigger = kmalloc(capacity);
+    if (bigger == NULL) return false;
+    if (l->length) memcpy(bigger, l->text, l->length);
+    kfree(l->text);
+    l->text = bigger;
+    l->capacity = capacity;
+    return true;
+}
+
+/* Put a new line, holding `text`, at position `at` in the document. */
+static bool insert_line(size_t at, const char *text, size_t length) {
+    if (line_count == line_capacity) {
+        size_t capacity = line_capacity ? line_capacity * 2 : 64;
+        struct line *bigger = kmalloc(capacity * sizeof(struct line));
+        if (bigger == NULL) return false;
+        if (line_count) memcpy(bigger, lines, line_count * sizeof(struct line));
+        kfree(lines);
+        lines = bigger;
+        line_capacity = capacity;
+    }
+    struct line l = { NULL, 0, 0 };
+    if (!line_reserve(&l, length)) return false;
+    if (length) memcpy(l.text, text, length);
+    l.length = length;
+    memmove(&lines[at + 1], &lines[at], (line_count - at) * sizeof(struct line));
+    lines[at] = l;
+    line_count++;
+    return true;
+}
+
+static void delete_line(size_t at) {
+    kfree(lines[at].text);
+    memmove(&lines[at], &lines[at + 1], (line_count - at - 1) * sizeof(struct line));
+    line_count--;
+}
+
+static void free_document(void) {
+    for (size_t i = 0; i < line_count; i++) kfree(lines[i].text);
+    kfree(lines);
+    lines = NULL;
+    line_count = line_capacity = 0;
+}
+
+/* Split a file's text into lines. A '\n' at the very end finishes the
+   last line rather than starting an empty one. */
+static bool load_text(const char *text, size_t size) {
+    size_t start = 0;
+    for (size_t i = 0; i <= size; i++) {
+        if (i == size && start == size && line_count > 0) break;
+        if (i == size || text[i] == '\n') {
+            if (!insert_line(line_count, text + start, i - start)) return false;
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+/* ---- The screen ---------------------------------------------------------- */
+
+static const char *file_name;       /* as the user typed it    */
+static size_t columns, rows;        /* the screen's size       */
+static size_t text_rows;            /* rows 1 .. rows-3 show text */
+static size_t row, col;             /* the cursor, in the text */
+static size_t top, left;            /* the first line and column shown */
+static bool modified;
+static bool saved_once;               /* saved at least once since edit started */
+static char message[128];           /* shown on the row above the help */
+
+/* What is on the screen now, so only cells that change are drawn again:
+   drawing a character means setting 256 pixels one by one. */
+static char *shown;                 /* columns * rows characters */
+static bool *shown_inverted;
+
+static void draw_cell(size_t x, size_t y, char c, bool inverted) {
+    size_t i = y * columns + x;
+    if (shown[i] == c && shown_inverted[i] == inverted) return;
+    shown[i] = c;
+    shown_inverted[i] = inverted;
+    console_draw_at(x, y, c, inverted);
+}
+
+/* Write `text` on row `y`, padded with spaces to the full width. */
+static void draw_row(size_t y, const char *text, bool inverted) {
+    size_t x = 0;
+    for (; x < columns && text[x]; x++) draw_cell(x, y, text[x], inverted);
+    for (; x < columns; x++) draw_cell(x, y, ' ', inverted);
+}
+
+static void set_message(const char *text) {
+    size_t n = strlen(text);
+    if (n >= sizeof(message)) n = sizeof(message) - 1;
+    memcpy(message, text, n);
+    message[n] = '\0';
+}
+
+/* Join up to three strings into `out` (a small kprintf for this file). */
+static void join(char *out, size_t size, const char *a, const char *b, const char *c) {
+    size_t used = 0;
+    const char *parts[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) {
+        for (const char *p = parts[i]; p && *p && used + 1 < size; p++) out[used++] = *p;
+    }
+    out[used] = '\0';
+}
+
+/* Scroll so the cursor is on the screen. */
+static void keep_cursor_visible(void) {
+    if (row < top) top = row;
+    if (row >= top + text_rows) top = row - text_rows + 1;
+    if (col < left) left = col;
+    if (col >= left + columns) left = col - columns + 1;
+}
+
+static void number_text(size_t value, char *out) {
+    char digits[20];
+    int count = 0;
+    do digits[count++] = '0' + value % 10; while ((value /= 10) > 0);
+    int i = 0;
+    while (count > 0) out[i++] = digits[--count];
+    out[i] = '\0';
+}
+
+static void redraw(void) {
+    keep_cursor_visible();
+    char bar[160], line_number[24], total[24];
+    number_text(row + 1, line_number);
+    number_text(line_count, total);
+    join(bar, sizeof(bar), "  edit: ", file_name, modified ? "  (modified)" : "");
+    size_t n = strlen(bar);                      /* "line 3/20" on the right */
+    char where[64];
+    join(where, sizeof(where), "line ", line_number, "/");
+    join(where, sizeof(where), where, total, "  ");
+    size_t w = strlen(where);
+    while (n + w < columns && n + 1 < sizeof(bar)) bar[n++] = ' ';
+    bar[n] = '\0';
+    join(bar, sizeof(bar), bar, where, NULL);
+    draw_row(0, bar, true);
+
+    for (size_t y = 0; y < text_rows; y++) {
+        size_t index = top + y;
+        for (size_t x = 0; x < columns; x++) {
+            char c = ' ';
+            if (index < line_count && left + x < lines[index].length) c = lines[index].text[left + x];
+            draw_cell(x, y + 1, c, false);
+        }
+    }
+    draw_row(rows - 2, message, false);
+    draw_row(rows - 1, " ^S Save  ^X Exit  ^K Cut line  ^U Paste  ^W Find  PgUp/PgDn", true);
+    console_move_cursor(col - left, row - top + 1);
+}
+
+/* Ask a question on the message row; read keys until Enter or Esc.
+   Returns false for Esc or Ctrl+C. */
+static bool ask(const char *question, char *answer, size_t size) {
+    size_t length = 0;
+    answer[0] = '\0';
+    for (;;) {
+        char text[160];
+        join(text, sizeof(text), question, answer, NULL);
+        draw_row(rows - 2, text, false);
+        console_move_cursor(strlen(text) < columns ? strlen(text) : columns - 1, rows - 2);
+        int key = keyboard_getchar();
+        if (key == '\n') return true;
+        if (key == 27 || key == CTRL('c')) return false;
+        if (key == '\b' && length > 0) answer[--length] = '\0';
+        if (key >= ' ' && key <= '~' && length + 1 < size) {
+            answer[length++] = key;
+            answer[length] = '\0';
+        }
+    }
+}
+
+/* ---- Saving ---------------------------------------------------------------- */
+
+static bool save(void) {
+    size_t total = 0;
+    for (size_t i = 0; i < line_count; i++) total += lines[i].length + 1;
+    /* One empty line is an empty file; otherwise every line ends in '\n'. */
+    if (line_count == 1 && lines[0].length == 0) total = 0;
+    char *data = kmalloc(total + 1);
+    if (data == NULL) {
+        set_message("Out of memory: not saved");
+        return false;
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < line_count && total > 0; i++) {
+        memcpy(data + used, lines[i].text, lines[i].length);
+        used += lines[i].length;
+        data[used++] = '\n';
+    }
+    bool ok = shell_write_file(file_name, data, used, false);
+    kfree(data);
+    if (!ok) {
+        set_message("Could not save (read-only disk?)");
+        return false;
+    }
+    modified = false;
+    saved_once = true;
+    char lines_text[24];
+    number_text(line_count, lines_text);
+    char text[96];
+    join(text, sizeof(text), "Saved ", lines_text, " lines");
+    set_message(text);
+    return true;
+}
+
+/* ---- Editing ----------------------------------------------------------------- */
+
+static void insert_char(char c) {
+    struct line *l = &lines[row];
+    if (!line_reserve(l, l->length + 1)) return;
+    memmove(l->text + col + 1, l->text + col, l->length - col);
+    l->text[col++] = c;
+    l->length++;
+    modified = true;
+}
+
+/* Enter: the rest of the line moves down to a new line. */
+static void split_line(void) {
+    struct line *l = &lines[row];
+    if (!insert_line(row + 1, l->text + col, l->length - col)) return;
+    lines[row].length = col;                     /* insert_line may move `lines` */
+    row++;
+    col = 0;
+    modified = true;
+}
+
+/* Backspace at the start of a line: join it onto the line above. */
+static void join_with_previous(void) {
+    struct line *above = &lines[row - 1], *l = &lines[row];
+    if (!line_reserve(above, above->length + l->length)) return;
+    size_t at = above->length;
+    memcpy(above->text + at, l->text, l->length);
+    above->length += l->length;
+    delete_line(row);
+    row--;
+    col = at;
+    modified = true;
+}
+
+static void backspace(void) {
+    if (col > 0) {
+        struct line *l = &lines[row];
+        memmove(l->text + col - 1, l->text + col, l->length - col);
+        l->length--;
+        col--;
+        modified = true;
+    } else if (row > 0) {
+        join_with_previous();
+    }
+}
+
+static void delete_forward(void) {
+    if (col < lines[row].length) {
+        col++;
+        backspace();
+    } else if (row + 1 < line_count) {
+        row++;
+        col = 0;
+        join_with_previous();
+    }
+}
+
+/* Ctrl+K: cut the whole line into the clipboard. */
+static void cut_line(void) {
+    kfree(clipboard.text);
+    clipboard = (struct line){ NULL, 0, 0 };
+    if (line_reserve(&clipboard, lines[row].length) && lines[row].length) {
+        memcpy(clipboard.text, lines[row].text, lines[row].length);
+    }
+    clipboard.length = lines[row].length;
+    have_clipboard = true;
+    if (line_count > 1) {
+        delete_line(row);
+        if (row == line_count) row--;
+    } else {
+        lines[0].length = 0;                     /* always keep one line */
+    }
+    col = 0;
+    modified = true;
+}
+
+/* Ctrl+U: paste the cut line above the cursor's line. */
+static void paste_line(void) {
+    if (!have_clipboard) return;
+    if (insert_line(row, clipboard.text, clipboard.length)) {
+        row++;
+        modified = true;
+    }
+}
+
+/* Ctrl+W: find text, starting after the cursor and wrapping around. */
+static void find(void) {
+    static char query[64];
+    char answer[64];
+    if (!ask("Find: ", answer, sizeof(answer))) {
+        set_message("");
+        return;
+    }
+    if (answer[0]) memcpy(query, answer, sizeof(query));   /* empty: search again */
+    size_t n = strlen(query);
+    if (n == 0) return;
+    for (size_t step = 0; step <= line_count; step++) {
+        size_t index = (row + step) % line_count;
+        size_t start = step == 0 ? col + 1 : 0;
+        struct line *l = &lines[index];
+        for (size_t at = start; at + n <= l->length; at++) {
+            if (strncmp(l->text + at, query, n) == 0) {
+                row = index;
+                col = at;
+                set_message("");
+                return;
+            }
+        }
+    }
+    set_message("Not found");
+}
+
+/* Keep the cursor inside the line after moving up or down. */
+static void clamp_column(void) {
+    if (col > lines[row].length) col = lines[row].length;
+}
+
+/* ---- The command ------------------------------------------------------------- */
+
+static void cmd_edit(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (print_capturing()) {
+        shell_error("edit: needs the screen, so it cannot be used with | or >\n");
+        return;
+    }
+    char path[PATH_MAX];
+    struct vfs_node file;
+    if (!shell_path(argv[1], path)) return;
+    bool exists = vfs_find(path, &file);
+    if (exists && file.is_directory) {
+        shell_error("edit: %s is a directory\n", argv[1]);
+        return;
+    }
+    char *text = exists ? (char *)vfs_read_file(&file) : NULL;
+    if (exists && text == NULL) {
+        shell_error("edit: could not read %s\n", argv[1]);
+        return;
+    }
+    bool ok = load_text(text ? text : "", exists ? file.size : 0);
+    kfree(text);
+    columns = console_columns();
+    rows = console_rows();
+    shown = kmalloc(columns * rows);
+    shown_inverted = kmalloc(columns * rows);
+    if (!ok || shown == NULL || shown_inverted == NULL) {
+        free_document();
+        kfree(shown);
+        kfree(shown_inverted);
+        shell_error("edit: out of memory\n");
+        return;
+    }
+    memset(shown, 0, columns * rows);            /* 0: nothing is known yet */
+    memset(shown_inverted, 0, columns * rows);
+    file_name = argv[1];
+    text_rows = rows - 3;
+    row = col = top = left = 0;
+    modified = saved_once = false;
+    set_message(exists ? "" : "New file");
+
+    console_clear();
+    console_show_cursor(true);
+    for (;;) {
+        redraw();
+        int key = keyboard_getchar();
+        if (key != CTRL('x')) set_message("");
+        if (key >= ' ' && key <= '~') insert_char(key);
+        else if (key == '\t') for (int i = 0; i < 4; i++) insert_char(' ');
+        else if (key == '\n') split_line();
+        else if (key == '\b') backspace();
+        else if (key == KEY_DELETE) delete_forward();
+        else if (key == KEY_LEFT) {
+            if (col > 0) col--;
+            else if (row > 0) col = lines[--row].length;     /* to the end of the line above */
+        } else if (key == KEY_RIGHT) {
+            if (col < lines[row].length) col++;
+            else if (row + 1 < line_count) { row++; col = 0; }
+        } else if (key == KEY_UP) {
+            if (row > 0) row--;
+            clamp_column();
+        } else if (key == KEY_DOWN) {
+            if (row + 1 < line_count) row++;
+            clamp_column();
+        } else if (key == KEY_HOME || key == CTRL('a')) col = 0;
+        else if (key == KEY_END || key == CTRL('e')) col = lines[row].length;
+        else if (key == KEY_PAGE_UP) {
+            row = row > text_rows ? row - text_rows : 0;
+            clamp_column();
+        } else if (key == KEY_PAGE_DOWN) {
+            row = row + text_rows < line_count ? row + text_rows : line_count - 1;
+            clamp_column();
+        }
+        else if (key == CTRL('k')) cut_line();
+        else if (key == CTRL('u')) paste_line();
+        else if (key == CTRL('w')) find();
+        else if (key == CTRL('s') || key == CTRL('o')) save();
+        else if (key == CTRL('x')) {
+            if (modified) {
+                char answer[4];
+                if (!ask("Save changes? (y/n, Esc to keep editing) ", answer, sizeof(answer))) {
+                    set_message("");
+                    continue;
+                }
+                if ((answer[0] == 'y' || answer[0] == 'Y') && !save()) continue;
+                if (answer[0] != 'y' && answer[0] != 'Y' && answer[0] != 'n' && answer[0] != 'N') {
+                    set_message("Type y or n, then Enter");
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    console_show_cursor(false);
+    console_clear();
+    if (modified) kprintf("edit: %s was not saved\n", argv[1]);
+    else if (saved_once) kprintf("edit: saved %s (%lu %s)\n", argv[1], line_count,
+                                 line_count == 1 ? "line" : "lines");
+    free_document();
+    kfree(shown);
+    kfree(shown_inverted);
+}
+
+const struct command edit_commands[] = {
+    { "edit", "edit FILE", "edit a text file on the whole screen (^S save, ^X exit)", NEEDS_FILES, cmd_edit },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-35/src/edit.c" />
+
+<CodeInfo>
+<What>
+- **Lines.** `struct line` is a text buffer with a `length` and a `capacity`. `line_reserve` doubles the capacity until it fits. `insert_line` and `delete_line` grow and shrink the array of lines with `memmove`. `load_text` splits the file at each `'\n'`.
+- **State.** `row` and `col` are the cursor's place in the **text**. `top` and `left` are the first line and column shown on the screen. `keep_cursor_visible` changes `top` and `left` so the cursor is on the screen: this is all scrolling is.
+- **Drawing.** `draw_cell` only draws when the cell differs from `shown` and `shown_inverted`. `redraw` builds the title bar (with `line N/M` on the right), draws the 47 text rows from `top` and `left`, the message row and the key help, then puts the cursor at `(col - left, row - top + 1)`.
+- **Editing.** `insert_char` makes room and puts one character at the cursor. `split_line` (Enter) moves the rest of the line into a new line below. `backspace` deletes before the cursor, or at the start of a line, joins it onto the line above with `join_with_previous`. `delete_forward` (Delete) does the same in the other direction.
+- **Cut and paste.** Ctrl+K copies the line into `clipboard` and removes it; the document always keeps at least one line. Ctrl+U puts the clipboard back above the cursor.
+- **Find.** Ctrl+W asks for text with `ask`, then searches from just after the cursor to the end, wrapping round to the start. An empty answer searches for the last text again.
+- **Saving.** `save` adds up the lengths, joins the lines with `'\n'`, and writes them with `shell_write_file`. A file holding one empty line saves as an empty file.
+- **Quitting.** Ctrl+X with unsaved changes asks "Save changes?": `y` saves and quits, `n` quits, Esc goes back to editing.
+- **`cmd_edit`** refuses to run when its output is captured (`edit x > y` makes no sense), loads the file or starts an empty one, clears the screen, runs the key loop, then clears the screen again and prints one line saying what happened.
+</What>
+<Why>
+- **Why keep `col` past the end of nothing?** After moving up from a long line to a short one, `clamp_column` puts the cursor at the end of the short line. Editors like `vim` remember the wanted column so moving down again returns to it; that is a nice exercise.
+- **Why does `edit` read keys with `keyboard_getchar` directly?** It needs every key, including arrows and Ctrl combinations, as soon as it is pressed. That is **raw** (non-canonical) mode on Unix, the opposite of the line-at-a-time reading in step 34.
+- **Why a kernel command and not a user program?** A user program would need system calls for drawing cells and reading single keys. Starting in the kernel keeps this step about the editor itself. Moving it to ring 3 is a good exercise once you add those calls.
+</Why>
+</CodeInfo>
+
+## Add the command: src/shell.h and src/shell.c
+
+In `shell.h`, add the editor's table after `text_commands`:
+
+```c title="src/shell.h (the command tables)"
+extern const struct command text_commands[];     /* cmd_text.c   */
+extern const struct command edit_commands[];     /* edit.c       */
+```
+
+In `shell.c`, add it to `tables`:
+
+```c title="src/shell.c (tables)"
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+};
+```
+
+## Build and run
+
+Run `make run`, and try:
+
+```text
+edit notes.txt
+```
+
+Type a few lines, use the arrows to go back and add to one, press Ctrl+S to save and Ctrl+X to leave:
+
+<Checkpoint>
+<img src={editScreenshot} alt="The edit editor showing a shopping list, with an inverted title bar at the top and the key help at the bottom" style={{ width: "100%", borderRadius: "6px" }} />
+
+```text
+root:/home> edit notes.txt
+edit: saved notes.txt (4 lines)
+root:/home> cat notes.txt
+Shopping list
+- eggs and butter
+- milk
+- bread
+root:/home> edit notes.txt
+edit: saved notes.txt (4 lines)
+root:/home> cat notes.txt
+Shopping list
+- milk!
+- eggs and butter
+- bread
+root:/home> edit notes.txt | wc
+edit: needs the screen, so it cannot be used with | or >
+      0       0       0
+root:/home> edit /bin
+edit: /bin is a directory
+root:/home> edit new.txt
+edit: new.txt was not saved
+```
+
+The first `edit notes.txt` started a new file: four lines typed, then Up, Up, End and " and butter", Ctrl+S and Ctrl+X. In the second `edit notes.txt`, Ctrl+K cut the "eggs" line, Ctrl+U pasted it below "milk", Ctrl+W found "milk", End and `!` changed that line, and Ctrl+X then `y` saved it. In `edit new.txt`, typing and then answering `n` left no file behind. On a long file, Page Down moves a whole screen, and the text scrolls sideways on a line wider than 80 columns.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The key help jumps up a row**: something printed with `kprintf` while the editor was open, and the console scrolled. Inside the editor, only `console_draw_at` may draw.
+- **A trail of block cursors is left behind**: `console_draw_at` must hide the cursor before drawing over its cell.
+- **Typing is slow**: `shown` is not being updated, so every cell is drawn each time. Check `draw_cell` stores the character it drew.
+- **The file gets an empty line at the end each time it is saved**: `load_text` must not add an empty line after a final `'\n'`.
+- **Page Up does nothing**: the keyboard driver must handle `0xE0 0x49`; check `extended_key`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A full-screen program owns every cell of the screen, and needs to draw anywhere without scrolling.
+- An editor's text structure decides what is fast: an array of lines makes line-based moving, drawing and editing simple.
+- Scrolling is only a choice of which line and column appear in the top-left corner.
+- Redrawing only the cells that changed keeps the screen fast, the same idea terminal libraries use.
+- Editors read keys one by one, as they are pressed (raw mode), while a shell reads whole lines.
+
+**Next:** [Step 36: Link files](/build/link-files) gives files more than one name, with symbolic and hard links.
+</Summary>

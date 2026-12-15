@@ -2254,15 +2254,14 @@ root:/home/test> history | tail -3
 The quotes kept the three spaces in `Hello   World`. `touch` made 100 files from one word, and `rm file-*` removed them all. `find . -empty | wc -l` counted the 100 empty files, and the `cd /nope` that failed stopped the `echo` after `&&`. Close QEMU and `e2fsck -fn root.img` still finds nothing wrong.
 </Checkpoint>
 
-<Callout type="note" title="What is left out">
-This shell covers the everyday commands, but not everything a Unix terminal has. Good next exercises, roughly from easiest to hardest:
-- `||` (run the next command only if this one **failed**) and `;` (run the next one whatever happened).
-- `2>` to send errors to a file, and `<` to read a command's input from a file.
-- Variables such as `$HOME`, and `export`.
-- A text editor like `nano`: it needs a full-screen mode, where the program decides what is on every row of the screen.
-- Symbolic links (`ln -s`), which need a new kind of inode and path resolution that follows them.
-- `tar`, which packs many files into one: a file format to read and write, rather than a kernel feature.
-- Standard input and output for user programs, so their output can go through pipes too.
+<Callout type="note" title="What comes next">
+This shell covers the everyday commands, but not everything a Unix terminal has. The next two extra parts add the rest:
+- [Step 32](/build/chain-and-redirect): `||` and `;`, `<` to read a command's input from a file, and `2>` to send errors to a file.
+- [Step 33](/build/use-variables): variables such as `$HOME` and `$?`, and `export`.
+- [Step 34](/build/give-programs-standard-io): standard input and output for user programs, so their output goes through pipes too.
+- [Step 35](/build/edit-text-on-screen): a full-screen text editor with keys like `nano`.
+- [Step 36](/build/link-files): symbolic links (`ln -s`) and hard links.
+- [Step 37](/build/pack-files-with-tar): `tar`, which packs many files into one.
 </Callout>
 
 <Callout type="danger" title="If something goes wrong">
@@ -2285,4 +2284,6 @@ This shell covers the everyday commands, but not everything a Unix terminal has.
 - Commands that read their input when given no file can be combined in ways nobody had to plan for.
 
 **Extra 1 complete.** Your shell edits lines, remembers history, completes names, knows where you are, copies, moves, finds and filters files, and connects commands like a Unix shell.
+
+**Next:** [Step 32: Chain and redirect](/build/chain-and-redirect) finishes the shell language with `||`, `;`, `<` and `2>`.
 </Summary>

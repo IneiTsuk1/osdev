@@ -317,6 +317,25 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['3.6.3 Pipes'] },
     { book: 'stallings', parts: ['6.7 UNIX Concurrency Mechanisms'] },
   ],
+  'chain-and-redirect': [
+    { book: 'ostep', parts: ['Interlude: Process API (5.4 Why? Motivating The API)'] },
+    { book: 'osc', parts: ['3.6.3 Pipes'] },
+  ],
+  'use-variables': [
+    { book: 'osc', parts: ['21.4.1.2 Process Environment'] },
+  ],
+  'give-programs-standard-io': [
+    { book: 'ostep', parts: ['Interlude: Process API'] },
+    { book: 'osc', parts: ['21.4.1.2 Process Environment', '3.6.3 Pipes'] },
+  ],
+  'link-files': [
+    { book: 'ostep', parts: ['Interlude: Files and Directories (39.13 Hard Links, 39.14 Symbolic Links)'] },
+    { book: 'osc', parts: ['10.3.6 Acyclic-Graph Directories'] },
+    { book: 'stallings', parts: ['12.9 UNIX File Management'] },
+  ],
+  'pack-files-with-tar': [
+    { book: 'ostep', parts: ['Interlude: Files and Directories'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

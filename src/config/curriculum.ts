@@ -154,6 +154,20 @@ export const buildParts: BuildPart[] = [
     result: 'Your shell feels like a real terminal: cd, ls -l, cp, mv, find, grep, &&, |, > and wildcards all work.',
     extra: true,
   },
+  {
+    id: 'unix-shell',
+    title: 'A Unix-style shell',
+    summary: 'The rest of the shell language (||, ;, <, 2>), variables and the environment, and standard input, output and error for user programs.',
+    result: 'Programs take part in pipes and redirects, read typed input until Ctrl+D, and report exit codes in $?.',
+    extra: true,
+  },
+  {
+    id: 'bigger-tools',
+    title: 'Bigger tools',
+    summary: 'A full-screen text editor, symbolic and hard links in ext2, and tar archives that Linux can read.',
+    result: 'You can edit files on screen, link files with ln and ln -s, and pack and unpack directory trees with tar.',
+    extra: true,
+  },
 ]
 
 /** "Part 3" for a main part, "Extra 1" for an extra one. */

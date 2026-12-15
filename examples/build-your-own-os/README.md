@@ -35,6 +35,12 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-29` | Step 29: Know where you are |
 | `step-30` | Step 30: Work with files and text |
 | `step-31` | Step 31: Connect commands |
+| `step-32` | Step 32: Chain and redirect (extra: a Unix-style shell) |
+| `step-33` | Step 33: Use variables |
+| `step-34` | Step 34: Give programs standard input and output |
+| `step-35` | Step 35: Edit text on the screen (extra: bigger tools) |
+| `step-36` | Step 36: Link files |
+| `step-37` | Step 37: Pack files with tar |
 
 Step 1 only installs tools, so it has no folder.
 

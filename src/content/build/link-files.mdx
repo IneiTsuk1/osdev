@@ -1,0 +1,1010 @@
+---
+title: "Step 36: Link files"
+description: "Give files more than one name. Symbolic links (ln -s) are small ext2 inodes holding a path, which the VFS follows while it walks a path; hard links (ln) are extra directory entries for the same inode. Add ln, readlink, ls -l arrows, loop detection, and keep rm and find from following links."
+type: guide
+difficulty: advanced
+category: bigger-tools
+order: 36
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - edit-text-on-screen
+related:
+  - file-systems
+  - storage
+sources:
+  - title: The Second Extended File System – Symbolic Links (Dave Poirier)
+    url: https://www.nongnu.org/ext2-doc/ext2.html#symbolic-link
+  - title: Linux manual page – symlink(7)
+    url: https://man7.org/linux/man-pages/man7/symlink.7.html
+  - title: Linux manual page – path_resolution(7)
+    url: https://man7.org/linux/man-pages/man7/path_resolution.7.html
+  - title: Linux manual page – ln(1)
+    url: https://man7.org/linux/man-pages/man1/ln.1.html
+---
+
+<LearningObjectives title="In this step you will">
+- Learn the two kinds of link: a **hard link** is a second directory entry for the same inode; a **symbolic link** is a tiny file that holds a path.
+- Store symbolic links in ext2, as "fast" links inside the inode or "slow" links in a data block.
+- Make the VFS **follow** links while it walks a path, with relative targets starting from the link's own directory.
+- Stop link loops after 8 links, as Linux stops after 40.
+- Decide which commands follow links and which must not: `rm -r` and `find` must never wander through them.
+- Add `ln`, `ln -s` and `readlink`, and show `name -> target` in `ls -l`.
+</LearningObjectives>
+
+## Names and inodes
+
+Since step 25 you have seen that an ext2 file is really two things: an **inode**, which holds the data and everything about the file except its name, and a **directory entry**, which joins a name to an inode number. `ls -l` has been showing a column we never used: the **link count**, how many directory entries point at the inode.
+
+That design gives two ways to give a file another name:
+
+| | Hard link: `ln a.txt b.txt` | Symbolic link: `ln -s a.txt b.txt` |
+| --- | --- | --- |
+| What is made | a new directory entry, same inode | a new inode of type "link" that holds the text `a.txt` |
+| Link count of `a.txt` | goes from 1 to 2 | stays 1 |
+| Delete `a.txt` | `b.txt` still has the data | `b.txt` points at nothing ("dangling") |
+| Can point at a directory | no | yes |
+| Can point to another disk | no: inode numbers are per disk | yes: it is only a path |
+| `ls -l` shows | `-rw-r--r--  2 ... b.txt` | `lrwxrwxrwx  1 ... b.txt -> a.txt` |
+
+Hard links to directories are not allowed because they could make loops in the tree, and then `..` would have two answers. Symbolic links can loop too, but the kernel can count how many it has followed and give up.
+
+<Diagram
+  caption="A hard link shares the inode; a symbolic link has its own inode holding a path"
+  chart={`flowchart LR
+  A["entry: notes/today.txt"] --> I1["inode 20: the text, links 2"]
+  H["entry: hard.txt"] --> I1
+  S["entry: today"] --> I2["inode 21: link, holds 'notes/today.txt'"]
+  I2 -. "followed by the VFS" .-> A`}
+/>
+
+<LearnMore slugs={['file-systems', 'storage']} />
+
+## How ext2 stores a symbolic link
+
+A symbolic link is an inode with type `0xA000` in its mode (shown as `l` by `ls`), and a directory entry with file type 7. Its "data" is the target path, and its size is the length of the path. There are two ways to store the path:
+
+- **Fast symlink.** An inode's `block[]` array is 15 numbers of 4 bytes: 60 bytes. A path shorter than that is stored **right there**, in place of block numbers, and the link uses no data block at all. Most links are short, so this saves a whole block per link.
+- **Slow symlink.** A longer path goes in one data block, like a small file.
+
+How does the driver know which it is? A fast link has no blocks in use, so its `sectors` count is 0. Linux uses the same test. Any code that thinks `block[]` holds block numbers must check first, or it would "free" blocks whose numbers are really letters of a path.
+
+## Following links
+
+When the VFS walks `/home/back/today.txt` and finds that `back` is a link holding `../home/notes`, it does what Linux describes in `path_resolution(7)`:
+
+1. Take the directory the link is in: `/home/`.
+2. Put the link's text in place of its name: `/home/` + `../home/notes`.
+3. Add the rest of the path: `/home/../home/notes/today.txt`.
+4. Clean it up (`path_resolve` drops `..`): `/home/notes/today.txt`, and start walking again from the root.
+
+An **absolute** target such as `/bin` replaces everything before it. Each time a link is followed a counter goes up; past 8, the path is treated as not found. Two links that point at each other would otherwise loop forever.
+
+Usually the **last** name in a path is followed too: `cat today` reads the file `today` points at. But some commands must see the link itself:
+
+| Command | Last name | Why |
+| --- | --- | --- |
+| `cat`, `edit`, `cd`, `run`, `>` | followed | you want the file or directory it points at |
+| `ls -l link`, `readlink` | **not** followed | they show the link |
+| `rm`, `rm -r`, `mv` | **not** followed | removing a link must never remove what it points at |
+| `find`, `tar -c` | **not** followed | a link to `..` would loop, and `tar` stores the link as a link |
+
+So the VFS gets two lookups: `vfs_find`, which follows the last name, and `vfs_find_link`, which does not. Linux has the same pair as `stat` and `lstat`.
+
+## The VFS: src/vfs.h
+
+Replace `vfs.h`:
+
+```c title="src/vfs.h"
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* The virtual file system (VFS): one set of functions for files, whatever
+   file system they are stored in. Each file system driver fills in a
+   struct vfs_ops, and is "mounted" at a path such as "/" or "/fat". */
+
+#define VFS_NAME_MAX 64
+
+/* The type is the top 4 bits of a mode, as in ext2 (and Unix). */
+#define VFS_MODE_TYPE      0xF000
+#define VFS_MODE_DIRECTORY 0x4000
+#define VFS_MODE_FILE      0x8000
+#define VFS_MODE_LINK      0xA000   /* a symbolic link */
+
+/* How many symbolic links one path may pass through. More than this is
+   almost certainly a loop, such as a link that points at itself. */
+#define VFS_MAX_LINK_HOPS 8
+
+struct vfs_ops;
+
+/* One file or directory. */
+struct vfs_node {
+    char name[VFS_NAME_MAX];
+    bool is_directory;
+    uint64_t size;                  /* in bytes; 0 for directories         */
+    uint16_t mode;                  /* type and permissions, as in ext2    */
+    uint16_t links;                 /* how many names it has               */
+    uint32_t mtime;                 /* last changed, in Unix time          */
+    uint64_t id;                    /* the driver's own number for it      */
+    const struct vfs_ops *ops;      /* the driver that knows how to use it */
+};
+
+/* Called once for each entry when listing a directory.
+   Return false to stop early. */
+typedef bool (*vfs_visit)(const struct vfs_node *entry, void *context);
+
+/* What every file system driver provides. */
+struct vfs_ops {
+    const char *type;                                   /* such as "fat32" */
+    /* The root directory of the file system. */
+    void (*root)(struct vfs_node *out);
+    /* Find `name` (`length` characters, not '\0'-terminated) in a directory. */
+    bool (*lookup)(const struct vfs_node *dir, const char *name, size_t length,
+                   struct vfs_node *out);
+    /* Call `visit` for each entry in a directory. */
+    void (*list)(const struct vfs_node *dir, vfs_visit visit, void *context);
+    /* Copy up to `length` bytes, starting `offset` bytes into the file.
+       Returns how many bytes were copied (0 at the end), or -1 on error. */
+    int64_t (*read)(const struct vfs_node *file, uint64_t offset,
+                    void *buffer, uint64_t length);
+
+    /* The rest change the disk. A read-only driver leaves them NULL. */
+
+    /* Make a new, empty file or directory called `name` in `dir`. */
+    bool (*create)(const struct vfs_node *dir, const char *name, size_t length,
+                   bool directory, struct vfs_node *out);
+    /* Copy `length` bytes into the file at `offset`, growing it if needed.
+       Updates file->size. Returns bytes written, or -1 on error. */
+    int64_t (*write)(struct vfs_node *file, uint64_t offset,
+                     const void *buffer, uint64_t length);
+    /* Make the file empty, giving its blocks back. */
+    bool (*truncate)(struct vfs_node *file);
+    /* Delete `name` from `dir`. Directories must be empty. */
+    bool (*remove)(const struct vfs_node *dir, const char *name, size_t length);
+    /* Move `name` in `from` to `new_name` in `to` (both on this file system).
+       The new name must not exist yet. */
+    bool (*rename)(const struct vfs_node *from, const char *name, size_t length,
+                   const struct vfs_node *to, const char *new_name, size_t new_length);
+    /* Make `name` in `dir` a symbolic link holding the text `target`. */
+    bool (*symlink)(const struct vfs_node *dir, const char *name, size_t length,
+                    const char *target, struct vfs_node *out);
+    /* Make `name` in `dir` one more name (a hard link) for the file `file`. */
+    bool (*link)(const struct vfs_node *dir, const char *name, size_t length,
+                 const struct vfs_node *file);
+};
+
+/* Is this node a symbolic link? Reading one gives the path it holds. */
+static inline bool vfs_is_link(const struct vfs_node *node) {
+    return (node->mode & VFS_MODE_TYPE) == VFS_MODE_LINK;
+}
+
+/* Make a file system appear at `path`. Returns false if the table is full. */
+bool vfs_mount(const char *path, const struct vfs_ops *ops);
+
+/* Print the mount table. */
+void vfs_list_mounts(void);
+
+/* Find a file or directory by its path, such as "/docs/notes.txt".
+   A path without a leading '/' is treated as if it had one. Symbolic
+   links on the way are followed, the last one too. */
+bool vfs_find(const char *path, struct vfs_node *out);
+
+/* Like vfs_find, but if the last name is a symbolic link, give the link
+   itself rather than what it points to (what ls -l and rm want). */
+bool vfs_find_link(const char *path, struct vfs_node *out);
+
+/* List the directory at `path`. False if there is no such directory. */
+bool vfs_list(const char *path, vfs_visit visit, void *context);
+
+/* Read part of a file: see struct vfs_ops. */
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length);
+
+/* Read a whole file into memory from kmalloc, with a '\0' after the last
+   byte. The caller kfrees it. NULL on error. */
+uint8_t *vfs_read_file(const struct vfs_node *file);
+
+/* Make a new empty file (or directory) at `path`. Fails if it exists already,
+   if its directory does not exist, or if the file system is read-only. */
+bool vfs_create(const char *path, bool directory, struct vfs_node *out);
+
+/* Write to a file: see struct vfs_ops. -1 on error or if read-only. */
+int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length);
+
+/* Make a file empty. */
+bool vfs_truncate(struct vfs_node *file);
+
+/* Delete the file or empty directory at `path`. */
+bool vfs_remove(const char *path);
+
+/* Make a symbolic link at `path` that holds the text `target`. The target
+   does not have to exist. */
+bool vfs_symlink(const char *target, const char *path);
+
+/* Make `path` a second name (a hard link) for the file at `existing`.
+   Both must be on the same file system; directories cannot be linked. */
+bool vfs_link(const char *existing, const char *path);
+
+/* Copy the path held by the symbolic link at `path` into `buffer`, with
+   a '\0' at the end. Returns its length, or -1 if it is not a link. */
+int64_t vfs_readlink(const char *path, char *buffer, size_t size);
+
+/* Move or rename `from` to `to`. Both must be full paths on the same file
+   system, and `to` must not exist yet. */
+bool vfs_rename(const char *from, const char *to);
+```
+
+<CodeInfo>
+<What>
+- `VFS_MODE_TYPE`, `VFS_MODE_DIRECTORY`, `VFS_MODE_FILE` and `VFS_MODE_LINK` name the type bits of a mode, the same values ext2 uses.
+- `VFS_MAX_LINK_HOPS` is 8: how many links one path may pass through.
+- Two new driver operations: `symlink` makes a link holding a path, and `link` adds a hard link. A driver that cannot do them (FAT) leaves them `NULL`.
+- `vfs_is_link` checks a node's type. Reading a link node with `vfs_read` gives its target path.
+- New functions: `vfs_find_link`, `vfs_symlink`, `vfs_link` and `vfs_readlink`.
+</What>
+</CodeInfo>
+
+## Following links: src/vfs.c
+
+Replace `vfs.c`:
+
+```c title="src/vfs.c"
+#include "vfs.h"
+#include "heap.h"
+#include "lock.h"
+#include "path.h"
+#include "print.h"
+#include "string.h"
+
+#define MAX_MOUNTS 4
+#define MOUNT_PATH_MAX 32
+
+struct mount {
+    char path[MOUNT_PATH_MAX];      /* "/" or "/fat": no '/' at the end */
+    size_t length;
+    const struct vfs_ops *ops;
+};
+
+static struct mount mounts[MAX_MOUNTS];
+static int mount_count;
+
+/* One file system operation at a time: the drivers keep shared buffers,
+   and the shell and user programs can both use files. */
+static struct lock fs_lock;
+
+bool vfs_mount(const char *path, const struct vfs_ops *ops) {
+    size_t length = strlen(path);
+    if (mount_count == MAX_MOUNTS || path[0] != '/' || length >= MOUNT_PATH_MAX) return false;
+    struct mount *m = &mounts[mount_count++];
+    memcpy(m->path, path, length + 1);
+    m->length = length;
+    m->ops = ops;
+    return true;
+}
+
+void vfs_list_mounts(void) {
+    for (int i = 0; i < mount_count; i++) {
+        kprintf("  %s  (%s)\n", mounts[i].path, mounts[i].ops->type);
+    }
+}
+
+/* Which mount does `path` (starting with '/') belong to? The longest
+   match wins, so "/fat/x" goes to "/fat", not to "/". */
+static struct mount *mount_for(const char *path) {
+    struct mount *best = NULL;
+    for (int i = 0; i < mount_count; i++) {
+        struct mount *m = &mounts[i];
+        bool match;
+        if (m->length == 1) {
+            match = true;                               /* "/" holds everything */
+        } else {
+            match = strncmp(path, m->path, m->length) == 0 &&
+                    (path[m->length] == '\0' || path[m->length] == '/');
+        }
+        if (match && (best == NULL || m->length > best->length)) best = m;
+    }
+    return best;
+}
+
+/* Walk `path` one name at a time from the root of its mount. When a name
+   is a symbolic link, put the link's text in its place and start again,
+   unless it is the last name and `follow_last` is false. */
+static bool find_unlocked(const char *path, struct vfs_node *out, bool follow_last) {
+    char full[PATH_MAX];
+    /* "docs/x" means "/docs/x"; this also takes out "." and "..". */
+    if (!path_resolve("/", path, full)) return false;
+
+    int hops = 0;
+restart:;
+    struct mount *m = mount_for(full);
+    if (m == NULL) return false;
+    m->ops->root(out);
+
+    const char *p = full + (m->length == 1 ? 0 : m->length);
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *name = p;
+        size_t name_length = 0;
+        while (p[name_length] != '\0' && p[name_length] != '/') name_length++;
+        if (!out->is_directory) return false;       /* "hello.txt/x" makes no sense */
+        struct vfs_node next;
+        if (!out->ops->lookup(out, name, name_length, &next)) return false;
+        p += name_length;
+
+        const char *rest = p;
+        while (*rest == '/') rest++;
+        bool last = *rest == '\0';
+        if (vfs_is_link(&next) && (!last || follow_last)) {
+            if (++hops > VFS_MAX_LINK_HOPS) return false;   /* a loop */
+            /* new path = the directory we are in + the link's text + the rest.
+               path_resolve keeps an absolute target as it is, and joins a
+               relative one onto the directory. */
+            char target[PATH_MAX], joined[PATH_MAX * 2], dir[PATH_MAX];
+            if (next.size == 0 || next.size >= sizeof(target) ||
+                next.ops->read(&next, 0, target, next.size) != (int64_t)next.size) return false;
+            target[next.size] = '\0';
+            size_t dir_length = name - full;            /* "/home/" for "/home/link" */
+            memcpy(dir, full, dir_length);
+            dir[dir_length] = '\0';
+            size_t target_length = next.size, rest_length = strlen(p);
+            memcpy(joined, target, target_length);
+            memcpy(joined + target_length, p, rest_length + 1);   /* p starts with '/' or is "" */
+            if (!path_resolve(dir_length ? dir : "/", joined, full)) return false;
+            goto restart;
+        }
+        *out = next;
+    }
+    return true;
+}
+
+bool vfs_find(const char *path, struct vfs_node *out) {
+    lock_acquire(&fs_lock);
+    bool found = find_unlocked(path, out, true);
+    lock_release(&fs_lock);
+    return found;
+}
+
+bool vfs_find_link(const char *path, struct vfs_node *out) {
+    lock_acquire(&fs_lock);
+    bool found = find_unlocked(path, out, false);
+    lock_release(&fs_lock);
+    return found;
+}
+
+bool vfs_list(const char *path, vfs_visit visit, void *context) {
+    lock_acquire(&fs_lock);
+    struct vfs_node dir;
+    bool ok = find_unlocked(path, &dir, true) && dir.is_directory;
+    if (ok) dir.ops->list(&dir, visit, context);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length) {
+    if (file->is_directory) return -1;
+    if (offset >= file->size) return 0;                   /* past the end */
+    if (length > file->size - offset) length = file->size - offset;
+    lock_acquire(&fs_lock);
+    int64_t result = file->ops->read(file, offset, buffer, length);
+    lock_release(&fs_lock);
+    return result;
+}
+
+uint8_t *vfs_read_file(const struct vfs_node *file) {
+    uint8_t *data = kmalloc(file->size + 1);
+    if (data == NULL) return NULL;
+    if (vfs_read(file, 0, data, file->size) != (int64_t)file->size) {
+        kfree(data);
+        return NULL;
+    }
+    data[file->size] = '\0';                              /* handy for text files */
+    return data;
+}
+
+/* Split "/docs/notes.txt" into the directory "/docs" (copied into `parent`)
+   and the name "notes.txt" (returned, pointing into `path`). */
+static const char *split_path(const char *path, char *parent, size_t parent_size) {
+    size_t length = strlen(path);
+    while (length > 1 && path[length - 1] == '/') length--;      /* "dir/" -> "dir" */
+    size_t slash = length;
+    while (slash > 0 && path[slash - 1] != '/') slash--;
+    if (slash >= parent_size) return NULL;
+    memcpy(parent, path, slash);
+    parent[slash] = '\0';
+    return path + slash;
+}
+
+/* The name part ends at a '/' or at the end. */
+static size_t name_length(const char *name) {
+    size_t n = 0;
+    while (name[n] != '\0' && name[n] != '/') n++;
+    return n;
+}
+
+bool vfs_create(const char *path, bool directory, struct vfs_node *out) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node parent, existing;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->create != NULL &&
+              !parent.ops->lookup(&parent, name, length, &existing) &&
+              parent.ops->create(&parent, name, length, directory, out);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length) {
+    if (file->is_directory || file->ops->write == NULL) return -1;
+    lock_acquire(&fs_lock);
+    int64_t result = file->ops->write(file, offset, buffer, length);
+    lock_release(&fs_lock);
+    return result;
+}
+
+bool vfs_truncate(struct vfs_node *file) {
+    if (file->is_directory || file->ops->truncate == NULL) return false;
+    lock_acquire(&fs_lock);
+    bool ok = file->ops->truncate(file);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_remove(const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0) return false;                     /* "/" cannot be removed */
+
+    lock_acquire(&fs_lock);
+    struct vfs_node parent, target;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->remove != NULL &&
+              parent.ops->lookup(&parent, name, length, &target);
+    /* A mount point, such as /fat, is not a file that can be deleted. */
+    for (int i = 0; ok && i < mount_count; i++) {
+        if (strncmp(mounts[i].path, path, mounts[i].length) == 0 &&
+            path[mounts[i].length] == '\0' && mounts[i].length > 1) ok = false;
+    }
+    if (ok) ok = parent.ops->remove(&parent, name, length);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_rename(const char *from, const char *to) {
+    char from_parent[256], to_parent[256];
+    const char *from_name = split_path(from, from_parent, sizeof(from_parent));
+    const char *to_name = split_path(to, to_parent, sizeof(to_parent));
+    if (from_name == NULL || to_name == NULL) return false;
+    size_t from_length = name_length(from_name), to_length = name_length(to_name);
+    if (from_length == 0 || to_length == 0 || to_length >= VFS_NAME_MAX) return false;
+
+    /* A directory cannot move inside itself: "mv /a /a/b" would cut it off. */
+    size_t n = strlen(from);
+    if (strncmp(to, from, n) == 0 && to[n] == '/') return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node source_dir, target_dir, existing;
+    bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
+              find_unlocked(from_parent, &source_dir, true) &&
+              find_unlocked(to_parent, &target_dir, true) && target_dir.is_directory &&
+              source_dir.ops->rename != NULL &&
+              source_dir.ops->lookup(&source_dir, from_name, from_length, &existing) &&
+              !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
+              source_dir.ops->rename(&source_dir, from_name, from_length,
+                                     &target_dir, to_name, to_length);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_symlink(const char *target, const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name), target_length = strlen(target);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+    if (target_length == 0 || target_length >= PATH_MAX) return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node parent, existing, made;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->symlink != NULL &&
+              !parent.ops->lookup(&parent, name, length, &existing) &&
+              parent.ops->symlink(&parent, name, length, target, &made);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_link(const char *existing, const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node file, parent, taken;
+    bool ok = find_unlocked(existing, &file, true) && !file.is_directory &&
+              find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              file.ops == parent.ops &&                  /* one file system */
+              parent.ops->link != NULL &&
+              !parent.ops->lookup(&parent, name, length, &taken) &&
+              parent.ops->link(&parent, name, length, &file);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_readlink(const char *path, char *buffer, size_t size) {
+    lock_acquire(&fs_lock);
+    struct vfs_node link;
+    int64_t result = -1;
+    if (find_unlocked(path, &link, false) && vfs_is_link(&link) && link.size < size) {
+        result = link.ops->read(&link, 0, buffer, link.size);
+        if (result >= 0) buffer[result] = '\0';
+    }
+    lock_release(&fs_lock);
+    return result;
+}
+```
+
+<ExampleFile path="step-36/src/vfs.c" />
+
+<CodeInfo>
+<What>
+- **`find_unlocked(path, out, follow_last)`** starts by cleaning the path with `path_resolve("/", ...)`, which also turns `docs/x` into `/docs/x`. Then it walks the names as before.
+- After each `lookup`, it checks whether the result is a link, and whether it should be followed: always in the middle of a path, and at the end only with `follow_last`.
+- To follow, it reads the target with the driver's `read`, builds `dir + target + rest`, where `dir` is the part of the path before the link's name, cleans that with `path_resolve`, and jumps back to `restart`. The new path may be on another mount, so `mount_for` runs again.
+- `hops` counts the links followed. Past `VFS_MAX_LINK_HOPS`, the lookup fails.
+- `vfs_find` and `vfs_find_link` are the two public lookups. Every other function now passes `true` for the parent directory, so links in the middle of paths work everywhere.
+- `vfs_symlink` and `vfs_link` find the parent directory, check the name is free, and call the driver. `vfs_link` also checks that both names are on the same file system, and refuses directories.
+- `vfs_readlink` finds the link without following it and copies its text.
+</What>
+<Why>
+- **Why restart from the root?** A target can be absolute, can contain `..`, and can lead onto another mount, such as a link to `/fat`. Building one new path string and walking it from the start handles all three with the code that already exists.
+- **Why does `vfs_remove` not need `vfs_find_link`?** It never looked up the last name with `find_unlocked`: it finds the **parent**, then asks the driver to remove the entry by name. Removing a link removes that entry, whatever it points at.
+- **Cleaning `..` as text.** `path_resolve` removes `dir/..` without looking at the disk. If `dir` were itself a link, a real Unix kernel would go to the parent of the link's **target**. Our simpler rule matches what bash's `cd ..` does, and is right whenever the links are not in the middle of a `..`.
+</Why>
+</CodeInfo>
+
+## Links in ext2: src/ext2.c
+
+Five changes to the driver. First, after `MODE_FILE`, add the link type and a test for fast links:
+
+```c title="src/ext2.c (after MODE_FILE)"
+#define MODE_SYMLINK    0xA000
+
+/* A symbolic link whose path fits in block[] (60 bytes) keeps it there,
+   with no data block at all: a "fast" symlink. Longer paths go in a data
+   block like a file's text. A fast link has no sectors in use. */
+static bool is_fast_link(const struct inode *in) {
+    return (in->mode & MODE_TYPE) == MODE_SYMLINK && in->sectors == 0;
+}
+```
+
+The directory entry's comment gets the new type:
+
+```c title="src/ext2.c (struct dir_entry)"
+    uint8_t  file_type;             /* 1 file, 2 directory, 7 symlink    */
+```
+
+Second, `ext2_read` gives a fast link's text from the inode. Replace the start of `ext2_read`:
+
+```c title="src/ext2.c (start of ext2_read)"
+static int64_t ext2_read(const struct vfs_node *file, uint64_t offset,
+                         void *buffer, uint64_t length) {
+    struct inode in;
+    if (!read_inode(file->id, &in)) return -1;
+    if (is_fast_link(&in)) {                         /* the text is in block[] */
+        if (offset >= in.size) return 0;
+        if (length > in.size - offset) length = in.size - offset;
+        memcpy(buffer, (uint8_t *)in.block + offset, length);
+        return length;
+    }
+    uint8_t *block_data = kmalloc(block_size);
+    if (block_data == NULL) return -1;
+```
+
+Third, `free_all_blocks` must not treat the text as block numbers. Replace its first lines:
+
+```c title="src/ext2.c (start of free_all_blocks)"
+/* Give back all of a file's blocks. The caller writes the inode. */
+static void free_all_blocks(struct inode *in) {
+    if (is_fast_link(in)) {                   /* block[] holds text, not block numbers */
+        memset(in->block, 0, sizeof(in->block));
+        in->size = 0;
+        return;
+    }
+```
+
+Fourth, directory entries take their type from the inode's mode. Replace `file_type_for`:
+
+```c title="src/ext2.c (file_type_for)"
+/* The file_type byte of a directory entry, from the inode's mode. */
+static uint8_t file_type_for(uint16_t mode) {
+    if (!(sb.feature_incompat & INCOMPAT_FILETYPE)) return 0;
+    if ((mode & MODE_TYPE) == MODE_DIRECTORY) return 2;
+    if ((mode & MODE_TYPE) == MODE_SYMLINK) return 7;
+    return 1;                                    /* a regular file */
+}
+```
+
+and change `add_entry` to take the mode instead of a `bool`:
+
+```c title="src/ext2.c (add_entry's first line)"
+static bool add_entry(uint32_t dir, const char *name, size_t length, uint32_t number,
+                      uint16_t mode) {
+```
+
+Inside `add_entry`, both `file_type_for(directory)` become `file_type_for(mode)`. In `ext2_create`, the `.` and `..` entries use `file_type_for(MODE_DIRECTORY)`, and the call at the end becomes:
+
+```c title="src/ext2.c (end of ext2_create)"
+    if (!write_inode(number, &in, true) || !add_entry(dir->id, name, length, number, in.mode)) {
+        return false;
+    }
+    return make_node(number, name, length, out);
+```
+
+In `ext2_rename`, the new entry gets the moved inode's mode:
+
+```c title="src/ext2.c (in ext2_rename)"
+    if (!add_entry(to->id, new_name, new_length, l.found, in.mode)) return false;
+```
+
+Fifth, add the two new operations before `ext2_ops`, and list them in it:
+
+```c title="src/ext2.c (new operations)"
+static bool ext2_symlink(const struct vfs_node *dir, const char *name, size_t length,
+                         const char *target, struct vfs_node *out) {
+    size_t target_length = strlen(target);
+    if (read_only || length > 255 || target_length == 0 || target_length >= block_size) {
+        return false;
+    }
+    uint32_t number = alloc_inode(group_of_inode(dir->id), false);
+    if (number == 0) return false;
+
+    struct inode in;
+    memset(&in, 0, sizeof(in));
+    in.mode = MODE_SYMLINK | 0777;               /* a link's own permissions are never used */
+    in.links_count = 1;
+    in.atime = in.ctime = in.mtime = rtc_now();
+    in.size = target_length;
+    uint8_t *buffer = NULL;
+    if (target_length < sizeof(in.block)) {
+        memcpy(in.block, target, target_length);  /* fast: no data block */
+    } else {
+        /* slow: one data block holding the path, the rest of it zeros */
+        buffer = kmalloc(block_size);
+        uint32_t block = buffer ? block_for_write(&in, 0, group_of_inode(dir->id)) : 0;
+        if (block == 0) {
+            kfree(buffer);
+            free_inode(number, false);
+            save_groups();
+            save_superblock();
+            return false;
+        }
+        memset(buffer, 0, block_size);
+        memcpy(buffer, target, target_length);
+        write_block(block, buffer);
+        kfree(buffer);
+    }
+    if (!write_inode(number, &in, true) || !add_entry(dir->id, name, length, number, in.mode)) {
+        return false;
+    }
+    return make_node(number, name, length, out);
+}
+
+static bool ext2_link(const struct vfs_node *dir, const char *name, size_t length,
+                      const struct vfs_node *file) {
+    struct inode in;
+    if (read_only || length > 255 || !read_inode(file->id, &in)) return false;
+    if ((in.mode & MODE_TYPE) == MODE_DIRECTORY) return false;   /* would make loops */
+    if (!add_entry(dir->id, name, length, file->id, in.mode)) return false;
+    in.links_count++;                            /* one more name for the same inode */
+    in.ctime = rtc_now();
+    return write_inode(file->id, &in, false);
+}
+
+const struct vfs_ops ext2_ops = {
+    .type     = "ext2",
+    .root     = ext2_root,
+    .lookup   = ext2_lookup,
+    .list     = ext2_list,
+    .read     = ext2_read,
+    .create   = ext2_create,
+    .write    = ext2_write,
+    .truncate = ext2_truncate,
+    .remove   = ext2_remove,
+    .rename   = ext2_rename,
+    .symlink  = ext2_symlink,
+    .link     = ext2_link,
+};
+```
+
+<ExampleFile path="step-36/src/ext2.c" />
+
+<CodeInfo>
+<What>
+- `is_fast_link` is true for a link inode with no sectors in use.
+- `ext2_read` copies a fast link's text from `in.block`, treating the 60 bytes of the array as characters.
+- `free_all_blocks` just clears `block[]` for a fast link. Deleting a link with `rm` goes through `ext2_remove`, which calls `free_all_blocks` when the link count reaches 0, so this check is what keeps `rm` safe.
+- `file_type_for` gives 2 for directories, 7 for links and 1 for files, which `e2fsck` checks against the inode.
+- `ext2_symlink` takes a free inode near the directory, sets the mode to `0xA000 | 0777` and the size to the path's length. A path under 60 bytes goes into `in.block`; a longer one goes into a new data block, padded with zeros. Then it adds the directory entry.
+- `ext2_link` adds a directory entry for an existing inode and adds one to its link count. It refuses directories.
+</What>
+<Why>
+- **Why `0777`?** A link's own permissions are never checked: what counts is the permission of the file it leads to. Linux always shows links as `lrwxrwxrwx`.
+- **Why zero-pad a slow link's block?** `e2fsck` checks that a slow link's block holds exactly `size` characters followed by zeros. A block left with old data in it would be reported as a damaged link.
+- **Why does a hard link need no new inode?** The file's data, size and times are all in the inode. A second name is only a second directory entry, which is exactly why hard links cannot cross disks.
+</Why>
+</CodeInfo>
+
+## The commands: src/cmd_files.c
+
+`ls -l` shows links, `ls` marks them with `@`, `rm` and `find` stop following them, and there are two new commands. In `mode_string` and `print_long`, replace:
+
+```c title="src/cmd_files.c (mode_string and print_long)"
+/* "drwxr-xr-x" from a mode: d for a directory, l for a symbolic link. */
+static void mode_string(uint16_t mode, char *out) {
+    uint16_t type = mode & VFS_MODE_TYPE;
+    out[0] = type == VFS_MODE_DIRECTORY ? 'd' : type == VFS_MODE_LINK ? 'l' : '-';
+    const char *letters = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
+    out[10] = '\0';
+}
+
+static void print_long(const struct vfs_node *e) {
+    char mode[11];
+    mode_string(e->mode, mode);
+    struct date_time t;
+    unix_to_date(e->mtime, &t);
+    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s", mode, e->links, e->size,
+            t.year, t.month, t.day, t.hour, t.minute, e->name, e->is_directory ? "/" : "");
+    /* A link also shows where it points: "docs -> /home/notes". */
+    char target[PATH_MAX];
+    if (vfs_is_link(e) && e->size < sizeof(target) &&
+        vfs_read(e, 0, target, e->size) == (int64_t)e->size) {
+        target[e->size] = '\0';
+        kprintf(" -> %s", target);
+    }
+    kprintf("\n");
+}
+
+/* What ls puts after a name: / for a directory, @ for a symbolic link. */
+static const char *name_mark(const struct vfs_node *e) {
+    return e->is_directory ? "/" : vfs_is_link(e) ? "@" : "";
+}
+```
+
+In `print_listing`, the column layout uses the new mark. Replace the two lines that add `"/"`:
+
+```c title="src/cmd_files.c (in print_listing)"
+            size_t n = strlen(l->entries[i].name) + strlen(name_mark(&l->entries[i])) + 2;
+```
+
+```c title="src/cmd_files.c (in print_listing)"
+            kprintf("%s%s  ", l->entries[i].name, name_mark(&l->entries[i]));
+```
+
+Add `lists_as_directory` before `is_flag`:
+
+```c title="src/cmd_files.c (before is_flag)"
+/* Does ls list what is inside `path`? Yes for a directory, and for a link
+   to one, except with -l, which shows the link itself. */
+static bool lists_as_directory(const char *path, struct vfs_node *node,
+                               const struct ls_options *o) {
+    if (node->is_directory) return true;
+    if (!vfs_is_link(node) || o->long_format) return false;
+    struct vfs_node target;
+    if (!vfs_find(path, &target) || !target.is_directory) return false;
+    *node = target;
+    return true;
+}
+```
+
+In `cmd_ls`, replace the loop over named files and the check in the loop over directories:
+
+```c title="src/cmd_files.c (in cmd_ls)"
+    /* First the files that were named, together, as "ls *.txt" wants.
+       A link is shown as itself, unless it leads to a directory and -l
+       was not given: then, as on Linux, ls lists that directory. */
+    struct listing files = { NULL, 0, 0, true };
+    for (int i = 1; i < argc; i++) {
+        if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
+        if (!vfs_find_link(path, &node)) {
+            shell_error("ls: no such file or directory: %s\n", argv[i]);
+        } else if (!lists_as_directory(path, &node, &o)) {
+```
+
+```c title="src/cmd_files.c (in cmd_ls, the directories)"
+        if (!vfs_find_link(path, &node) || !lists_as_directory(path, &node, &o)) continue;
+```
+
+In `remove_path` and `find_in`, use `vfs_find_link`:
+
+```c title="src/cmd_files.c (start of remove_path)"
+static bool remove_path(const char *path, const char *shown, bool recursive, bool ask) {
+    struct vfs_node node;
+    /* vfs_find_link: "rm -r link" removes the link, never what it points to. */
+    if (!vfs_find_link(path, &node)) return false;
+```
+
+```c title="src/cmd_files.c (start of find_in)"
+    struct vfs_node node;
+    /* Links are not followed, so a link back up the tree cannot loop. */
+    if (depth > 16 || !vfs_find_link(path, &node)) return;
+```
+
+Finally, add `ln` and `readlink` before the command table, and to it:
+
+```c title="src/cmd_files.c (ln, readlink and the table)"
+/* ---- Links --------------------------------------------------------------- */
+
+/* ln TARGET LINK makes a hard link: a second name for the same file.
+   ln -s TARGET LINK makes a symbolic link: a small file holding the text
+   TARGET, which the VFS follows. If LINK is a directory, the new name
+   goes inside it, named after TARGET. */
+static void cmd_ln(int argc, char **argv) {
+    bool symbolic = argc == 4 && strcmp(argv[1], "-s") == 0;
+    if (argc != (symbolic ? 4 : 3)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *target = argv[symbolic ? 2 : 1], *name = argv[symbolic ? 3 : 2];
+    char path[PATH_MAX], where[PATH_MAX];
+    struct vfs_node node;
+    if (!shell_path(name, path)) return;
+    if (vfs_find(path, &node) && node.is_directory) {
+        if (!path_resolve(path, base_name(target), where)) return;
+    } else {
+        memcpy(where, path, strlen(path) + 1);
+    }
+    if (vfs_find_link(where, &node)) {
+        shell_error("ln: %s already exists\n", name);
+        return;
+    }
+    if (symbolic) {
+        /* The text is stored as typed: a relative target is followed
+           from the directory the link is in, not from here. */
+        if (!vfs_symlink(target, where)) shell_error("ln: could not make %s\n", name);
+        return;
+    }
+    char existing[PATH_MAX];
+    if (!shell_path(target, existing)) return;
+    if (!vfs_find(existing, &node)) {
+        shell_error("ln: no such file: %s\n", target);
+    } else if (node.is_directory) {
+        shell_error("ln: %s is a directory (hard links to directories are not allowed; use ln -s)\n", target);
+    } else if (!vfs_link(existing, where)) {
+        shell_error("ln: could not link %s (both names must be on the same disk)\n", name);
+    }
+}
+
+static void cmd_readlink(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX], target[PATH_MAX];
+        if (!shell_path(argv[i], path)) continue;
+        if (vfs_readlink(path, target, sizeof(target)) < 0) {
+            shell_error("readlink: %s is not a symbolic link\n", argv[i]);
+        } else {
+            kprintf("%s\n", target);
+        }
+    }
+}
+
+const struct command file_commands[] = {
+    { "pwd",    "pwd",               "show the working directory",               NEEDS_FILES, cmd_pwd },
+    { "cd",     "cd [DIR | ~ | .. | -]", "change the working directory",        NEEDS_FILES, cmd_cd },
+    { "mounts", "mounts",            "list the mounted file systems",            NEEDS_FILES, cmd_mounts },
+    { "ls",     "ls [-alr] [PATH...]",  "list a directory (-a hidden, -l long, -r reverse)", NEEDS_FILES, cmd_ls },
+    { "save",   "save FILE TEXT",    "make FILE hold one line, TEXT",            NEEDS_FILES, cmd_save },
+    { "append", "append FILE TEXT",  "add a line of TEXT to the end of FILE",    NEEDS_FILES, cmd_append },
+    { "touch",  "touch FILE...",     "make empty files, or update their time",   NEEDS_FILES, cmd_touch },
+    { "mkdir",  "mkdir DIR...",      "make directories",                         NEEDS_FILES, cmd_mkdir },
+    { "rm",     "rm [-rif] PATH...", "remove files (-r directories too, -i ask, -f quiet)", NEEDS_FILES, cmd_rm },
+    { "rmdir",  "rmdir DIR...",      "remove empty directories",                 NEEDS_FILES, cmd_rmdir },
+    { "cp",     "cp [-r] FROM... TO", "copy files (-r directories too)",         NEEDS_FILES, cmd_cp },
+    { "mv",     "mv [-v] FROM... TO", "move or rename files and directories",    NEEDS_FILES, cmd_mv },
+    { "find",   "find [DIR] [-name PATTERN] [-empty] [-delete]", "search for files below DIR", NEEDS_FILES, cmd_find },
+    { "ln",     "ln [-s] TARGET LINK", "give a file another name (-s symbolic link)", NEEDS_FILES, cmd_ln },
+    { "readlink", "readlink LINK...", "show where symbolic links point",        NEEDS_FILES, cmd_readlink },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-36/src/cmd_files.c" />
+
+<CodeInfo>
+<What>
+- `mode_string` shows `l` for a link. `print_long` reads the link's target with `vfs_read` and prints ` -> target`. `name_mark` adds `@` after a link's name in the short listing, as `ls -F` does.
+- `lists_as_directory` decides whether `ls NAME` lists inside it: yes for a directory, and for a link to a directory unless `-l` was given. This is what `ls programs` and `ls -l programs` do differently.
+- `cmd_ln` makes a symbolic link with `-s`, and otherwise a hard link. If the last name is a directory, the link goes inside it, named after the target, like `ln` on Linux. It refuses a name that already exists, and explains why a hard link to a directory is refused.
+- A symbolic link stores its target exactly as typed. `ln -s notes/today.txt today` stores `notes/today.txt`, which is followed from the link's directory, not from wherever you are when you use it.
+- `cmd_readlink` prints the target of each link.
+</What>
+<Why>
+**Why store the target as typed?** A relative link keeps working when you move the whole folder it is in, or copy it to another disk. That is why software packages are full of links like `libfoo.so -> libfoo.so.1`. An absolute link (`ln -s /bin programs`) points to the same place wherever the link is.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> mkdir notes; echo hi there > notes/today.txt
+root:/home> ln -s notes/today.txt today
+root:/home> ln -s /bin programs
+root:/home> ln -s ../home/notes back
+root:/home> ls -l
+lrwxrwxrwx  1       13 2026-12-15 03:25  back -> ../home/notes
+drwxr-xr-x  2        0 2026-12-15 03:25  notes/
+lrwxrwxrwx  1        4 2026-12-15 03:25  programs -> /bin
+-rw-r--r--  1      604 2026-12-15 03:25  timeline.txt
+lrwxrwxrwx  1       15 2026-12-15 03:25  today -> notes/today.txt
+-rw-r--r--  1       66 2026-12-15 03:25  welcome.txt
+root:/home> cat today; readlink today programs
+hi there
+notes/today.txt
+/bin
+root:/home> ls programs
+cat  copy  crash  hello  printenv  twins  upper
+root:/home> cd programs; pwd; ls; cd ..
+/home/programs
+cat  copy  crash  hello  printenv  twins  upper
+root:/home> cat back/today.txt
+hi there
+root:/home> echo more >> today; cat notes/today.txt
+hi there
+more
+root:/home> ln -s loop1 loop2; ln -s loop2 loop1; cat loop1
+cat: no such file: loop1
+root:/home> ln -s nowhere dangling; cat dangling; ls -l dangling
+cat: no such file: dangling
+lrwxrwxrwx  1        7 2026-12-15 03:26  dangling -> nowhere
+root:/home> ln notes/today.txt hard.txt; ls -l notes/today.txt hard.txt
+-rw-r--r--  2       14 2026-12-15 03:25  hard.txt
+-rw-r--r--  2       14 2026-12-15 03:25  notes/today.txt
+root:/home> rm -r programs; ls /bin | wc -l; rm today; cat notes/today.txt
+      7
+hi there
+more
+```
+
+`echo more >> today` wrote through the link into `notes/today.txt`. The two links pointing at each other gave up instead of hanging. The hard link raised the link count of both names to 2, because they are the same inode. `rm -r programs` removed only the link: `/bin` still has its 7 programs. Close QEMU and run `e2fsck -fn root.img`: it checks every link's type, size and blocks, and finds nothing wrong.
+</Checkpoint>
+
+<Callout type="tip" title="See it from Linux">
+On your computer, `debugfs -R "stat /home/back" root.img` shows the inode Linux sees: `Type: symlink`, `Blockcount: 0` and `Fast link dest: "../home/notes"`.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **`rm today` corrupts the disk, or `e2fsck` reports blocks claimed twice**: `free_all_blocks` treated a fast link's text as block numbers. Check `is_fast_link` comes first.
+- **`cat back/today.txt` fails but `cat /home/notes/today.txt` works**: a relative target must start from the link's own directory (`dir` in `find_unlocked`), not from the root or the working directory.
+- **`cat loop1` freezes the kernel**: the hop counter is missing or never checked.
+- **`rm -r programs` deletes `/bin`**: `remove_path` used `vfs_find`, which followed the link into the directory. It must use `vfs_find_link`.
+- **`e2fsck` says a symlink has the wrong file type**: the directory entry needs file type 7; check `file_type_for` and that `ext2_symlink` passes `in.mode` to `add_entry`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A file's name lives in a directory entry and everything else in its inode, so a hard link is just a second entry, counted in the link count.
+- A symbolic link is an inode of its own that holds a path. Short paths fit inside the inode ("fast" links).
+- The kernel follows links while walking a path, joining a relative target to the link's own directory, and gives up after a few hops to stop loops.
+- Some operations must not follow the last link: showing it, removing it, and walking a tree.
+- Hard links cannot cross disks or point at directories; symbolic links can, but can be left dangling.
+
+**Next:** [Step 37: Pack files with tar](/build/pack-files-with-tar) packs files, directories and links into one archive file.
+</Summary>

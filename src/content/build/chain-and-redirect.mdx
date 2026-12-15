@@ -1,0 +1,1093 @@
+---
+title: "Step 32: Chain and redirect"
+description: "Finish the shell's operators: || runs a command only when the one before failed, ; runs commands one after another whatever happens, < reads a command's input from a file, and 2> and 2>> send error messages into a file."
+type: guide
+difficulty: advanced
+category: unix-shell
+order: 32
+estimatedTime: 45
+architecture: x86-64
+prerequisites:
+  - connect-commands
+related:
+  - processes-and-threads
+  - file-systems
+sources:
+  - title: GNU Bash Reference Manual – Lists of Commands
+    url: https://www.gnu.org/software/bash/manual/html_node/Lists.html
+  - title: GNU Bash Reference Manual – Redirections
+    url: https://www.gnu.org/software/bash/manual/html_node/Redirections.html
+  - title: POSIX Shell Command Language – Redirection
+    url: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_07
+---
+
+<LearningObjectives title="In this step you will">
+- Add `||` (run the next command only if this one **failed**) and `;` (run the next one whatever happened).
+- Learn how bash reads `A && B || C`: left to right, each operator looking at the last command that ran.
+- Read a command's input from a file with `<`.
+- Send error messages into a file with `2>` and `2>>`, separately from the normal output.
+- Add the `true` and `false` commands, which exist only to succeed and to fail.
+</LearningObjectives>
+
+## Three ways to join commands
+
+Step 31 had one way to join two commands: `&&`. Unix shells have three. They all look at the **exit status** of the command before: 0 means it worked, anything else means it failed.
+
+| Operator | Runs the next command | Example |
+| --- | --- | --- |
+| `A && B` | only if A **worked** | `mkdir notes && cd notes` |
+| `A \|\| B` | only if A **failed** | `cd /backup \|\| echo "no backup disk"` |
+| `A ; B` | **always** | `echo start; ls; echo done` |
+
+A line can mix them. Bash reads it from left to right, and each `&&` or `||` looks at the last command that **ran**:
+
+```text
+cd /nope && ls || echo "could not list it"
+```
+
+1. `cd /nope` fails.
+2. `&& ls`: the last result was a failure, so `ls` is **skipped**. Skipping it does not change the last result: it is still a failure.
+3. `|| echo ...`: the last result was a failure, so `echo` runs.
+
+That is why `A && B || C` works like "if A and B worked, else C", and it is also why it is not quite an if: if A works and B fails, C runs too. `;` starts a fresh list, which always runs.
+
+<Diagram
+  caption="How run_line walks cd /nope && ls || echo no; pwd"
+  chart={`flowchart LR
+  A["cd /nope"] -- "failed" --> B["&& ls: skipped, still failed"]
+  B --> C["|| echo no: runs"]
+  C -- "; always" --> D["pwd: runs"]`}
+/>
+
+<LearnMore slugs={['processes-and-threads', 'file-systems']} />
+
+## Three streams
+
+Every Unix program starts with three open files, numbered by convention:
+
+| Number | Name | Normally | Redirect with |
+| --- | --- | --- | --- |
+| 0 | standard input | the keyboard | `< file` |
+| 1 | standard output | the screen | `> file`, `>> file`, `\|` |
+| 2 | standard error | the screen | `2> file`, `2>> file` |
+
+The `2` in `2>` is literally the number of the stream. `>` is short for `1>`. Our commands are kernel functions rather than programs with file descriptors, but step 31 already gave them the same three streams: `kprintf` is output, `shell_error` is errors, and `shell_read_input` is input. So the new redirects only need to send each stream somewhere else:
+
+- `< file` reads the file and hands it to the command as if it had come down a pipe.
+- `2> file` catches what the command prints with `shell_error`, the same way `> file` catches what it prints with `kprintf`.
+
+<Callout type="note" title="Why have a separate error stream?">
+`ls *.txt > list.txt` should put file names in `list.txt`, not "ls: no such file" messages. And `make 2> errors.txt` keeps the compiler's complaints in one file while the progress messages stay on the screen. Keeping errors apart lets each go where it is useful.
+</Callout>
+
+## Catching errors too: src/print.h and src/print.c
+
+In step 31, `print_capture_start` took one buffer, for the output, and errors and questions both went to the screen through `kvprintf_screen`. Now it takes two buffers, one for the output and one for the errors, and errors get their own function, `kprintf_error`. Either buffer may be `NULL`, which means "leave that stream on the screen". Replace `print.h`:
+
+```c title="src/print.h"
+#pragma once
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* A small printf for the kernel. Supports %s %c %d %u %x %p %%,
+   the "l" size prefix (%ld, %lu, %lx), and a width such as %016lx. */
+void kprintf(const char *format, ...);
+
+/* The same, with the arguments already gathered by va_start. */
+void kvprintf(const char *format, va_list args);
+
+/* Text caught by print_capture_start, in memory from kmalloc. */
+struct captured {
+    char *data;                     /* '\0'-terminated; NULL if nothing yet */
+    size_t length, capacity;
+};
+
+/* From now on, what the calling thread prints goes into `output` instead
+   of the screen, and what it prints as errors (with kvprintf_screen) goes
+   into `errors`. Either can be NULL: that kind then stays on the screen.
+   Other threads still print to the screen. */
+void print_capture_start(struct captured *output, struct captured *errors);
+void print_capture_stop(void);
+bool print_capturing(void);
+
+/* Print an error. Errors go to the screen even while output is captured,
+   so they are seen rather than lost in a file. Only "2> file" catches them. */
+void kprintf_error(const char *format, ...);
+void kvprintf_error(const char *format, va_list args);
+
+/* Print on the screen whatever is captured: for questions to the user. */
+void kvprintf_screen(const char *format, va_list args);
+```
+
+And replace `print.c`:
+
+```c title="src/print.c"
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+#include "lock.h"
+#include "heap.h"
+#include "string.h"
+#include "thread.h"
+
+/* One kprintf at a time, so lines from different threads do not mix. */
+static struct lock print_lock;
+
+/* Where a capturing thread's output and errors go, and which thread
+   that is. */
+static struct captured *capture;
+static struct captured *error_capture;
+static struct thread *capture_thread;
+
+/* What the kvprintf running now prints: set while holding print_lock. */
+enum stream { TO_OUTPUT, TO_ERRORS, TO_SCREEN };
+static enum stream printing_to;
+
+/* Add a character to a capture, growing it when it is full. */
+static void capture_char(struct captured *into, char c) {
+    if (into->length + 2 > into->capacity) {
+        size_t capacity = into->capacity ? into->capacity * 2 : 256;
+        char *bigger = kmalloc(capacity);
+        if (bigger == NULL) return;              /* out of memory: drop it */
+        if (into->data) memcpy(bigger, into->data, into->length);
+        kfree(into->data);
+        into->data = bigger;
+        into->capacity = capacity;
+    }
+    into->data[into->length++] = c;
+    into->data[into->length] = '\0';
+}
+
+/* Every character the kernel prints goes through here. */
+static void put_char(char c) {
+    if (capture_thread && thread_current() == capture_thread && printing_to != TO_SCREEN) {
+        struct captured *into = printing_to == TO_ERRORS ? error_capture : capture;
+        if (into) {
+            capture_char(into, c);
+            return;
+        }
+    }
+    serial_putc(c);
+    console_putc(c);
+}
+
+void print_capture_start(struct captured *output, struct captured *errors) {
+    capture = output;
+    error_capture = errors;
+    capture_thread = thread_current();
+}
+
+void print_capture_stop(void) {
+    capture_thread = NULL;
+    capture = error_capture = NULL;
+}
+
+bool print_capturing(void) {
+    return capture && capture_thread && thread_current() == capture_thread;
+}
+
+static void put_string(const char *s) {
+    while (*s) put_char(*s++);
+}
+
+/* Print a number in base 10 or 16, padded to `width` with `pad`. */
+static void put_number(uint64_t value, int base, bool negative, int width, char pad) {
+    char digits[24];
+    int count = 0;
+    do {
+        digits[count++] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value != 0);
+    if (negative) digits[count++] = '-';
+    while (count < width) {
+        put_char(pad);
+        width--;
+    }
+    while (count > 0) put_char(digits[--count]);
+}
+
+void kprintf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf(format, args);
+    va_end(args);
+}
+
+void kprintf_error(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf_error(format, args);
+    va_end(args);
+}
+
+static void kvprint(enum stream stream, const char *format, va_list args);
+
+void kvprintf(const char *format, va_list args) {
+    kvprint(TO_OUTPUT, format, args);
+}
+
+void kvprintf_error(const char *format, va_list args) {
+    kvprint(TO_ERRORS, format, args);
+}
+
+void kvprintf_screen(const char *format, va_list args) {
+    kvprint(TO_SCREEN, format, args);
+}
+
+static void kvprint(enum stream stream, const char *format, va_list args) {
+    lock_acquire(&print_lock);
+    printing_to = stream;
+
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p != '%') {
+            put_char(*p);
+            continue;
+        }
+        p++;                                   /* skip the '%' */
+
+        char pad = ' ';
+        if (*p == '0') { pad = '0'; p++; }
+        int width = 0;
+        while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+        bool is_long = false;
+        if (*p == 'l') { is_long = true; p++; }
+
+        switch (*p) {
+        case 's': {
+            const char *s = va_arg(args, const char *);
+            put_string(s ? s : "(null)");
+            break;
+        }
+        case 'c':
+            put_char((char)va_arg(args, int));
+            break;
+        case 'd': {
+            int64_t v = is_long ? va_arg(args, int64_t) : va_arg(args, int);
+            uint64_t magnitude = v < 0 ? -(uint64_t)v : (uint64_t)v;
+            put_number(magnitude, 10, v < 0, width, pad);
+            break;
+        }
+        case 'u':
+            put_number(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned), 10, false, width, pad);
+            break;
+        case 'x':
+            put_number(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned), 16, false, width, pad);
+            break;
+        case 'p':
+            put_string("0x");
+            put_number((uint64_t)va_arg(args, void *), 16, false, 16, '0');
+            break;
+        case '%':
+            put_char('%');
+            break;
+        case '\0':                             /* format ended after '%' */
+            p--;
+            break;
+        default:                               /* unknown: print it as-is */
+            put_char('%');
+            put_char(*p);
+            break;
+        }
+    }
+
+    printing_to = TO_OUTPUT;
+    lock_release(&print_lock);
+}
+```
+
+<CodeInfo>
+<What>
+- `capture` and `error_capture` are the two buffers. `print_capture_start(output, errors)` sets both and remembers the capturing thread.
+- `printing_to` says which stream the `kvprintf` running now belongs to: `TO_OUTPUT`, `TO_ERRORS` or `TO_SCREEN`. It is set while `print_lock` is held, so two threads printing at once cannot mix it up.
+- `put_char` sends a character from the capturing thread into `capture` (output) or `error_capture` (errors) when that buffer exists. Everything else, and all of `TO_SCREEN`, goes to the screen and serial port.
+- `kprintf_error` and `kvprintf_error` print as errors. `kvprintf_screen` prints on the screen whatever is captured. `kprintf` and `kvprintf` print output. All four call `kvprint`, which takes the stream as its first argument.
+</What>
+<Why>
+- **Questions are not errors.** `rm -i *.txt 2> log.txt` must still show "remove a.txt? (y/n)", or you would be answering a question you cannot see. That is why there are three streams here rather than two: `shell_screen` uses `TO_SCREEN`, `shell_error` uses `TO_ERRORS`.
+- **Still only the capturing thread.** A program started with `start` keeps printing on the screen, even while the shell is catching a command's output.
+</Why>
+</CodeInfo>
+
+## The operators: src/shell.c
+
+Replace `shell.c`:
+
+```c title="src/shell.c"
+#include <stdarg.h>
+#include <stdint.h>
+#include "shell.h"
+#include "line.h"
+#include "console.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "path.h"
+#include "heap.h"
+#include "match.h"
+
+static bool disk_ready;
+static bool files_ready;
+static char cwd[PATH_MAX] = "/";
+
+const char *shell_cwd(void) {
+    return cwd;
+}
+
+void shell_set_cwd(const char *path) {
+    memcpy(cwd, path, strlen(path) + 1);         /* already a full path */
+}
+
+bool shell_path(const char *input, char *out) {
+    if (path_resolve(cwd, input, out)) return true;
+    shell_error("Path too long: %s\n", input);
+    return false;
+}
+
+/* ---- Errors and input ---------------------------------------------------- */
+
+static bool command_failed;         /* set by shell_error; "&&" looks at it */
+static bool have_piped_input;       /* is there a pipe into this command?   */
+static const char *piped_data;      /* what came down it (may be NULL)      */
+static size_t piped_length;
+
+void shell_failed(void) {
+    command_failed = true;
+}
+
+void shell_error(const char *format, ...) {
+    command_failed = true;
+    va_list args;
+    va_start(args, format);
+    kvprintf_error(format, args);
+    va_end(args);
+}
+
+void shell_screen(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf_screen(format, args);
+    va_end(args);
+}
+
+char *shell_read_input(void) {
+    if (have_piped_input) {                      /* "ls | grep x": a copy of ls's output */
+        char *copy = kmalloc(piped_length + 1);
+        if (copy == NULL) return NULL;
+        if (piped_length > 0) memcpy(copy, piped_data, piped_length);
+        copy[piped_length] = '\0';
+        return copy;
+    }
+    /* No pipe: read lines from the keyboard, as "cat > notes.txt" does. */
+    shell_screen("(Type lines. Ctrl+D on an empty line ends, Ctrl+C cancels.)\n");
+    size_t length = 0, capacity = 256;
+    char *text = kmalloc(capacity);
+    char line[LINE_MAX];
+    if (text == NULL) return NULL;
+    for (;;) {
+        enum line_result result = line_read("", line, NULL);
+        if (result == LINE_END) break;
+        if (result == LINE_CANCELLED) {
+            kfree(text);
+            shell_failed();
+            return NULL;
+        }
+        size_t n = strlen(line);
+        if (length + n + 2 > capacity) {         /* full: make it twice as big */
+            char *bigger = kmalloc(capacity * 2);
+            if (bigger == NULL) break;
+            memcpy(bigger, text, length);
+            kfree(text);
+            text = bigger;
+            capacity *= 2;
+        }
+        memcpy(text + length, line, n);
+        length += n;
+        text[length++] = '\n';
+    }
+    text[length] = '\0';
+    return text;
+}
+
+/* ---- The commands the shell itself provides ----------------------------- */
+
+static void cmd_help(int argc, char **argv);
+static void cmd_history(int argc, char **argv);
+static void cmd_man(int argc, char **argv);
+
+static void cmd_clear(int argc, char **argv) {
+    (void)argc; (void)argv;
+    console_clear();
+}
+
+/* true and false do nothing but succeed or fail: handy with && and ||. */
+static void cmd_true(int argc, char **argv) {
+    (void)argc; (void)argv;
+}
+
+static void cmd_false(int argc, char **argv) {
+    (void)argc; (void)argv;
+    shell_failed();
+}
+
+static const struct command shell_commands[] = {
+    { "help",    "help [COMMAND]", "list the commands, or explain one", NEEDS_NOTHING, cmd_help },
+    { "man",     "man COMMAND",    "the manual page for a command (or: COMMAND --help)", NEEDS_NOTHING, cmd_man },
+    { "history", "history",        "list the commands you typed, numbered for !N", NEEDS_NOTHING, cmd_history },
+    { "true",    "true",           "do nothing, and succeed",       NEEDS_NOTHING, cmd_true },
+    { "false",   "false",          "do nothing, and fail",          NEEDS_NOTHING, cmd_false },
+    { "clear",   "clear",          "clear the screen (or press Ctrl+L)", NEEDS_NOTHING, cmd_clear },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands,
+};
+#define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
+
+static const struct command *find_command(const char *name) {
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            if (strcmp(c->name, name) == 0) return c;
+        }
+    }
+    return NULL;
+}
+
+static void cmd_help(int argc, char **argv) {
+    if (argc > 1) {
+        const struct command *c = find_command(argv[1]);
+        if (c == NULL) shell_error("help: no command called %s\n", argv[1]);
+        else kprintf("%s\n  %s\n", c->usage, c->about);
+        return;
+    }
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            kprintf("  %s", c->usage);
+            for (size_t i = strlen(c->usage); i < 22; i++) kprintf(" ");   /* line up */
+            kprintf("%s\n", c->about);
+        }
+    }
+    kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+    kprintf("Join commands: A && B, A || B, A ; B, A | B. Quote with \"...\".\n");
+    kprintf("Redirect: A > FILE, A >> FILE, A < FILE, A 2> FILE, A 2>> FILE.\n");
+    kprintf("Patterns: * and ? match names, {1..10} counts. Try: man ls\n");
+}
+
+static void cmd_man(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const struct command *c = find_command(argv[1]);
+    if (c == NULL) {
+        shell_error("man: no manual page for %s\n", argv[1]);
+        return;
+    }
+    kprintf("NAME\n    %s - %s\n\nUSAGE\n    %s\n", c->name, c->about, c->usage);
+    if (c->needs != NEEDS_NOTHING) {
+        kprintf("\nNEEDS\n    %s\n", c->needs == NEEDS_DISK ? "a disk" : "a mounted file system");
+    }
+}
+
+static void cmd_history(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int n = line_history_first(); n <= line_history_last(); n++) {
+        kprintf("%5d  %s\n", n, line_history_get(n));
+    }
+}
+
+void shell_usage(const char *name) {
+    const struct command *c = find_command(name);
+    if (c) shell_error("Usage: %s\n", c->usage);
+    else shell_failed();
+}
+
+void shell_join(int argc, char **argv, int from, char *out, size_t size) {
+    size_t used = 0;
+    for (int i = from; i < argc; i++) {
+        for (const char *p = argv[i]; *p && used + 1 < size; p++) out[used++] = *p;
+        if (i + 1 < argc && used + 1 < size) out[used++] = ' ';
+    }
+    out[used] = '\0';
+}
+
+/* ---- Tab completion ----------------------------------------------------- */
+
+static line_add_fn adding;          /* where completions go */
+static char completion_dir[LINE_MAX];   /* the "docs/" part of "docs/A-L" */
+
+static bool add_file(const struct vfs_node *entry, void *context) {
+    (void)context;
+    char candidate[MATCH_MAX];
+    size_t dir_length = strlen(completion_dir);
+    size_t name_length = strlen(entry->name);
+    if (dir_length + name_length + 2 > sizeof(candidate)) return true;
+    memcpy(candidate, completion_dir, dir_length);
+    memcpy(candidate + dir_length, entry->name, name_length);
+    size_t n = dir_length + name_length;
+    if (entry->is_directory) candidate[n++] = '/';
+    candidate[n] = '\0';
+    adding(candidate);
+    return true;
+}
+
+static void complete(const char *word, size_t length, int word_number, line_add_fn add) {
+    if (word_number == 0) {                      /* the first word: a command */
+        for (size_t t = 0; t < TABLE_COUNT; t++) {
+            for (const struct command *c = tables[t]; c->name; c++) add(c->name);
+        }
+        return;
+    }
+    if (!files_ready) return;
+    /* Any later word: a path. List the directory part, offer the names in it. */
+    size_t slash = length;
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    memcpy(completion_dir, word, slash);
+    completion_dir[slash] = '\0';
+    adding = add;
+    char dir[PATH_MAX];                          /* relative to the working directory */
+    if (path_resolve(cwd, slash ? completion_dir : ".", dir)) vfs_list(dir, add_file, NULL);
+}
+
+/* ---- Reading a line into tokens ------------------------------------------ */
+
+/* A line such as  grep -i "red hat" notes.txt | head -3 > top.txt  is
+   first cut into tokens: words, and the operators between commands. */
+enum token_kind {
+    TOKEN_WORD,
+    TOKEN_PIPE,                     /* |   the output of one is the input of the next */
+    TOKEN_AND,                      /* &&  run the next only if this one worked       */
+    TOKEN_OR,                       /* ||  run the next only if this one failed       */
+    TOKEN_THEN,                     /* ;   run the next whatever happened             */
+    TOKEN_TO_FILE,                  /* >   output into a file, replacing it            */
+    TOKEN_ADD_TO_FILE,              /* >>  output onto the end of a file               */
+    TOKEN_FROM_FILE,                /* <   input from a file                           */
+    TOKEN_ERRORS_TO_FILE,           /* 2>  errors into a file, replacing it            */
+    TOKEN_ADD_ERRORS_TO_FILE,       /* 2>> errors onto the end of a file               */
+};
+
+/* How each operator is written, for error messages. */
+static const char *const operator_names[] = {
+    [TOKEN_PIPE] = "|", [TOKEN_AND] = "&&", [TOKEN_OR] = "||", [TOKEN_THEN] = ";",
+    [TOKEN_TO_FILE] = ">", [TOKEN_ADD_TO_FILE] = ">>", [TOKEN_FROM_FILE] = "<",
+    [TOKEN_ERRORS_TO_FILE] = "2>", [TOKEN_ADD_ERRORS_TO_FILE] = "2>>",
+};
+
+struct token {
+    enum token_kind kind;
+    char *text;                     /* TOKEN_WORD: the word, without its quotes */
+    bool quoted;                    /* quoted words are not expanded            */
+};
+
+#define MAX_TOKENS 64
+static char token_space[LINE_MAX * 2];  /* the words, each ending in '\0' */
+
+static bool is_operator(char c) {
+    return c == '|' || c == '&' || c == '>' || c == '<' || c == ';';
+}
+
+/* Operators that join two commands, rather than redirect one. */
+static bool joins_commands(enum token_kind kind) {
+    return kind == TOKEN_PIPE || kind == TOKEN_AND || kind == TOKEN_OR || kind == TOKEN_THEN;
+}
+
+/* Every |, && and || needs a command on both sides: "ls |" and
+   "a && && b" are mistakes. ";" only needs one before it, so "ls;" is
+   fine. Check the whole line before running any of it. */
+static bool check_operators(const struct token *tokens, int count) {
+    for (int i = 0; i < count; i++) {
+        if (!joins_commands(tokens[i].kind)) continue;
+        bool before = i > 0 && tokens[i - 1].kind == TOKEN_WORD;
+        bool after = i + 1 < count && !joins_commands(tokens[i + 1].kind);
+        if (tokens[i].kind == TOKEN_THEN && i + 1 == count) after = true;
+        if (!before || !after) {
+            shell_error("%s needs a command on both sides\n", operator_names[tokens[i].kind]);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Cut `line` into tokens. Returns how many, or -1 after printing an error. */
+static int tokenize(const char *line, struct token *tokens) {
+    int count = 0;
+    size_t used = 0;
+    const char *p = line;
+    for (;;) {
+        while (*p == ' ') p++;
+        if (*p == '\0') return count;
+        if (count == MAX_TOKENS) {
+            shell_error("Too many words and operators: at most %d\n", MAX_TOKENS);
+            return -1;
+        }
+        struct token *t = &tokens[count++];
+        t->text = NULL;
+        t->quoted = false;
+        /* Longest first: "2>>" before "2>", "||" before "|". "2>" only
+           counts at the start of a word, so "file2>x" is file2 then >. */
+        if (p[0] == '2' && p[1] == '>' && p[2] == '>') { t->kind = TOKEN_ADD_ERRORS_TO_FILE; p += 3; continue; }
+        if (p[0] == '2' && p[1] == '>')  { t->kind = TOKEN_ERRORS_TO_FILE; p += 2; continue; }
+        if (p[0] == '&' && p[1] == '&')  { t->kind = TOKEN_AND;         p += 2; continue; }
+        if (p[0] == '|' && p[1] == '|')  { t->kind = TOKEN_OR;          p += 2; continue; }
+        if (p[0] == '>' && p[1] == '>')  { t->kind = TOKEN_ADD_TO_FILE; p += 2; continue; }
+        if (p[0] == '>')                 { t->kind = TOKEN_TO_FILE;     p += 1; continue; }
+        if (p[0] == '<')                 { t->kind = TOKEN_FROM_FILE;   p += 1; continue; }
+        if (p[0] == '|')                 { t->kind = TOKEN_PIPE;        p += 1; continue; }
+        if (p[0] == ';')                 { t->kind = TOKEN_THEN;        p += 1; continue; }
+        if (p[0] == '&') {
+            shell_error("& on its own (run in the background) is not supported: use start\n");
+            return -1;
+        }
+        /* A word: runs until a space or an operator, outside quotes.
+           Quotes can sit inside a word: say"hello world" is one word. */
+        t->kind = TOKEN_WORD;
+        t->text = token_space + used;
+        while (*p && *p != ' ' && !is_operator(*p)) {
+            if (*p == '"' || *p == '\'') {
+                char quote = *p++;
+                t->quoted = true;
+                while (*p && *p != quote) token_space[used++] = *p++;
+                if (*p != quote) {
+                    shell_error("Missing closing %c\n", quote);
+                    return -1;
+                }
+                p++;
+            } else {
+                token_space[used++] = *p++;
+            }
+        }
+        token_space[used++] = '\0';
+    }
+}
+
+/* ---- Expanding words: {001..100}, * and ? -------------------------------- */
+
+/* The words of one command, after expansion, live in `word_space`. */
+static char word_space[8192];
+static size_t word_used;
+
+struct words {
+    char *argv[MAX_ARGS];
+    int argc;
+};
+
+static bool add_word(struct words *w, const char *text, size_t length) {
+    if (w->argc == MAX_ARGS || word_used + length + 1 > sizeof(word_space)) {
+        shell_error("Too many words: at most %d\n", MAX_ARGS);
+        return false;
+    }
+    char *copy = word_space + word_used;
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    word_used += length + 1;
+    w->argv[w->argc++] = copy;
+    return true;
+}
+
+/* For the vfs_list callback: what to match and where the names go. */
+struct glob {
+    struct words *words;
+    const char *dir;                /* "docs/" in "docs/a*.txt", or "" */
+    const char *pattern;            /* "*.txt"                          */
+    bool ok;
+};
+
+static bool add_match(const struct vfs_node *entry, void *context) {
+    struct glob *g = context;
+    /* Names starting with '.' are hidden: only ".*" patterns find them. */
+    if (entry->name[0] == '.' && g->pattern[0] != '.') return true;
+    if (!wildcard_match(g->pattern, entry->name)) return true;
+    char full[PATH_MAX];
+    size_t d = strlen(g->dir), n = strlen(entry->name);
+    if (d + n + 1 > sizeof(full)) return true;
+    memcpy(full, g->dir, d);
+    memcpy(full + d, entry->name, n + 1);
+    g->ok = add_word(g->words, full, d + n);
+    return g->ok;
+}
+
+/* "*.txt" becomes every name that fits, sorted. A word without * or ?,
+   or one that fits nothing, stays as it is. */
+static bool expand_wildcards(struct words *w, const char *word) {
+    size_t length = strlen(word);
+    if (!has_wildcards(word) || !files_ready) return add_word(w, word, length);
+    size_t slash = length;                       /* the pattern is after the last '/' */
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    char dir_part[PATH_MAX], dir[PATH_MAX];
+    if (slash >= sizeof(dir_part)) return add_word(w, word, length);
+    memcpy(dir_part, word, slash);
+    dir_part[slash] = '\0';
+    if (has_wildcards(dir_part) || !path_resolve(cwd, slash ? dir_part : ".", dir)) {
+        return add_word(w, word, length);        /* a pattern in a directory name: not supported */
+    }
+    int first = w->argc;
+    struct glob g = { w, dir_part, word + slash, true };
+    vfs_list(dir, add_match, &g);
+    if (!g.ok) return false;
+    if (w->argc == first) return add_word(w, word, length);   /* no match: keep it */
+    /* Sort what was added, so "rm file-*" goes in order. */
+    for (int i = first + 1; i < w->argc; i++) {
+        char *e = w->argv[i];
+        int j = i - 1;
+        while (j >= first && strcmp(w->argv[j], e) > 0) {
+            w->argv[j + 1] = w->argv[j];
+            j--;
+        }
+        w->argv[j + 1] = e;
+    }
+    return true;
+}
+
+/* Read a number at *p, moving past it; false if there are no digits. */
+static bool read_number(const char **p, int *out, size_t *digits) {
+    int n = 0;
+    *digits = 0;
+    while (**p >= '0' && **p <= '9') {
+        n = n * 10 + (*(*p)++ - '0');
+        (*digits)++;
+    }
+    *out = n;
+    return *digits > 0;
+}
+
+/* "file-{001..100}.txt" becomes file-001.txt, file-002.txt, ... file-100.txt.
+   Each result then has its wildcards expanded. */
+static bool expand_word(struct words *w, const char *word) {
+    const char *open = word;
+    while (*open && *open != '{') open++;
+    const char *p = open + 1;
+    int from, to;
+    size_t from_digits, to_digits;
+    if (*open != '{' || !read_number(&p, &from, &from_digits) || p[0] != '.' || p[1] != '.') {
+        return expand_wildcards(w, word);        /* no {A..B} here */
+    }
+    p += 2;
+    if (!read_number(&p, &to, &to_digits) || *p != '}') return expand_wildcards(w, word);
+    const char *after = p + 1;                   /* the ".txt" part */
+
+    /* A leading zero, as in 001, means: pad every number to that width. */
+    size_t width = 0;
+    if ((open[1] == '0' && from_digits > 1) || (p[-to_digits] == '0' && to_digits > 1)) {
+        width = from_digits > to_digits ? from_digits : to_digits;
+    }
+    int step = from <= to ? 1 : -1;              /* {5..1} counts down */
+    for (int n = from; ; n += step) {
+        char made[LINE_MAX + 16];
+        size_t used = open - word;
+        if (used >= sizeof(made) - 16) return expand_wildcards(w, word);
+        memcpy(made, word, used);                /* the "file-" part */
+        char digits[12];
+        size_t count = 0;
+        int v = n;
+        do { digits[count++] = '0' + v % 10; v /= 10; } while (v > 0);
+        while (count < width) digits[count++] = '0';
+        while (count > 0) made[used++] = digits[--count];
+        size_t rest = strlen(after);
+        if (used + rest >= sizeof(made)) return expand_wildcards(w, word);
+        memcpy(made + used, after, rest + 1);
+        if (!expand_wildcards(w, made)) return false;
+        if (n == to) return true;
+    }
+}
+
+/* ---- Running commands ----------------------------------------------------- */
+
+static bool run_words(struct words *w) {
+    if (w->argc == 0) return true;               /* only "> file": nothing to run */
+    const struct command *c = find_command(w->argv[0]);
+    if (c == NULL) {
+        shell_error("Unknown command: %s (type help)\n", w->argv[0]);
+    } else if (c->needs == NEEDS_DISK && !disk_ready) {
+        shell_error("No disk.\n");
+    } else if (c->needs == NEEDS_FILES && !files_ready) {
+        shell_error("No file system.\n");
+    } else if (w->argc > 1 && strcmp(w->argv[1], "--help") == 0) {
+        kprintf("Usage: %s\n  %s\n", c->usage, c->about);
+    } else {
+        c->run(w->argc, w->argv);
+    }
+    return !command_failed;
+}
+
+/* Where one command's input, output and errors come from and go to. */
+struct redirects {
+    const char *input;              /* "< file", or NULL           */
+    const char *output;             /* "> file" or ">> file"       */
+    bool append_output;
+    const char *errors;             /* "2> file" or "2>> file"     */
+    bool append_errors;
+};
+
+/* Write what was caught into the file a redirect named. */
+static bool save_caught(const char *file, struct captured *caught, bool append) {
+    bool ok = shell_write_file(file, caught->data ? caught->data : "", caught->length, append);
+    kfree(caught->data);
+    *caught = (struct captured){ NULL, 0, 0 };
+    return ok;
+}
+
+/* Run one command of a pipeline: the tokens up to a "|" or the end.
+   `input` is what the command before it printed (NULL if there was none).
+   With `to_pipe`, what this one prints is caught in *output for the next. */
+static bool run_stage(struct token *tokens, int count, const struct captured *input,
+                      bool to_pipe, struct captured *output) {
+    static struct words w;
+    w.argc = 0;
+    word_used = 0;
+    struct redirects r = { NULL, NULL, false, NULL, false };
+    for (int i = 0; i < count; i++) {
+        enum token_kind kind = tokens[i].kind;
+        if (kind == TOKEN_WORD) {
+            bool ok = tokens[i].quoted ? add_word(&w, tokens[i].text, strlen(tokens[i].text))
+                                       : expand_word(&w, tokens[i].text);
+            if (!ok) return false;
+            continue;
+        }
+        /* A redirect: the next token is the file's name. */
+        if (i + 1 == count || tokens[i + 1].kind != TOKEN_WORD) {
+            shell_error("%s needs a file name after it\n", operator_names[kind]);
+            return false;
+        }
+        const char *file = tokens[++i].text;
+        if (kind == TOKEN_FROM_FILE) {
+            r.input = file;
+        } else if (kind == TOKEN_TO_FILE || kind == TOKEN_ADD_TO_FILE) {
+            r.output = file;
+            r.append_output = kind == TOKEN_ADD_TO_FILE;
+        } else {
+            r.errors = file;
+            r.append_errors = kind == TOKEN_ADD_ERRORS_TO_FILE;
+        }
+    }
+
+    /* "< file": the file's text is the input, in place of any pipe. */
+    struct captured from_file = { NULL, 0, 0 };
+    if (r.input) {
+        char path[PATH_MAX];
+        struct vfs_node file;
+        if (!shell_path(r.input, path)) return false;
+        if (!vfs_find(path, &file) || file.is_directory ||
+            (from_file.data = (char *)vfs_read_file(&file)) == NULL) {
+            shell_error("%s: cannot read it\n", r.input);
+            return false;
+        }
+        from_file.length = file.size;
+        input = &from_file;
+    }
+
+    /* Catch the output if it goes on to a pipe or into a file, and the
+       errors if they go into a file. */
+    struct captured caught = { NULL, 0, 0 }, caught_errors = { NULL, 0, 0 };
+    bool catch_output = to_pipe || r.output != NULL;
+    if (catch_output || r.errors) {
+        print_capture_start(catch_output ? &caught : NULL, r.errors ? &caught_errors : NULL);
+    }
+    have_piped_input = input != NULL;
+    piped_data = input ? input->data : NULL;
+    piped_length = input ? input->length : 0;
+    command_failed = false;
+
+    bool ok = run_words(&w);
+
+    print_capture_stop();
+    have_piped_input = false;
+    kfree(from_file.data);
+    /* Save the errors first: if writing the output fails, that error
+       message should still reach the screen. */
+    if (r.errors && !save_caught(r.errors, &caught_errors, r.append_errors)) ok = false;
+    if (r.output && !save_caught(r.output, &caught, r.append_output)) ok = false;
+    if (to_pipe) *output = caught;               /* empty after "> file" */
+    else kfree(caught.data);
+    return ok;
+}
+
+/* Run "A | B | C": each command's output is the input of the next.
+   True if the last one worked. */
+static bool run_pipeline(struct token *tokens, int count) {
+    struct captured input = { NULL, 0, 0 };
+    bool have_input = false, ok = true;
+    int start = 0;
+    for (;;) {
+        int end = start;
+        while (end < count && tokens[end].kind != TOKEN_PIPE) end++;
+        bool last = end == count;
+        struct captured output = { NULL, 0, 0 };
+        ok = run_stage(tokens + start, end - start, have_input ? &input : NULL,
+                       !last, &output);
+        kfree(input.data);                       /* the input has been read */
+        if (last) return ok;
+        input = output;
+        have_input = true;
+        start = end + 1;
+    }
+}
+
+/* Run a whole line. ";" splits it into lists that always run. Inside a
+   list, "&&" runs the next pipeline only if the last one that ran worked,
+   and "||" only if it failed. So "cd x && ls || echo no" prints "no" if
+   either cd or ls failed, just as in bash. */
+static void run_line(const char *line) {
+    static struct token tokens[MAX_TOKENS];
+    int count = tokenize(line, tokens);
+    if (count < 0 || !check_operators(tokens, count)) return;
+    bool worked = true;
+    enum token_kind before = TOKEN_THEN;         /* what joins this pipeline to the last */
+    int start = 0;
+    while (start < count) {
+        int end = start;
+        while (end < count && tokens[end].kind != TOKEN_AND &&
+               tokens[end].kind != TOKEN_OR && tokens[end].kind != TOKEN_THEN) end++;
+        bool run = before == TOKEN_THEN || (before == TOKEN_AND && worked) ||
+                   (before == TOKEN_OR && !worked);
+        if (run) worked = run_pipeline(tokens + start, end - start);
+        if (end == count) break;
+        before = tokens[end].kind;
+        start = end + 1;
+    }
+}
+
+/* "!!" is the last command, "!N" is command number N from `history`.
+   Returns false if there is no such command. */
+static bool expand_history(char *line) {
+    if (line[0] != '!') return true;
+    const char *found;
+    if (strcmp(line, "!!") == 0) {
+        found = line_history_get(line_history_last());
+    } else {
+        int n = 0;
+        for (const char *p = line + 1; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        found = line_history_get(n);
+    }
+    if (found == NULL) {
+        shell_error("%s: no such command in the history\n", line);
+        return false;
+    }
+    memcpy(line, found, strlen(found) + 1);
+    kprintf("%s\n", line);                       /* show what is being run */
+    return true;
+}
+
+void shell_run(bool have_disk, bool have_files) {
+    char line[LINE_MAX];
+    char prompt[PATH_MAX + 8];
+    disk_ready = have_disk;
+    files_ready = have_files;
+    struct vfs_node home;                        /* start at home, if there is one */
+    if (files_ready && vfs_find(HOME_DIR, &home) && home.is_directory) shell_set_cwd(HOME_DIR);
+    kprintf("\nType help and press Enter.\n");
+    for (;;) {
+        /* The prompt shows where you are, such as "root:/home> ". */
+        size_t n = strlen(cwd);
+        memcpy(prompt, "root:", 5);
+        memcpy(prompt + 5, cwd, n);
+        memcpy(prompt + 5 + n, "> ", 3);
+        enum line_result result = line_read(prompt, line, complete);
+        if (result == LINE_END) {
+            kprintf("(Ctrl+D ends a session, but this shell is all there is. Type reboot to restart.)\n");
+            continue;
+        }
+        size_t length = strlen(line);            /* Tab can leave a space at the end */
+        while (length > 0 && line[length - 1] == ' ') line[--length] = '\0';
+        if (result == LINE_CANCELLED || !expand_history(line)) continue;
+        line_history_add(line);
+        run_line(line);
+    }
+}
+```
+
+<ExampleFile path="step-32/src/shell.c" />
+
+<CodeInfo>
+<What>
+- **Errors as errors.** `shell_error` now prints with `kvprintf_error`, so `2>` can catch it. `shell_screen` keeps `kvprintf_screen`.
+- **New tokens.** `TOKEN_OR` (`||`), `TOKEN_THEN` (`;`), `TOKEN_FROM_FILE` (`<`), `TOKEN_ERRORS_TO_FILE` (`2>`) and `TOKEN_ADD_ERRORS_TO_FILE` (`2>>`). `operator_names` turns a token back into its text for error messages.
+- **Longest first.** `tokenize` checks `2>>` before `2>`, `||` before `|`, and `>>` before `>`. Otherwise `||` would be read as two pipes.
+- **`2>` only at the start of a word.** The check for `2>` happens where a new token starts, so `file2>x` is the word `file2` followed by `>`. Bash does the same.
+- **A lone `&`** gets a clear message: in bash it means "run in the background", which our `start` command does for programs.
+- **`check_operators`** lets `;` end a line (`ls;` is fine) but still needs a command before it. `|`, `&&` and `||` need commands on both sides.
+- **`struct redirects`** collects one command's redirects: an input file, an output file, an errors file, and whether each adds to the end.
+- **`run_stage`** reads the `<` file into `from_file` and uses it as the command's input, in place of any pipe. It catches output if it goes to a pipe or a file, and errors if they go to a file. After the command, `save_caught` writes each buffer into its file.
+- **`run_line`** cuts the line at `&&`, `||` and `;`. `before` remembers which operator came before the current pipeline, and `worked` the result of the last pipeline that ran. A skipped pipeline leaves `worked` as it was.
+- **`true` and `false`** do nothing; `false` calls `shell_failed()`.
+</What>
+<Why>
+- **Why save the errors first?** If writing the output file fails, that failure is reported with `shell_error`. By then the errors file is already saved and the capture has stopped, so the message reaches the screen instead of vanishing.
+- **Why does `<` replace the pipe?** In `ls | wc < file`, bash also gives `wc` the file, not the pipe: the redirect is set up after the pipe, so it wins.
+- **Why `true` and `false`?** They make the operators easy to test (`false || echo yes`), and shell scripts use them as "always" and "never" conditions.
+</Why>
+</CodeInfo>
+
+<Callout type="tip" title="Where to look for each operator">
+Search `shell.c` for `TOKEN_OR` to see every place `||` matters: the token list, `operator_names`, `tokenize`, `joins_commands` and `run_line`. Adding an operator to a shell always touches the same places: the tokenizer, the checks, and the code that runs it.
+</Callout>
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> cd /nope || echo "no such place"
+cd: no such directory: /nope
+no such place
+root:/home> ls nope.txt || echo missing && echo after
+ls: no such file or directory: nope.txt
+missing
+after
+root:/home> false && echo yes || echo no
+no
+root:/home> echo one; false; echo two;
+one
+two
+root:/home> cat nope.txt 2> errors.txt; cat errors.txt
+cat: no such file: nope.txt
+root:/home> ls welcome.txt nope.txt > out.txt 2> err.txt
+root:/home> cat out.txt; echo ---; cat err.txt
+welcome.txt
+---
+ls: no such file or directory: nope.txt
+root:/home> cat nope 2>> err.txt; wc -l err.txt
+      2 err.txt
+root:/home> wc -l < timeline.txt
+     15
+root:/home> grep -i unix < timeline.txt | wc -l
+      4
+root:/home> rm -i out.txt 2> log.txt
+rm: remove out.txt? (y/n) y
+root:/home> cat log.txt; ls out.txt
+ls: no such file or directory: out.txt
+root:/home> sort & ls
+& on its own (run in the background) is not supported: use start
+root:/home> ls ; ; ls
+; needs a command on both sides
+root:/home> cd /bin && ls || echo nope; pwd
+cat  copy  crash  hello  twins
+/bin
+```
+
+`ls welcome.txt nope.txt > out.txt 2> err.txt` split one command's results into two files: the name it found went into `out.txt`, the complaint into `err.txt`. `cat nope.txt 2> errors.txt` printed nothing on the screen, because its only output was an error. `rm -i` still asked its question on the screen, and `log.txt` stayed empty. Close QEMU and `e2fsck -fn root.img` still finds nothing wrong.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **`a || b` runs both, or neither**: `tokenize` must check for `||` before `|`, or the line becomes two pipes with nothing between them.
+- **`false && echo yes || echo no` prints nothing**: a skipped pipeline must not change `worked`. Only set it when `run` is true.
+- **`2> err.txt` creates the file but it stays empty**: the error was printed with `kprintf` or `shell_screen` rather than `shell_error`, so it was not an error as far as `put_char` knows. `shell_error` must call `kvprintf_error`.
+- **`rm -i x 2> log` asks nothing and waits**: the question went into `log`. `shell_screen` must call `kvprintf_screen`, which uses `TO_SCREEN`.
+- **`echo hi;` says `;` needs a command**: `check_operators` must allow `;` at the very end of the line.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- `&&`, `||` and `;` all look at the exit status of the last command that ran: 0 is success, anything else is failure. Skipped commands do not change it.
+- Unix gives every program three streams: 0 standard input, 1 standard output, 2 standard error. `<`, `>` and `2>` point them at files.
+- Errors have their own stream so they are seen even when the output goes into a file, and so they can be saved on their own.
+- Questions for the user are neither output nor errors: they must always reach the screen.
+
+**Next:** [Step 33: Use variables](/build/use-variables) adds variables such as `$HOME` and `$?`, `export`, and quotes that decide where variables are filled in.
+</Summary>

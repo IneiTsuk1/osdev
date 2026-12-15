@@ -1,0 +1,291 @@
+/* Commands about the machine, threads and programs. */
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+
+/* Read a decimal number. False if `text` is not one. */
+static bool parse_number(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+static void cmd_echo(int argc, char **argv) {
+    /* Word by word, so a long list such as {001..100} is not cut short. */
+    for (int i = 1; i < argc; i++) kprintf(i + 1 < argc ? "%s " : "%s", argv[i]);
+    kprintf("\n");
+}
+
+static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const month_names[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+static void cmd_date(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint32_t now = rtc_now();
+    struct date_time t;
+    unix_to_date(now, &t);
+    kprintf("%s %d %s %d %02d:%02d:%02d UTC\n", day_names[day_of_week(now)], t.day,
+            month_names[t.month - 1], t.year, t.hour, t.minute, t.second);
+}
+
+static void cmd_whoami(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* There are no user accounts yet: everything runs as the all-powerful
+       user that Unix calls root. (Changing $USER does not change that.) */
+    kprintf("root\n");
+}
+
+static void cmd_uptime(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t t = timer_ticks();
+    kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+}
+
+static void cmd_mem(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+}
+
+static void cmd_lspci(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pci_list();
+}
+
+static void cmd_disk(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                    ata_sector_count(d), ata_sector_count(d) / 2048);
+    }
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void cmd_sector(int argc, char **argv) {
+    uint32_t lba;
+    if (argc != 2 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        shell_error("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put some text at the start of a sector of disk 0, and zeros after it. */
+static void cmd_write(int argc, char **argv) {
+    uint32_t lba;
+    if (argc < 3 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else shell_error("Could not write sector %u\n", lba);
+}
+
+static void cmd_ps(int argc, char **argv) {
+    (void)argc; (void)argv;
+    thread_list();
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct thread *t = thread_create("primes", count_primes, NULL);
+    if (t) kprintf("Started thread %d\n", t->id);
+    else shell_error("Out of memory\n");
+}
+
+static void cmd_sleep(int argc, char **argv) {
+    uint32_t seconds;
+    if (argc != 2 || !parse_number(argv[1], &seconds)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    thread_sleep(seconds * 1000);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void cmd_race(int argc, char **argv) {
+    bool use_lock = argc == 2 && strcmp(argv[1], "lock") == 0;
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. argv[1] is its
+   path; the words after it are its arguments. If `wait` is true, wait
+   until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+static void run_program(int argc, char **argv, bool wait) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    /* A name with no '/' in it, such as "cat", means a program in /bin. */
+    char path[PATH_MAX];
+    bool has_slash = false;
+    for (const char *p = argv[1]; *p; p++) if (*p == '/') has_slash = true;
+    if (has_slash) {
+        if (!shell_path(argv[1], path)) return;
+    } else {
+        if (strlen(argv[1]) + 6 > sizeof(path)) return;
+        memcpy(path, "/bin/", 5);
+        memcpy(path + 5, argv[1], strlen(argv[1]) + 1);
+    }
+    char args[ARGS_MAX];
+    shell_join(argc, argv, 2, args, sizeof(args));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        shell_error("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        shell_error("Could not read %s\n", path);
+        return;
+    }
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd());
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        shell_error("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    /* Wait for it without using the CPU, but look at the keyboard every
+       20 ms: Ctrl+C stops the program. Other keys are thrown away. */
+    while (thread_exists(id)) {
+        if (keyboard_poll() == CTRL('c')) {
+            thread_kill(id);
+            kprintf("^C\n");
+            break;
+        }
+        thread_sleep(20);
+    }
+}
+
+static void cmd_run(int argc, char **argv) {
+    run_program(argc, argv, true);
+}
+
+static void cmd_start(int argc, char **argv) {
+    run_program(argc, argv, false);
+}
+
+static void cmd_kill(int argc, char **argv) {
+    uint32_t id;
+    if (argc != 2 || !parse_number(argv[1], &id)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_reboot(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+const struct command system_commands[] = {
+    { "echo",   "echo TEXT...",      "print TEXT (echo TEXT > FILE saves it)", NEEDS_NOTHING, cmd_echo },
+    { "date",   "date",              "show the date and time (from the CMOS clock)", NEEDS_NOTHING, cmd_date },
+    { "whoami", "whoami",            "show which user you are",                  NEEDS_NOTHING, cmd_whoami },
+    { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
+    { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
+    { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },
+    { "disk",   "disk",              "list the disks",                           NEEDS_DISK,    cmd_disk },
+    { "sector", "sector N",          "show sector N of disk 0",                  NEEDS_DISK,    cmd_sector },
+    { "write",  "write N TEXT",      "put TEXT in sector N of disk 0 (careful!)", NEEDS_DISK,   cmd_write },
+    { "ps",     "ps",                "list the threads",                         NEEDS_NOTHING, cmd_ps },
+    { "spawn",  "spawn",             "count primes in a background thread",      NEEDS_NOTHING, cmd_spawn },
+    { "sleep",  "sleep N",           "wait N seconds",                           NEEDS_NOTHING, cmd_sleep },
+    { "race",   "race [lock]",       "show a race between two threads",          NEEDS_NOTHING, cmd_race },
+    { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
+    { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
+    { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};

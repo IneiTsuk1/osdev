@@ -1,0 +1,673 @@
+---
+title: "Step 37: Pack files with tar"
+description: "Write tar: pack files, directories and symbolic links into one ustar archive, list it, and unpack it. Learn the 512-byte header with its octal fields and checksum, and why an unpacker must refuse names like ../x. Archives made here open with tar on Linux, and the other way round."
+type: guide
+difficulty: advanced
+category: bigger-tools
+order: 37
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - link-files
+related:
+  - file-systems
+sources:
+  - title: POSIX pax – ustar Interchange Format
+    url: https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html#tag_20_92_13_06
+  - title: GNU tar manual – Basic Tar Format
+    url: https://www.gnu.org/software/tar/manual/html_node/Standard.html
+  - title: Linux manual page – tar(5) (from libarchive)
+    url: https://man.archlinux.org/man/tar.5.en
+---
+
+<LearningObjectives title="In this step you will">
+- Learn the **ustar** archive format: 512-byte blocks, a header for each file, its data padded to whole blocks, and two empty blocks at the end.
+- Write numbers as octal text, and work out the header **checksum**.
+- Pack a directory tree with `tar -cf`, keeping directories and symbolic links as what they are.
+- List an archive with `tar -tf` and `tar -tvf`, and unpack it with `tar -xf`.
+- Refuse unsafe names such as `../evil.txt`, so an archive cannot write outside where you unpack it.
+- Check our archives with `tar` on Linux, and unpack an archive made on Linux.
+</LearningObjectives>
+
+## What tar does
+
+`tar` (from "tape archive") joins many files into one, so they can be copied, sent or stored as a single file. It was made in 1979 for writing backups to magnetic tape, which is why everything comes in fixed blocks of 512 bytes. It does not compress: `.tar.gz` is a tar file that was then compressed with `gzip`.
+
+Unlike steps 34 to 36, `tar` needs nothing new from the kernel. It is a **file format** to read and write with the file functions we already have. That makes it a good place to see how a format is laid out byte by byte.
+
+## The format
+
+An archive is a list of entries, each a **header block** followed by the file's data, padded with zeros to a whole number of blocks. Two blocks of zeros mark the end:
+
+```text
+block 0     header: "proj/"               type 5 (directory), size 0
+block 1     header: "proj/a.txt"          type 0 (file), size 4
+block 2     data: "one\n" and 508 zeros
+block 3     header: "proj/shortcut"       type 2 (symlink), linkname "a.txt"
+block 4     512 zeros   \
+block 5     512 zeros   /  the end
+```
+
+The header is 512 bytes of fixed fields. The main ones:
+
+| Offset | Size | Field | Example |
+| --- | --- | --- | --- |
+| 0 | 100 | name | `proj/a.txt` |
+| 100 | 8 | mode, octal | `0000644` |
+| 124 | 12 | size, octal | `00000000004` |
+| 136 | 12 | mtime, octal | Unix time of the last change |
+| 148 | 8 | checksum, octal | `012345` then `'\0'` and a space |
+| 156 | 1 | type | `'0'` file, `'5'` directory, `'2'` symlink |
+| 157 | 100 | linkname | where a symlink points |
+| 257 | 6 | magic | `ustar` and `'\0'` |
+| 263 | 2 | version | `00` |
+| 345 | 155 | prefix | the start of a path longer than 100 bytes |
+
+**Numbers are text.** The size 4 is stored as the characters `00000000004`, in octal (base 8), not as a 4-byte number. Text does not care whether a computer is little-endian or big-endian, which mattered when archives moved between very different machines.
+
+**The checksum** adds up all 512 bytes of the header, as unsigned numbers. The checksum field cannot contain its own sum, so while adding, its 8 bytes are counted as 8 spaces. An unpacker does the same sum and compares: a different result means the archive is damaged, or is not a tar file at all.
+
+**Long names** are split at a `/`: the first part goes in `prefix` (up to 155 bytes), the rest in `name` (up to 100). The full path is `prefix + "/" + name`.
+
+<LearnMore slugs={['file-systems']} />
+
+## Unpacking safely
+
+An archive is data from someone else, and its names can say anything. If `tar -xf` trusted a name like `../../bin/cat` or `/bin/cat`, unpacking an archive could replace your programs. This is a real class of bug, sometimes called "Zip Slip", that has been found in many unpackers. So our `tar`:
+
+- stores names without a leading `/` when packing (`tar -cf x.tar /docs` stores `docs/`), as GNU tar does;
+- refuses, when unpacking, any name that starts with `/` or has a `..` part.
+
+<Callout type="warning" title="Links can be used the same way">
+A careful unpacker also checks that no entry is written **through** a symbolic link that came earlier in the same archive (an archive could make `x -> /bin`, then write `x/cat`). Real tar programs check this. Ours does not, which is fine for a teaching kernel, and makes a good exercise.
+</Callout>
+
+## The tar command: src/tar.c
+
+Create `tar.c`:
+
+```c title="src/tar.c"
+/* tar: pack files and directories into one archive file, list what is in
+   one, and unpack it again. The archive uses the ustar format, which the
+   tar on Linux and macOS read and write too. */
+#include <stdint.h>
+#include "shell.h"
+#include "print.h"
+#include "string.h"
+#include "vfs.h"
+#include "heap.h"
+#include "path.h"
+#include "rtc.h"
+
+#define BLOCK 512                   /* a tar file is made of 512-byte blocks */
+
+/* One header block. Every number is written in octal, as ASCII text. */
+struct __attribute__((packed)) tar_header {
+    char name[100];                 /* the path, inside the archive        */
+    char mode[8];                   /* permissions, such as "0000644"      */
+    char uid[8], gid[8];            /* owner and group numbers             */
+    char size[12];                  /* bytes of data after this header     */
+    char mtime[12];                 /* last changed, in Unix time          */
+    char checksum[8];               /* sum of the header's bytes           */
+    char type;                      /* '0' file, '5' directory, '2' symlink */
+    char linkname[100];             /* where a symlink points              */
+    char magic[6];                  /* "ustar" and a '\0'                  */
+    char version[2];                /* "00"                                */
+    char uname[32], gname[32];      /* owner and group names               */
+    char devmajor[8], devminor[8];  /* for device files: not used here     */
+    char prefix[155];               /* a longer path: prefix + "/" + name  */
+    char padding[12];
+};
+_Static_assert(sizeof(struct tar_header) == BLOCK, "a tar header is one block");
+
+/* ---- Numbers in octal ----------------------------------------------------- */
+
+/* Write `value` as `width - 1` octal digits and a '\0', zeros in front. */
+static void put_octal(char *field, size_t width, uint64_t value) {
+    field[width - 1] = '\0';
+    for (size_t i = width - 1; i > 0; i--) {
+        field[i - 1] = '0' + (value & 7);
+        value >>= 3;
+    }
+}
+
+/* Read an octal field. Spaces and '\0' end it. */
+static uint64_t get_octal(const char *field, size_t width) {
+    uint64_t value = 0;
+    size_t i = 0;
+    while (i < width && field[i] == ' ') i++;
+    for (; i < width && field[i] >= '0' && field[i] <= '7'; i++) value = value * 8 + (field[i] - '0');
+    return value;
+}
+
+/* The checksum adds up all 512 bytes, counting the checksum field itself
+   as 8 spaces (it cannot contain its own sum). */
+static uint32_t header_sum(const struct tar_header *h) {
+    const uint8_t *bytes = (const uint8_t *)h;
+    uint32_t sum = 0;
+    for (size_t i = 0; i < BLOCK; i++) {
+        bool in_checksum = i >= 148 && i < 156;
+        sum += in_checksum ? ' ' : bytes[i];
+    }
+    return sum;
+}
+
+/* ---- Making an archive ------------------------------------------------------ */
+
+/* The archive is built in memory, then saved in one go. */
+struct archive {
+    uint8_t *data;
+    size_t length, capacity;
+    bool verbose;
+    bool failed;
+};
+
+static uint8_t *grow(struct archive *a, size_t bytes) {
+    if (a->length + bytes > a->capacity) {
+        size_t capacity = a->capacity ? a->capacity * 2 : 16 * BLOCK;
+        while (capacity < a->length + bytes) capacity *= 2;
+        uint8_t *bigger = kmalloc(capacity);
+        if (bigger == NULL) {
+            a->failed = true;
+            return NULL;
+        }
+        if (a->length) memcpy(bigger, a->data, a->length);
+        kfree(a->data);
+        a->data = bigger;
+        a->capacity = capacity;
+    }
+    uint8_t *place = a->data + a->length;
+    memset(place, 0, bytes);                 /* tar pads with zeros */
+    a->length += bytes;
+    return place;
+}
+
+/* Put `name` in the header: in `name` if it fits, or else split at a '/'
+   between `prefix` (155) and `name` (100). False if it cannot fit. */
+static bool set_name(struct tar_header *h, const char *name) {
+    size_t length = strlen(name);
+    if (length <= sizeof(h->name)) {
+        memcpy(h->name, name, length);       /* exactly 100 needs no '\0' */
+        return true;
+    }
+    for (size_t slash = length; slash-- > 0; ) {
+        if (name[slash] != '/') continue;
+        if (slash <= sizeof(h->prefix) && length - slash - 1 <= sizeof(h->name)) {
+            memcpy(h->prefix, name, slash);
+            memcpy(h->name, name + slash + 1, length - slash - 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Add one header for `node`, stored as `name`. */
+static struct tar_header *add_header(struct archive *a, const char *name,
+                                     const struct vfs_node *node, char type, uint64_t size) {
+    struct tar_header h;
+    memset(&h, 0, sizeof(h));
+    if (!set_name(&h, name)) {
+        shell_error("tar: name too long, left out: %s\n", name);
+        return NULL;
+    }
+    put_octal(h.mode, sizeof(h.mode), node->mode & 07777);
+    put_octal(h.uid, sizeof(h.uid), 0);
+    put_octal(h.gid, sizeof(h.gid), 0);
+    put_octal(h.size, sizeof(h.size), size);
+    put_octal(h.mtime, sizeof(h.mtime), node->mtime);
+    h.type = type;
+    memcpy(h.magic, "ustar", 6);
+    memcpy(h.version, "00", 2);
+    memcpy(h.uname, "root", 5);
+    memcpy(h.gname, "root", 5);
+    /* The sum is written as 6 octal digits, a '\0' and a space. */
+    put_octal(h.checksum, 7, header_sum(&h));
+    h.checksum[7] = ' ';
+
+    struct tar_header *place = (struct tar_header *)grow(a, BLOCK);
+    if (place == NULL) return NULL;
+    *place = h;
+    if (a->verbose) kprintf("%s\n", name);
+    return place;
+}
+
+/* The names in a directory, gathered first: vfs_list holds the file system
+   lock while it runs, so its callback must not read files itself. */
+struct names {
+    char (*list)[VFS_NAME_MAX];
+    int count, capacity;
+};
+
+static bool add_name(const struct vfs_node *entry, void *context) {
+    struct names *n = context;
+    if (n->count == n->capacity) {
+        int capacity = n->capacity ? n->capacity * 2 : 16;
+        char (*bigger)[VFS_NAME_MAX] = kmalloc(capacity * VFS_NAME_MAX);
+        if (bigger == NULL) return false;
+        if (n->count) memcpy(bigger, n->list, n->count * VFS_NAME_MAX);
+        kfree(n->list);
+        n->list = bigger;
+        n->capacity = capacity;
+    }
+    memcpy(n->list[n->count++], entry->name, VFS_NAME_MAX);
+    return true;
+}
+
+/* Add the file, link or directory at `path` (full path) as `name`. */
+static void add_path(struct archive *a, const char *path, const char *name,
+                     const char *archive_path, int depth) {
+    struct vfs_node node;
+    /* Links are stored as links, not as what they point to. */
+    if (depth > 16 || !vfs_find_link(path, &node)) {
+        shell_error("tar: cannot find %s\n", name);
+        return;
+    }
+    if (strcmp(path, archive_path) == 0) return;   /* never pack the archive into itself */
+
+    if (vfs_is_link(&node)) {
+        char target[PATH_MAX];
+        if (vfs_readlink(path, target, sizeof(target)) < 0 || strlen(target) > 100) {
+            shell_error("tar: cannot store the link %s\n", name);
+            return;
+        }
+        struct tar_header *h = add_header(a, name, &node, '2', 0);
+        if (h == NULL) return;
+        memcpy(h->linkname, target, strlen(target));
+        put_octal(h->checksum, 7, header_sum(h));      /* linkname changed the sum */
+        h->checksum[7] = ' ';
+    } else if (node.is_directory) {
+        char dir_name[PATH_MAX + 1];                    /* directories end in '/' */
+        size_t n = strlen(name);
+        memcpy(dir_name, name, n);
+        if (n == 0 || name[n - 1] != '/') dir_name[n++] = '/';
+        dir_name[n] = '\0';
+        if (add_header(a, dir_name, &node, '5', 0) == NULL) return;
+
+        struct names names = { NULL, 0, 0 };
+        vfs_list(path, add_name, &names);
+        for (int i = 0; i < names.count; i++) {
+            char child[PATH_MAX], child_name[PATH_MAX];
+            size_t m = strlen(names.list[i]);
+            if (!path_resolve(path, names.list[i], child) || n + m >= PATH_MAX) continue;
+            memcpy(child_name, dir_name, n);
+            memcpy(child_name + n, names.list[i], m + 1);
+            add_path(a, child, child_name, archive_path, depth + 1);
+        }
+        kfree(names.list);
+    } else {
+        uint8_t *data = vfs_read_file(&node);
+        if (data == NULL) {
+            shell_error("tar: cannot read %s\n", name);
+            return;
+        }
+        if (add_header(a, name, &node, '0', node.size) != NULL) {
+            /* The data, padded with zeros to a whole number of blocks. */
+            size_t blocks = (node.size + BLOCK - 1) / BLOCK;
+            uint8_t *place = grow(a, blocks * BLOCK);
+            if (place) memcpy(place, data, node.size);
+        }
+        kfree(data);
+    }
+}
+
+static void create(const char *archive_name, int count, char **paths, bool verbose) {
+    char archive_path[PATH_MAX];
+    if (!shell_path(archive_name, archive_path)) return;
+    struct archive a = { NULL, 0, 0, verbose, false };
+    for (int i = 0; i < count; i++) {
+        char path[PATH_MAX];
+        if (!shell_path(paths[i], path)) continue;
+        /* Store "docs/a.txt", not "/home/docs/a.txt": like GNU tar, drop a
+           leading '/', so unpacking never writes outside where you are. */
+        const char *name = paths[i];
+        while (*name == '/') name++;
+        if (*name == '\0') name = ".";
+        add_path(&a, path, name, archive_path, 0);
+    }
+    grow(&a, 2 * BLOCK);                     /* the end: two blocks of zeros */
+    if (a.failed) shell_error("tar: out of memory\n");
+    else shell_write_file(archive_name, (const char *)a.data, a.length, false);
+    kfree(a.data);
+}
+
+/* ---- Reading an archive ----------------------------------------------------- */
+
+/* The full name of an entry: prefix + "/" + name, each possibly without '\0'. */
+static void entry_name(const struct tar_header *h, char *out, size_t size) {
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(h->prefix) && h->prefix[i] && used + 2 < size; i++) out[used++] = h->prefix[i];
+    if (used > 0) out[used++] = '/';
+    for (size_t i = 0; i < sizeof(h->name) && h->name[i] && used + 1 < size; i++) out[used++] = h->name[i];
+    out[used] = '\0';
+}
+
+/* A name that is safe to unpack: not absolute and no ".." in it, so an
+   archive cannot write to /bin or to a directory above this one. */
+static bool safe_name(const char *name) {
+    if (name[0] == '/' || name[0] == '\0') return false;
+    for (const char *p = name; *p; ) {
+        size_t n = 0;
+        while (p[n] && p[n] != '/') n++;
+        if (n == 2 && p[0] == '.' && p[1] == '.') return false;
+        p += n;
+        while (*p == '/') p++;
+    }
+    return true;
+}
+
+static void mode_text(char type, uint32_t mode, char *out) {
+    out[0] = type == '5' ? 'd' : type == '2' ? 'l' : '-';
+    const char *letters = "rwxrwxrwx";
+    for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
+    out[10] = '\0';
+}
+
+/* Make each directory on the way to `path` ("a/b/c.txt" makes a and a/b). */
+static void make_parents(const char *path) {
+    char partial[PATH_MAX];
+    for (size_t i = 1; path[i]; i++) {
+        if (path[i] != '/') continue;
+        memcpy(partial, path, i);
+        partial[i] = '\0';
+        struct vfs_node node;
+        if (!vfs_find(partial, &node)) vfs_create(partial, true, &node);
+    }
+}
+
+static void extract_entry(const struct tar_header *h, const char *name,
+                          const uint8_t *data, uint64_t size) {
+    char path[PATH_MAX];
+    if (!shell_path(name, path)) return;
+    make_parents(path);
+    struct vfs_node node;
+    if (h->type == '5') {
+        if (!vfs_find(path, &node) && !vfs_create(path, true, &node)) {
+            shell_error("tar: could not make %s\n", name);
+        }
+    } else if (h->type == '2') {
+        char target[101];
+        size_t n = 0;
+        while (n < 100 && h->linkname[n]) { target[n] = h->linkname[n]; n++; }
+        target[n] = '\0';
+        if (vfs_find_link(path, &node)) vfs_remove(path);   /* replace an old one */
+        if (!vfs_symlink(target, path)) shell_error("tar: could not make the link %s\n", name);
+    } else if (h->type == '0' || h->type == '\0') {
+        shell_write_file(name, (const char *)data, size, false);
+    } else {
+        shell_error("tar: skipping %s (type %c is not supported)\n", name, h->type);
+    }
+}
+
+/* Go through the archive: list it (-t) or unpack it (-x). */
+static void read_archive(const char *archive_name, bool extract, bool verbose) {
+    char path[PATH_MAX];
+    struct vfs_node file;
+    if (!shell_path(archive_name, path)) return;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        shell_error("tar: no such file: %s\n", archive_name);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        shell_error("tar: could not read %s\n", archive_name);
+        return;
+    }
+    /* An archive is whole blocks, and at least the two zero blocks. */
+    if (file.size < 2 * BLOCK || file.size % BLOCK != 0) {
+        shell_error("tar: %s is not a tar archive\n", archive_name);
+        kfree(data);
+        return;
+    }
+    uint64_t offset = 0;
+    while (offset + BLOCK <= file.size) {
+        const struct tar_header *h = (const struct tar_header *)(data + offset);
+        if (h->name[0] == '\0') break;                   /* the zero blocks at the end */
+        if (memcmp(h->magic, "ustar", 5) != 0 ||
+            get_octal(h->checksum, sizeof(h->checksum)) != header_sum(h)) {
+            shell_error("tar: %s is not a tar archive, or is damaged\n", archive_name);
+            break;
+        }
+        uint64_t size = get_octal(h->size, sizeof(h->size));
+        uint64_t data_blocks = (size + BLOCK - 1) / BLOCK;
+        if (offset + BLOCK + data_blocks * BLOCK > file.size) {
+            shell_error("tar: %s ends too soon\n", archive_name);
+            break;
+        }
+        char name[PATH_MAX];
+        entry_name(h, name, sizeof(name));
+
+        if (!extract || verbose) {
+            if (!extract && verbose) {           /* tar -tvf: like ls -l */
+                char mode[11];
+                mode_text(h->type, get_octal(h->mode, sizeof(h->mode)), mode);
+                struct date_time t;
+                unix_to_date(get_octal(h->mtime, sizeof(h->mtime)), &t);
+                kprintf("%s %8lu %d-%02d-%02d %02d:%02d %s", mode, size,
+                        t.year, t.month, t.day, t.hour, t.minute, name);
+                if (h->type == '2') {
+                    char target[101];               /* linkname may fill all 100 bytes */
+                    memcpy(target, h->linkname, 100);
+                    target[100] = '\0';
+                    kprintf(" -> %s", target);
+                }
+                kprintf("\n");
+            } else {
+                kprintf("%s\n", name);
+            }
+        }
+        if (extract) {
+            if (safe_name(name)) extract_entry(h, name, data + offset + BLOCK, size);
+            else shell_error("tar: skipping %s (outside this directory)\n", name);
+        }
+        offset += BLOCK + data_blocks * BLOCK;
+    }
+    kfree(data);
+}
+
+/* ---- The command ------------------------------------------------------------- */
+
+/* tar -cf ARCHIVE PATH...   make an archive
+   tar -tf ARCHIVE           list it
+   tar -xf ARCHIVE           unpack it here
+   Add v (-cvf, -tvf, -xvf) to see each name. The '-' may be left out. */
+static void cmd_tar(int argc, char **argv) {
+    if (argc < 3) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char mode = 0;
+    bool verbose = false, file_flag = false;
+    for (const char *f = argv[1][0] == '-' ? argv[1] + 1 : argv[1]; *f; f++) {
+        if (*f == 'c' || *f == 't' || *f == 'x') {
+            if (mode && mode != *f) {
+                shell_error("tar: use only one of c, t and x\n");
+                return;
+            }
+            mode = *f;
+        } else if (*f == 'v') {
+            verbose = true;
+        } else if (*f == 'f') {
+            file_flag = true;
+        } else {
+            shell_error("tar: unknown option %c\n", *f);
+            shell_usage(argv[0]);
+            return;
+        }
+    }
+    if (mode == 0 || !file_flag) {
+        shell_error("tar: say c (create), t (list) or x (extract), and f ARCHIVE\n");
+        return;
+    }
+    if (mode == 'c') {
+        if (argc < 4) {
+            shell_error("tar: name what to put in the archive\n");
+            return;
+        }
+        create(argv[2], argc - 3, argv + 3, verbose);
+    } else {
+        read_archive(argv[2], mode == 'x', verbose);
+    }
+}
+
+const struct command tar_commands[] = {
+    { "tar", "tar -cf|-tf|-xf ARCHIVE [PATH...]",
+      "pack files into one archive (c), list it (t) or unpack it (x); v shows names",
+      NEEDS_FILES, cmd_tar },
+    { NULL, NULL, NULL, NEEDS_FILES, NULL },
+};
+```
+
+<ExampleFile path="step-37/src/tar.c" />
+
+<CodeInfo>
+<What>
+- **`struct tar_header`** lays out the 512 bytes field by field, and `_Static_assert` checks the size. `packed` stops the compiler from adding gaps.
+- **`put_octal` and `get_octal`** write and read the octal text fields. `put_octal` fills the field with digits from the right and ends it with `'\0'`.
+- **`header_sum`** adds up the bytes, counting offsets 148 to 155 (the checksum field) as spaces.
+- **Making an archive.** `struct archive` is a buffer that `grow` doubles as needed, filling new space with zeros. `add_header` fills a header, works out its checksum, and adds it. `add_path` adds one path: a link as type `'2'` with its target in `linkname`, a directory as type `'5'` (name ending in `/`) followed by everything in it, and a file as type `'0'` followed by its data padded to whole blocks.
+- **`struct names`** gathers a directory's names first, because `vfs_list` holds the file system lock while it calls back, so the callback must not read files.
+- **`create`** adds each path given, without a leading `/`, adds the two zero blocks, and writes the whole archive with `shell_write_file`. It never adds the archive file to itself.
+- **Reading an archive.** `read_archive` loads the file, checks it is whole blocks and at least 1024 bytes, then walks the headers. Each must have the `ustar` magic and the right checksum. An empty name means the zero blocks at the end.
+- **`entry_name`** joins `prefix` and `name`, which need not end in `'\0'` when they are full.
+- **Listing.** `-t` prints names; `-tv` prints mode, size, date and name, like `ls -l`.
+- **Unpacking.** `safe_name` refuses absolute names and `..`. `extract_entry` makes missing parent directories with `make_parents`, then makes a directory, a link, or a file. Other types, such as device files, are skipped with a message.
+- **`cmd_tar`** reads the letters of the first word: one of `c`, `t` or `x`, then `v` and `f` in any order. The `-` is optional, so `tar xf a.tar` works as it does on Linux.
+</What>
+<Why>
+- **Why build the archive in memory?** It keeps `create` simple and our files are small. Real tar streams: it writes each block as soon as it is ready, which is what let it write to tapes far bigger than memory.
+- **Why store links as links?** Following them could store the same files twice, or loop forever with a link to `..`. Storing the link keeps the tree exactly as it was.
+- **Why exactly 100 bytes without `'\0'`?** The format says a field that is completely full has no terminator. Copying names with fixed lengths, as `entry_name` does, handles both cases.
+</Why>
+</CodeInfo>
+
+## Add the command: src/shell.h and src/shell.c
+
+In `shell.h`, add the table after `edit_commands`:
+
+```c title="src/shell.h (the command tables)"
+extern const struct command edit_commands[];     /* edit.c       */
+extern const struct command tar_commands[];      /* tar.c        */
+```
+
+In `shell.c`, add it to `tables`:
+
+```c title="src/shell.c (tables)"
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+    tar_commands,
+};
+```
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> mkdir proj; echo one > proj/a.txt; mkdir proj/src
+root:/home> echo two > proj/src/b.c
+root:/home> ln -s a.txt proj/shortcut
+root:/home> tar -cvf proj.tar proj
+proj/
+proj/a.txt
+proj/src/
+proj/src/b.c
+proj/shortcut
+root:/home> tar -tvf proj.tar
+drwxr-xr-x        0 2026-12-15 03:43 proj/
+-rw-r--r--        4 2026-12-15 03:43 proj/a.txt
+drwxr-xr-x        0 2026-12-15 03:43 proj/src/
+-rw-r--r--        4 2026-12-15 03:43 proj/src/b.c
+lrwxrwxrwx        0 2026-12-15 03:43 proj/shortcut -> a.txt
+root:/home> mkdir out; cd out; tar -xf ../proj.tar
+root:/home/out> cat proj/shortcut proj/src/b.c; cd ..
+one
+two
+root:/home> tar -tf welcome.txt; echo $?
+tar: welcome.txt is not a tar archive
+1
+root:/home> tar -c proj
+tar: say c (create), t (list) or x (extract), and f ARCHIVE
+```
+
+The unpacked `shortcut` is a link again, and `cat` followed it to `a.txt`. Close QEMU and `e2fsck -fn root.img` finds nothing wrong.
+</Checkpoint>
+
+## Check it from Linux
+
+Our archives use the standard format, so the `tar` on your computer can read them. Copy the archive out of the disk image with `debugfs`, and list and unpack it:
+
+```bash
+debugfs -R "dump /home/proj.tar proj.tar" root.img
+tar -tvf proj.tar
+mkdir check && tar -xf proj.tar -C check && ls -l check/proj
+```
+
+```text
+drwxr-xr-x root/root         0 2026-12-15 03:43 proj/
+-rw-r--r-- root/root         4 2026-12-15 03:43 proj/a.txt
+drwxr-xr-x root/root         0 2026-12-15 03:43 proj/src/
+-rw-r--r-- root/root         4 2026-12-15 03:43 proj/src/b.c
+lrwxrwxrwx root/root         0 2026-12-15 03:43 proj/shortcut -> a.txt
+total 8
+-rw-r--r-- 1 root root    4 Dec 15 03:43 a.txt
+lrwxrwxrwx 1 root root    5 Dec 15 03:43 shortcut -> a.txt
+drwxr-xr-x 2 root root 4096 Dec 15 03:43 src
+```
+
+It works the other way too. Make an archive on Linux with `--format=ustar`, and put it on the disk image with `debugfs -w` (with QEMU closed):
+
+```bash
+mkdir -p pkg/sub && echo "from the host" > pkg/hello.txt && echo deep > pkg/sub/deep.txt
+ln -s hello.txt pkg/link
+tar --format=ustar -cf host.tar pkg
+debugfs -w -R "write host.tar /home/host.tar" root.img
+```
+
+Then in your kernel:
+
+```text
+root:/home> tar -tvf host.tar
+drwxr-xr-x        0 2026-12-15 03:30 pkg/
+lrwxrwxrwx        0 2026-12-15 03:30 pkg/link -> hello.txt
+-rw-r--r--       14 2026-12-15 03:30 pkg/hello.txt
+drwxr-xr-x        0 2026-12-15 03:30 pkg/sub/
+-rw-r--r--        5 2026-12-15 03:30 pkg/sub/deep.txt
+root:/home> tar xf host.tar; cat pkg/link pkg/sub/deep.txt
+from the host
+deep
+```
+
+An archive with an unsafe name is refused. GNU tar can make one for testing with `--transform` (`tar --format=ustar -cPf evil.tar --transform 's,^/tmp/evil.txt,../evil.txt,' /tmp/evil.txt`):
+
+```text
+root:/home> tar -xvf evil.tar; ls /evil.txt
+../evil.txt
+tar: skipping ../evil.txt (outside this directory)
+ls: no such file or directory: /evil.txt
+```
+
+<Callout type="note" title="GNU tar's default format">
+Without `--format=ustar`, GNU tar writes its own "gnu" format, which marks headers with `ustar  ` (with two spaces) and stores long names in extra entries of type `L`. Our `tar` checks only the first five letters of the magic, so simple GNU archives still list and unpack. A name over 100 bytes would show up as a skipped `././@LongLink` entry, and the file after it would be unpacked with its name cut short.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **Linux tar says "checksum error" or "This does not look like a tar archive"**: the checksum must be summed with the checksum field counted as eight spaces, and written as six octal digits, `'\0'` and a space. Changing `linkname` after the first sum means summing again, as `add_path` does.
+- **Linux tar shows wrong sizes or dates**: a number was written in decimal. Every numeric field is octal text.
+- **Unpacking gives files full of other files' text**: the data was not padded to whole blocks, so every header after it is read from the wrong place.
+- **`tar -tf` of an empty file says nothing**: check the "is it whole blocks, at least two" test at the start of `read_archive`.
+- **`tar -cf x.tar .` never finishes, or the archive contains itself**: `add_path` must skip the archive's own path.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A tar archive is a series of 512-byte blocks: for each file, a header and then its data padded to whole blocks, and two zero blocks at the end.
+- The header stores numbers as octal text, and a checksum that counts its own field as spaces.
+- Directories, files and symbolic links each have a type letter; links are stored as links, with their target.
+- An unpacker must treat names as untrusted: no absolute paths and no `..`.
+- Using a standard format means other systems can read what your OS writes, and the other way round.
+
+**Extra 3 complete.** Your OS has a full-screen editor, symbolic and hard links, and an archiver that talks to Linux.
+</Summary>

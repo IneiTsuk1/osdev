@@ -1,0 +1,1696 @@
+---
+title: "Step 34: Give programs standard input and output"
+description: "Open file descriptors 0, 1 and 2 for every user program, so run programs work with pipes, < and > redirects, 2> for errors, typed input ending with Ctrl+D, exit codes in $?, Ctrl+C, and exported variables through getenv."
+type: guide
+difficulty: advanced
+category: unix-shell
+order: 34
+estimatedTime: 75
+architecture: x86-64
+prerequisites:
+  - use-variables
+related:
+  - user-mode-and-system-calls
+  - loading-programs
+  - processes-and-threads
+sources:
+  - title: Linux manual page – stdin(3)
+    url: https://man7.org/linux/man-pages/man3/stdin.3.html
+  - title: Linux manual page – read(2)
+    url: https://man7.org/linux/man-pages/man2/read.2.html
+  - title: Linux manual page – environ(7)
+    url: https://man7.org/linux/man-pages/man7/environ.7.html
+  - title: GNU Bash Reference Manual – Exit Status
+    url: https://www.gnu.org/software/bash/manual/html_node/Exit-Status.html
+---
+
+<LearningObjectives title="In this step you will">
+- Open **file descriptors** 0, 1 and 2 for every program before it starts, as Unix does.
+- Make a program's standard output go wherever the shell's output goes: the screen, a pipe or a file.
+- Feed standard input from a pipe, a `<` file, or lines typed on the keyboard until **Ctrl+D**.
+- Return the program's **exit code** to the shell, so `$?`, `&&` and `||` work with programs.
+- Stop a program with **Ctrl+C** without the shell stealing keys the program wants to read.
+- Give programs the exported variables, through a new `getenv` system call.
+- Write two new programs, `upper` and `printenv`, and rewrite `cat` to read standard input.
+</LearningObjectives>
+
+## What was missing
+
+In step 31 we noted that programs started with `run` print with their own system call, from their own thread, so the shell's pipes never saw their output. After step 33 the shell has every operator and variables, but programs still live outside all of it:
+
+```text
+root:/home> run cat welcome.txt | wc -l
+This is your home directory. cd with no argument brings you here.
+[kernel] thread 2 exited with code 0
+      0
+```
+
+The output went straight to the screen, and `wc` got nothing. In this step a program gets the same three streams a Unix program gets.
+
+## File descriptors 0, 1 and 2
+
+Since step 27, a program's open files have lived in `thread->files[]`, and a file's number is its slot. Unix makes one simple rule: when a program starts, slots 0, 1 and 2 are **already open**:
+
+| fd | Name | Reads or writes | Where it goes in our kernel |
+| --- | --- | --- | --- |
+| 0 | standard input | read | the pipe or `<` file, else the keyboard |
+| 1 | standard output | write | wherever the shell's output goes now |
+| 2 | standard error | write | the screen, or a `2>` file |
+
+A program does not know or care where they lead. `cat` with no file names just copies fd 0 to fd 1. Whether that means keyboard to screen, or `ls` output into `notes.txt`, is decided by the shell **before** the program starts. That is the idea that makes Unix filters so easy to combine.
+
+<Diagram
+  caption="ls / | run upper > big.txt"
+  chart={`flowchart LR
+  L["ls /"] -- "captured" --> P["pipe buffer"]
+  P -- "fd 0: read" --> U["upper (ring 3)"]
+  U -- "fd 1: write, printed as the shell" --> C["capture"]
+  C --> F[("big.txt")]
+  U -. "fd 2" .-> S["screen"]`}
+/>
+
+<LearnMore slugs={['user-mode-and-system-calls', 'loading-programs', 'processes-and-threads']} />
+
+## How we connect them
+
+Real Unix gives each pipe its own kernel buffer and runs both programs at the same time. We keep our simpler design from step 31, where the shell catches a command's output into memory, and make programs fit into it:
+
+1. **Output.** A program's thread gets a `prints_for` pointer to the shell's thread. When it writes to fd 1, `put_char` treats the characters as if the **shell** printed them, so the shell's capture catches them, exactly like the output of a built-in command.
+2. **Input.** If something was piped in, the program gets its own copy of it, and reading fd 0 hands out that copy until it runs out. Then `read` returns 0, which is how Unix says **end of file**. Without a pipe, reading fd 0 reads a line from the keyboard; Ctrl+D on an empty line is end of file.
+3. **Exit code.** `exit(code)` stores the code where the shell can see it. If the program crashes, it never calls `exit`, so the shell starts with 139, which is what Unix shells report for a crash (128 + 11, the number of the `SIGSEGV` signal).
+4. **Ctrl+C.** The keyboard driver sets a flag when Ctrl+C is pressed. The waiting shell checks the flag every 20 ms. It must not read keys itself, or it would eat the keys the program is waiting for.
+
+## Three streams in print: src/print.h and src/print.c
+
+`put_char` learns about `prints_for`, and a new `print_bytes` prints raw bytes as output or as errors, for the `write` system call. Replace `print.h`:
+
+```c title="src/print.h"
+#pragma once
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+/* A small printf for the kernel. Supports %s %c %d %u %x %p %%,
+   the "l" size prefix (%ld, %lu, %lx), and a width such as %016lx. */
+void kprintf(const char *format, ...);
+
+/* The same, with the arguments already gathered by va_start. */
+void kvprintf(const char *format, va_list args);
+
+/* Text caught by print_capture_start, in memory from kmalloc. */
+struct captured {
+    char *data;                     /* '\0'-terminated; NULL if nothing yet */
+    size_t length, capacity;
+};
+
+/* From now on, what the calling thread prints goes into `output` instead
+   of the screen, and what it prints as errors (with kvprintf_screen) goes
+   into `errors`. Either can be NULL: that kind then stays on the screen.
+   Other threads still print to the screen. */
+void print_capture_start(struct captured *output, struct captured *errors);
+void print_capture_stop(void);
+bool print_capturing(void);
+
+/* Print an error. Errors go to the screen even while output is captured,
+   so they are seen rather than lost in a file. Only "2> file" catches them. */
+void kprintf_error(const char *format, ...);
+void kvprintf_error(const char *format, va_list args);
+
+/* Print on the screen whatever is captured: for questions to the user. */
+void kvprintf_screen(const char *format, va_list args);
+
+/* Print `length` bytes as they are, as output or as errors: what a
+   program writes to file descriptor 1 or 2. */
+void print_bytes(const char *data, size_t length, bool error);
+```
+
+And replace `print.c`:
+
+```c title="src/print.c"
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+#include "lock.h"
+#include "heap.h"
+#include "string.h"
+#include "thread.h"
+
+/* One kprintf at a time, so lines from different threads do not mix. */
+static struct lock print_lock;
+
+/* Where a capturing thread's output and errors go, and which thread
+   that is. */
+static struct captured *capture;
+static struct captured *error_capture;
+static struct thread *capture_thread;
+
+/* What the kvprintf running now prints: set while holding print_lock. */
+enum stream { TO_OUTPUT, TO_ERRORS, TO_SCREEN };
+static enum stream printing_to;
+
+/* Add a character to a capture, growing it when it is full. */
+static void capture_char(struct captured *into, char c) {
+    if (into->length + 2 > into->capacity) {
+        size_t capacity = into->capacity ? into->capacity * 2 : 256;
+        char *bigger = kmalloc(capacity);
+        if (bigger == NULL) return;              /* out of memory: drop it */
+        if (into->data) memcpy(bigger, into->data, into->length);
+        kfree(into->data);
+        into->data = bigger;
+        into->capacity = capacity;
+    }
+    into->data[into->length++] = c;
+    into->data[into->length] = '\0';
+}
+
+/* Every character the kernel prints goes through here. */
+static void put_char(char c) {
+    /* A program the shell is running prints as if it were the shell, so
+       "run cat x | wc" catches the program's output too. */
+    struct thread *t = thread_current();
+    if (t && t->prints_for) t = t->prints_for;
+    if (capture_thread && t == capture_thread && printing_to != TO_SCREEN) {
+        struct captured *into = printing_to == TO_ERRORS ? error_capture : capture;
+        if (into) {
+            capture_char(into, c);
+            return;
+        }
+    }
+    serial_putc(c);
+    console_putc(c);
+}
+
+void print_capture_start(struct captured *output, struct captured *errors) {
+    capture = output;
+    error_capture = errors;
+    capture_thread = thread_current();
+}
+
+void print_capture_stop(void) {
+    capture_thread = NULL;
+    capture = error_capture = NULL;
+}
+
+bool print_capturing(void) {
+    return capture && capture_thread && thread_current() == capture_thread;
+}
+
+static void put_string(const char *s) {
+    while (*s) put_char(*s++);
+}
+
+/* Print a number in base 10 or 16, padded to `width` with `pad`. */
+static void put_number(uint64_t value, int base, bool negative, int width, char pad) {
+    char digits[24];
+    int count = 0;
+    do {
+        digits[count++] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value != 0);
+    if (negative) digits[count++] = '-';
+    while (count < width) {
+        put_char(pad);
+        width--;
+    }
+    while (count > 0) put_char(digits[--count]);
+}
+
+void kprintf(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf(format, args);
+    va_end(args);
+}
+
+void kprintf_error(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf_error(format, args);
+    va_end(args);
+}
+
+static void kvprint(enum stream stream, const char *format, va_list args);
+
+void kvprintf(const char *format, va_list args) {
+    kvprint(TO_OUTPUT, format, args);
+}
+
+void kvprintf_error(const char *format, va_list args) {
+    kvprint(TO_ERRORS, format, args);
+}
+
+void kvprintf_screen(const char *format, va_list args) {
+    kvprint(TO_SCREEN, format, args);
+}
+
+void print_bytes(const char *data, size_t length, bool error) {
+    lock_acquire(&print_lock);
+    printing_to = error ? TO_ERRORS : TO_OUTPUT;
+    for (size_t i = 0; i < length; i++) put_char(data[i]);
+    printing_to = TO_OUTPUT;
+    lock_release(&print_lock);
+}
+
+static void kvprint(enum stream stream, const char *format, va_list args) {
+    lock_acquire(&print_lock);
+    printing_to = stream;
+
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p != '%') {
+            put_char(*p);
+            continue;
+        }
+        p++;                                   /* skip the '%' */
+
+        char pad = ' ';
+        if (*p == '0') { pad = '0'; p++; }
+        int width = 0;
+        while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+        bool is_long = false;
+        if (*p == 'l') { is_long = true; p++; }
+
+        switch (*p) {
+        case 's': {
+            const char *s = va_arg(args, const char *);
+            put_string(s ? s : "(null)");
+            break;
+        }
+        case 'c':
+            put_char((char)va_arg(args, int));
+            break;
+        case 'd': {
+            int64_t v = is_long ? va_arg(args, int64_t) : va_arg(args, int);
+            uint64_t magnitude = v < 0 ? -(uint64_t)v : (uint64_t)v;
+            put_number(magnitude, 10, v < 0, width, pad);
+            break;
+        }
+        case 'u':
+            put_number(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned), 10, false, width, pad);
+            break;
+        case 'x':
+            put_number(is_long ? va_arg(args, uint64_t) : va_arg(args, unsigned), 16, false, width, pad);
+            break;
+        case 'p':
+            put_string("0x");
+            put_number((uint64_t)va_arg(args, void *), 16, false, 16, '0');
+            break;
+        case '%':
+            put_char('%');
+            break;
+        case '\0':                             /* format ended after '%' */
+            p--;
+            break;
+        default:                               /* unknown: print it as-is */
+            put_char('%');
+            put_char(*p);
+            break;
+        }
+    }
+
+    printing_to = TO_OUTPUT;
+    lock_release(&print_lock);
+}
+```
+
+<CodeInfo>
+<What>
+- In `put_char`, `t` starts as the current thread. If it has `prints_for` set, `t` becomes that thread, the shell. So a program run with `run` is caught by the shell's capture in the same way as the shell's own `kprintf`.
+- `print_bytes(data, length, error)` prints exactly `length` bytes, as output or as errors. A program's text can contain `%`, so it must not go through `kprintf`'s format handling.
+- The rest is unchanged from step 32: `printing_to` picks `TO_OUTPUT`, `TO_ERRORS` or `TO_SCREEN` while `print_lock` is held.
+</What>
+<Why>
+- **Why not give programs their own capture?** The shell already decides, before every command, where output goes. Letting a program "be" the shell for printing reuses all of that: `|`, `>`, `>>` and `2>` work with programs without one more line of code in `run_stage`.
+- **Why a raw `print_bytes`?** If a program wrote the text `100%d`, `kprintf` would try to read an argument that does not exist. Kernels never use user data as a format string.
+</Why>
+</CodeInfo>
+
+## The keyboard: Ctrl+C as a flag
+
+The shell must notice Ctrl+C while a program runs, without taking any keys. In `keyboard.h`, add `#include <stdbool.h>` at the top, under `#pragma once`, and add this at the end:
+
+```c title="src/keyboard.h (at the end)"
+/* Was Ctrl+C pressed since the last call? Clears it. The shell checks
+   this while a program runs, without taking keys the program may read. */
+bool keyboard_interrupted(void);
+```
+
+In `keyboard.c`, next to the other key state, add the flag:
+
+```c title="src/keyboard.c (with shift_held and the others)"
+static bool shift_held, ctrl_held, caps_lock, extended;
+static volatile bool interrupted;   /* Ctrl+C was pressed */
+```
+
+At the end of `keyboard_irq`, set it when Ctrl+C turns into its control code, and add `keyboard_interrupted` after the function:
+
+```c title="src/keyboard.c (end of keyboard_irq, and a new function)"
+    /* Ctrl + letter: the letter's control code. */
+    if (ctrl_held && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = CTRL(c);
+    if (c == CTRL('c')) interrupted = true;
+    if (c) key_typed(c);
+}
+
+bool keyboard_interrupted(void) {
+    uint64_t flags = interrupts_off();
+    bool was = interrupted;
+    interrupted = false;
+    interrupts_restore(flags);
+    return was;
+}
+```
+
+<ExampleFile path="step-34/src/keyboard.c" />
+
+<CodeInfo>
+<What>
+The interrupt handler sets `interrupted` and still puts the Ctrl+C into the key buffer. `keyboard_interrupted` reads and clears the flag with interrupts off, so a Ctrl+C that arrives between the read and the clear is not lost.
+</What>
+<Why>
+On Unix, Ctrl+C makes the terminal driver send the `SIGINT` signal to the program in the foreground, which (by default) ends it. We have no signals, so the flag plays that part.
+</Why>
+</CodeInfo>
+
+## What a thread knows: src/thread.h and src/thread.c
+
+Each thread gets the fields for its standard streams. In `thread.h`, add `ENV_MAX` under `ARGS_MAX`:
+
+```c title="src/thread.h (the limits)"
+#define MAX_FILES 8              /* open files per thread         */
+#define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+#define ENV_MAX   512            /* bytes of exported variables    */
+```
+
+and add these fields to `struct thread`, after `cwd`:
+
+```c title="src/thread.h (struct thread, after cwd)"
+    char cwd[PATH_MAX];         /* its working directory, for relative paths */
+    /* Standard input and output, for a program the shell runs (step 34). */
+    struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
+    char *input;                /* what came down a pipe, from kmalloc, or NULL */
+    uint64_t input_length, input_offset;
+    bool keyboard_input;        /* no pipe: read standard input from the keyboard */
+    bool reading_keyboard;      /* inside a keyboard read now: let it end itself */
+    int *exit_code;             /* where exit() puts its code, or NULL */
+    char env[ENV_MAX];          /* exported variables: "NAME=value\n" lines */
+    struct thread *next;        /* all threads form a ring */
+```
+
+In `thread.c`, the reaper frees the piped input with the rest of a dead thread:
+
+```c title="src/thread.c (in the reaper)"
+            for (int i = 0; i < MAX_FILES; i++) kfree(t->files[i]);   /* files left open */
+            kfree(t->input);                    /* piped input it did not read */
+            kfree(t->stack);
+```
+
+and `thread_kill` leaves alone a program that is waiting for a typed line:
+
+```c title="src/thread.c (in thread_kill)"
+        /* A program waiting in a keyboard read is blocked inside the
+           keyboard driver, which would wake it after it was freed. It
+           sees the Ctrl+C itself and ends (see syscall.c). */
+        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD &&
+            !t->reading_keyboard) {
+```
+
+<ExampleFile path="step-34/src/thread.c" />
+
+<CodeInfo>
+<What>
+- `prints_for`, `input`, `input_length`, `input_offset` and `keyboard_input` describe the program's standard streams.
+- `reading_keyboard` is true while the program is inside a keyboard read, `exit_code` points at the shell's variable for the exit code, and `env` holds the exported variables as text.
+- The new zeroed fields need no setup in `thread_create`: it already clears the whole struct, so `prints_for` and `input` start as `NULL`.
+</What>
+<Why>
+**Why can a reading program not be killed?** It is asleep in the keyboard driver's wait queue. If the shell marked it dead and the reaper freed it, the next key press would wake a thread that no longer exists: a **use-after-free**. Instead, the program's own read sees the Ctrl+C and ends the program from inside, where it is safe.
+</Why>
+</CodeInfo>
+
+## Program faults are errors: src/idt.c
+
+The messages about a crashing program now go to standard error, so `run crash | wc` still shows them. In `interrupt_dispatch`, replace the user-mode block:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    /* An exception in user mode is the program's fault, not the kernel's:
+       report it and end that thread, but keep the kernel running. */
+    if ((frame->cs & 3) == 3) {
+        /* As errors: if the program's output goes into a pipe, this
+           message should still reach the screen. */
+        kprintf_error("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
+                thread_current()->id, exception_names[frame->vector],
+                (void *)frame->rip, frame->error_code);
+        if (frame->vector == 14) {
+            uint64_t cr2;
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+            kprintf_error("[user] it touched %p\n", (void *)cr2);
+        }
+        kprintf_error("[user] ending the thread.\n");
+        thread_exit();
+    }
+```
+
+## Starting a program: src/user.h and src/user.c
+
+`user_run_program` takes a `struct program_io` that says where the new program's streams go. Replace `user.h`:
+
+```c title="src/user.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+struct thread;
+
+/* Where user programs live in the address space. */
+#define USER_CODE_START 0x0000000000400000ull   /* 4 MiB                    */
+#define USER_STACK_TOP  0x00007FFFFFFFF000ull   /* near the top of the lower half */
+#define USER_STACK_SIZE (16 * 1024)
+#define USER_SPACE_END  0x0000800000000000ull   /* the lower half ends here */
+
+/* Where a program's standard input and output go (step 34). */
+struct program_io {
+    struct thread *prints_for;      /* print as this thread; NULL: on the screen  */
+    const char *input;              /* standard input from a pipe or file, or NULL */
+    size_t input_length;
+    bool keyboard;                  /* no input: read standard input from the keyboard */
+    const char *env;                /* exported variables, "NAME=value\n" lines    */
+    int *exit_code;                 /* where exit() puts its code, or NULL        */
+};
+
+/* Load an ELF program and start a thread that runs it in user mode.
+   `args` is the text the program can ask for with the args system call,
+   `cwd` the directory its relative paths start from, and `io` where its
+   standard input and output go. Returns the thread's id, or -1 if the
+   program could not be loaded. */
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args,
+                     const char *cwd, const struct program_io *io);
+```
+
+And replace `user.c`:
+
+```c title="src/user.c"
+#include <stdbool.h>
+#include "user.h"
+#include "elf.h"
+#include "thread.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
+#include "heap.h"
+#include "syscall.h"
+
+/* In usermode.asm. */
+void enter_user_mode(uint64_t rip, uint64_t rsp);
+
+/* Map `size` bytes of fresh, zeroed memory at `virt` for user mode. */
+static bool map_user_memory(uint64_t space, uint64_t virt, uint64_t size, uint64_t flags) {
+    for (uint64_t offset = 0; offset < size; offset += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return false;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);
+        vmm_map_user(space, virt + offset, frame, flags | PTE_USER);
+    }
+    return true;
+}
+
+/* The new thread starts here, in the kernel, then leaves for user mode. */
+static void user_thread_entry(void *arg) {
+    uint64_t entry = (uint64_t)arg;      /* each program has its own entry point */
+    enter_user_mode(entry, USER_STACK_TOP);
+}
+
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args,
+                     const char *cwd, const struct program_io *io) {
+    /* The program gets its own copy of the piped input: the shell frees
+       its copy as soon as the program has started. */
+    char *input = NULL;
+    if (io->input) {
+        input = kmalloc(io->input_length + 1);
+        if (input == NULL) return -1;
+        memcpy(input, io->input, io->input_length);
+    }
+    /* Every program gets an address space of its own. */
+    uint64_t space = vmm_create_address_space();
+    if (space == 0) {
+        kfree(input);
+        return -1;
+    }
+
+    uint64_t entry;
+    if (!elf_load(space, elf, size, &entry) ||
+        !map_user_memory(space, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE,
+                         PTE_WRITABLE | PTE_NO_EXECUTE)) {
+        kfree(input);
+        vmm_free_address_space(space);
+        return -1;
+    }
+
+    /* Interrupts off, so the new thread cannot run before it knows its
+       address space. */
+    uint64_t flags = interrupts_off();
+    struct thread *t = thread_create(name, user_thread_entry, (void *)entry);
+    if (t) {
+        t->address_space = space;
+        size_t length = strlen(args);
+        if (length > ARGS_MAX - 1) length = ARGS_MAX - 1;
+        memcpy(t->args, args, length);          /* thread_create zeroed the rest */
+        length = strlen(cwd);
+        if (length > PATH_MAX - 1) length = PATH_MAX - 1;
+        memcpy(t->cwd, cwd, length);
+        length = strlen(io->env);
+        if (length > ENV_MAX - 1) length = ENV_MAX - 1;
+        memcpy(t->env, io->env, length);
+        t->prints_for = io->prints_for;
+        t->input = input;
+        t->input_length = io->input_length;
+        t->keyboard_input = io->keyboard && input == NULL;
+        t->exit_code = io->exit_code;
+        if (!syscall_open_standard(t)) t->state = THREAD_DEAD;   /* out of memory */
+    }
+    interrupts_restore(flags);
+    if (t == NULL) {
+        kfree(input);
+        vmm_free_address_space(space);
+        return -1;
+    }
+    return t->id;
+}
+```
+
+<CodeInfo>
+<What>
+- `struct program_io` collects everything the shell decides about a program: who it prints as, its input, whether to read the keyboard, its environment, and where its exit code goes.
+- `user_run_program` copies the piped input into memory of the program's own, before anything else can fail, and frees it again on every error path.
+- After creating the thread, with interrupts still off, it fills in the new fields and calls `syscall_open_standard` to open fds 0, 1 and 2. If that runs out of memory, the thread is marked dead before it ever runs.
+- `keyboard_input` is only set when there is no piped input: `run upper < file` must read the file, not the keyboard.
+</What>
+<Why>
+**Why copy the input?** The shell frees its capture buffers as soon as the command returns, which for `run` is when the program ends, but a program started from a pipeline must never point at memory someone else frees. Giving it its own copy, freed by the reaper, keeps ownership simple: each buffer has exactly one owner.
+</Why>
+</CodeInfo>
+
+## The system calls: src/syscall.h and src/syscall.c
+
+`read` and `write_file` learn about fds 0, 1 and 2, and there is a new call, `getenv`. Replace `syscall.h`:
+
+```c title="src/syscall.h"
+#pragma once
+#include <stdbool.h>
+#include "idt.h"
+
+/* System call numbers: a user program puts one in rax before int 0x80.
+   Arguments go in rdi, rsi and rdx; the result comes back in rax.
+   -1 means the call failed. */
+#define SYS_EXIT        0   /* exit(code)                                */
+#define SYS_WRITE       1   /* write(text, length): to the screen        */
+#define SYS_SLEEP       2   /* sleep(milliseconds)                       */
+#define SYS_GETPID      3   /* getpid() -> thread id                     */
+#define SYS_UPTIME      4   /* uptime() -> milliseconds                  */
+#define SYS_OPEN        5   /* open(path, mode) -> file number           */
+#define SYS_READ        6   /* read(file, buffer, length) -> bytes read  */
+#define SYS_WRITE_FILE  7   /* write_file(file, data, length) -> bytes   */
+#define SYS_CLOSE       8   /* close(file)                               */
+#define SYS_ARGS        9   /* args(buffer, size) -> length              */
+#define SYS_GETENV     10   /* getenv(name, buffer, size) -> length      */
+
+/* The standard file descriptors every program starts with. */
+#define STDIN  0
+#define STDOUT 1
+#define STDERR 2
+
+/* Modes for SYS_OPEN. */
+#define OPEN_READ   0       /* read an existing file                     */
+#define OPEN_WRITE  1       /* write from the start: make it, or empty it */
+#define OPEN_APPEND 2       /* write at the end: make it if needed       */
+
+struct thread;
+
+/* Open standard input, output and errors (file descriptors 0, 1 and 2)
+   for a new program. False if out of memory. */
+bool syscall_open_standard(struct thread *t);
+
+/* Called by interrupt_dispatch for vector 0x80. */
+void syscall_dispatch(struct interrupt_frame *frame);
+```
+
+And replace `syscall.c`:
+
+```c title="src/syscall.c"
+#include <stdbool.h>
+#include "syscall.h"
+#include "thread.h"
+#include "timer.h"
+#include "vmm.h"
+#include "user.h"
+#include "vfs.h"
+#include "heap.h"
+#include "string.h"
+#include "print.h"
+#include "path.h"
+#include "line.h"
+
+#define WRITE_MAX 4096              /* the most one write may print      */
+#define IO_MAX    65536             /* the most one read or write may move */
+
+/* What a file descriptor stands for. */
+enum file_kind {
+    FILE_DISK,                      /* a file on a disk, from open      */
+    FILE_INPUT,                     /* standard input: a pipe or keys   */
+    FILE_OUTPUT,                    /* standard output                  */
+    FILE_ERRORS,                    /* standard error                   */
+};
+
+/* A file a program has opened. Its number is its slot in thread->files. */
+struct open_file {
+    enum file_kind kind;
+    struct vfs_node node;           /* FILE_DISK only                    */
+    uint64_t offset;                /* where the next read or write goes */
+    int mode;                       /* OPEN_READ, OPEN_WRITE or OPEN_APPEND */
+};
+
+bool syscall_open_standard(struct thread *t) {
+    static const enum file_kind kinds[3] = { FILE_INPUT, FILE_OUTPUT, FILE_ERRORS };
+    for (int fd = 0; fd < 3; fd++) {
+        struct open_file *f = kmalloc(sizeof(*f));
+        if (f == NULL) return false;             /* the reaper frees the others */
+        memset(f, 0, sizeof(*f));
+        f->kind = kinds[fd];
+        f->mode = fd == STDIN ? OPEN_READ : OPEN_WRITE;
+        t->files[fd] = f;
+    }
+    return true;
+}
+
+/* Is every byte from `address` to `address + length` user memory?
+   Never trust a pointer from a user program: it could point into the
+   kernel, or at nothing at all. With `writable`, the kernel is about to
+   write there, so the pages must be writable too. */
+static bool user_buffer_ok(uint64_t address, uint64_t length, bool writable) {
+    if (address + length < address) return false;            /* wraps around */
+    if (address + length > USER_SPACE_END) return false;     /* kernel half  */
+    for (uint64_t page = address & ~0xFFFull; page < address + length; page += 0x1000) {
+        if (!vmm_is_user_page(page, writable)) return false;
+    }
+    return true;
+}
+
+/* Copy a '\0'-terminated string from a program into `out`, checking each
+   page before touching it. False if it is not readable or too long. */
+static bool copy_string_from_user(char *out, uint64_t address, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        uint64_t at = address + i;
+        if ((i == 0 || (at & 0xFFF) == 0) && !user_buffer_ok(at, 1, false)) return false;
+        out[i] = *(const char *)at;
+        if (out[i] == '\0') return true;
+    }
+    return false;
+}
+
+/* The open file with number `fd`, or NULL if there is none. */
+static struct open_file *get_file(uint64_t fd) {
+    if (fd >= MAX_FILES) return NULL;
+    return thread_current()->files[fd];
+}
+
+/* The old print call: the same as writing to standard output. */
+static int64_t sys_write(uint64_t text, uint64_t length) {
+    if (length > WRITE_MAX || !user_buffer_ok(text, length, false)) return -1;
+    print_bytes((const char *)text, length, false);
+    return length;
+}
+
+/* Lines typed for a program's standard input, and how far it has read. */
+static char typed[LINE_MAX + 1];
+static size_t typed_length, typed_offset;
+
+/* End the running program with `code`, telling whoever waits for it. */
+static __attribute__((noreturn)) void exit_program(int64_t code) {
+    struct thread *t = thread_current();
+    if (t->exit_code) *t->exit_code = code;
+    if (t->prints_for == NULL) {                 /* started with "start": say so */
+        kprintf("[kernel] thread %d exited with code %ld\n", t->id, code);
+    }
+    thread_exit();                               /* the idle thread frees its files */
+}
+
+/* Read standard input: from the pipe, or a line at a time from the
+   keyboard, or nothing at all for a program running in the background. */
+static int64_t read_input(char *buffer, uint64_t length) {
+    struct thread *t = thread_current();
+    if (t->input) {
+        uint64_t left = t->input_length - t->input_offset;
+        if (length > left) length = left;
+        memcpy(buffer, t->input + t->input_offset, length);
+        t->input_offset += length;
+        return length;                           /* 0 at the end: end of file */
+    }
+    if (!t->keyboard_input) return 0;
+    if (typed_offset == typed_length) {          /* nothing left: read a line */
+        char line[LINE_MAX];
+        t->reading_keyboard = true;
+        enum line_result result = line_read("", line, NULL);
+        t->reading_keyboard = false;
+        if (result == LINE_CANCELLED) exit_program(130);   /* Ctrl+C */
+        if (result == LINE_END) return 0;                   /* Ctrl+D */
+        typed_length = strlen(line);
+        memcpy(typed, line, typed_length);
+        typed[typed_length++] = '\n';
+        typed_offset = 0;
+    }
+    uint64_t left = typed_length - typed_offset;
+    if (length > left) length = left;
+    memcpy(buffer, typed + typed_offset, length);
+    typed_offset += length;
+    return length;
+}
+
+static int64_t sys_open(uint64_t path_address, uint64_t mode) {
+    char given[PATH_MAX], path[PATH_MAX];
+    struct thread *t = thread_current();
+    if (mode > OPEN_APPEND || !copy_string_from_user(given, path_address, sizeof(given)) ||
+        !path_resolve(t->cwd, given, path)) {      /* relative to the program's cwd */
+        return -1;
+    }
+    int fd = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (t->files[i] == NULL) { fd = i; break; }
+    }
+    if (fd < 0) return -1;                                   /* too many open */
+
+    struct open_file *f = kmalloc(sizeof(*f));
+    if (f == NULL) return -1;
+    f->kind = FILE_DISK;
+    bool exists = vfs_find(path, &f->node);
+    bool ok;
+    if (mode == OPEN_READ) {
+        ok = exists && !f->node.is_directory;
+    } else if (!exists) {
+        ok = vfs_create(path, false, &f->node);              /* make a new file */
+    } else {
+        ok = !f->node.is_directory &&
+             (mode == OPEN_APPEND || vfs_truncate(&f->node));
+    }
+    if (!ok) {
+        kfree(f);
+        return -1;
+    }
+    f->mode = mode;
+    f->offset = mode == OPEN_APPEND ? f->node.size : 0;
+    t->files[fd] = f;
+    return fd;
+}
+
+static int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || f->mode != OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(buffer, length, true)) return -1;
+    if (f->kind == FILE_INPUT) return read_input((char *)buffer, length);
+    /* The program's address space is loaded, so the driver can copy
+       straight into its buffer. */
+    int64_t n = vfs_read(&f->node, f->offset, (void *)buffer, length);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+static int64_t sys_write_file(uint64_t fd, uint64_t data, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || f->mode == OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(data, length, false)) return -1;
+    if (f->kind == FILE_OUTPUT || f->kind == FILE_ERRORS) {
+        print_bytes((const char *)data, length, f->kind == FILE_ERRORS);
+        return length;
+    }
+    int64_t n = vfs_write(&f->node, f->offset, (const void *)data, length);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+static int64_t sys_close(uint64_t fd) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL) return -1;
+    kfree(f);
+    thread_current()->files[fd] = NULL;
+    return 0;
+}
+
+/* Copy the value of exported variable `name` into `buffer`, or with an
+   empty name, all of them as "NAME=value" lines. */
+static int64_t sys_getenv(uint64_t name_address, uint64_t buffer, uint64_t size) {
+    char name[64];
+    if (!copy_string_from_user(name, name_address, sizeof(name))) return -1;
+    const char *env = thread_current()->env;
+    const char *value = env;
+    size_t length = strlen(env);
+    if (name[0]) {
+        size_t n = strlen(name);
+        value = NULL;
+        for (const char *line = env; *line; ) {  /* look for "NAME=" at a line start */
+            if (strncmp(line, name, n) == 0 && line[n] == '=') {
+                value = line + n + 1;
+                break;
+            }
+            while (*line && *line != '\n') line++;
+            if (*line) line++;
+        }
+        if (value == NULL) return -1;
+        length = 0;
+        while (value[length] && value[length] != '\n') length++;
+    }
+    if (size == 0 || length + 1 > size || !user_buffer_ok(buffer, length + 1, true)) return -1;
+    memcpy((void *)buffer, value, length);
+    ((char *)buffer)[length] = '\0';
+    return length;
+}
+
+static int64_t sys_args(uint64_t buffer, uint64_t size) {
+    const char *args = thread_current()->args;
+    uint64_t length = strlen(args);
+    if (size == 0 || length + 1 > size || !user_buffer_ok(buffer, length + 1, true)) return -1;
+    memcpy((void *)buffer, args, length + 1);
+    return length;
+}
+
+void syscall_dispatch(struct interrupt_frame *frame) {
+    int64_t result = -1;            /* -1: unknown call or bad arguments */
+    switch (frame->rax) {
+    case SYS_EXIT:
+        exit_program((int64_t)frame->rdi);
+    case SYS_WRITE:
+        result = sys_write(frame->rdi, frame->rsi);
+        break;
+    case SYS_SLEEP:
+        thread_sleep(frame->rdi);
+        result = 0;
+        break;
+    case SYS_GETPID:
+        result = thread_current()->id;
+        break;
+    case SYS_UPTIME:
+        result = timer_ticks() * 10;
+        break;
+    case SYS_OPEN:
+        result = sys_open(frame->rdi, frame->rsi);
+        break;
+    case SYS_READ:
+        result = sys_read(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_WRITE_FILE:
+        result = sys_write_file(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_CLOSE:
+        result = sys_close(frame->rdi);
+        break;
+    case SYS_ARGS:
+        result = sys_args(frame->rdi, frame->rsi);
+        break;
+    case SYS_GETENV:
+        result = sys_getenv(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    }
+    frame->rax = result;            /* the stub's pops put this in the user's rax */
+}
+```
+
+<ExampleFile path="step-34/src/syscall.c" />
+
+<CodeInfo>
+<What>
+- **`enum file_kind`.** An open file is now one of four kinds: a disk file (`FILE_DISK`), or standard input, output or error. `syscall_open_standard` puts the three standard ones in slots 0, 1 and 2.
+- **`sys_write`**, the old print call, now uses `print_bytes`, so it is the same as writing to fd 1.
+- **`exit_program(code)`** stores the code through `t->exit_code`. Only programs started with `start` still get the `[kernel] thread N exited` line; for `run`, the shell has `$?`.
+- **`read_input`** is `read` on fd 0. With piped input it hands out the next bytes, and 0 at the end. With the keyboard, it reads a whole line with the line editor into `typed`, adds a `'\n'`, and hands that out. Ctrl+C exits with 130; Ctrl+D returns 0 (end of file). A background program has no keyboard, so it gets end of file at once.
+- **`sys_read` and `sys_write_file`** send fd 0 to `read_input` and fds 1 and 2 to `print_bytes`. Disk files work as before.
+- **`sys_getenv(name, buffer, size)`** looks through the program's `env` text for `NAME=` and copies the value. An empty name copies all of it.
+</What>
+<Why>
+- **Why a whole line at a time?** The line editor lets you fix typing mistakes before the program sees anything. Unix terminals do the same in their default "canonical" mode: `read` returns only when you press Enter.
+- **Why 130 for Ctrl+C?** Unix shells report a program killed by signal N as 128 + N, and `SIGINT` is 2. Scripts check `$?` for these values, so we use the same numbers.
+- **Why is `getenv` a system call?** On Linux it is not: the environment is copied onto the program's stack when it starts, and the C library searches it. We have no C library, so the kernel searches the copy it keeps in the thread instead.
+</Why>
+</CodeInfo>
+
+## The shell: src/shell.h and src/shell.c
+
+The shell needs two more helpers. In `shell.h`, add these after `shell_failed`:
+
+```c title="src/shell.h (after shell_failed)"
+/* A program's exit code: 0 worked, anything else failed. $? shows it. */
+void shell_exit_status(int code);
+
+/* If something is piped into the command that is running ("ls | run
+   upper"), point *data and *length at it and return true. */
+bool shell_piped_input(const char **data, size_t *length);
+```
+
+In `shell.c`, replace everything from `static bool command_failed;` to the end of `shell_error` with:
+
+```c title="src/shell.c (command status)"
+static bool command_failed;         /* set by shell_error; "&&" looks at it */
+static bool have_piped_input;       /* is there a pipe into this command?   */
+static const char *piped_data;      /* what came down it (may be NULL)      */
+static size_t piped_length;
+
+static int command_status;          /* the running command's exit code */
+
+void shell_failed(void) {
+    command_failed = true;
+    if (command_status == 0) command_status = 1;
+}
+
+void shell_exit_status(int code) {
+    command_status = code;
+    command_failed = code != 0;
+}
+
+bool shell_piped_input(const char **data, size_t *length) {
+    if (!have_piped_input) return false;
+    *data = piped_data ? piped_data : "";
+    *length = piped_length;
+    return true;
+}
+
+void shell_error(const char *format, ...) {
+    shell_failed();
+    va_list args;
+    va_start(args, format);
+    kvprintf_error(format, args);
+    va_end(args);
+}
+```
+
+In `add_variable`, `$?` can now be more than one digit, such as 130. Replace the `'?'` case:
+
+```c title="src/shell.c (in add_variable)"
+    if (*after == '?') {
+        *p = after + 1;
+        char digits[12];
+        int count = 0;
+        unsigned value = last_status < 0 ? -last_status : last_status;
+        do digits[count++] = '0' + value % 10; while ((value /= 10) > 0);
+        if (last_status < 0 && !add_char(s, '-')) return false;
+        while (count > 0) if (!add_char(s, digits[--count])) return false;
+        return true;
+    }
+```
+
+In `run_stage`, clear the status with the failed flag before the command runs:
+
+```c title="src/shell.c (in run_stage)"
+    command_failed = false;
+    command_status = 0;
+
+    bool ok = run_words(&w);
+```
+
+And in `run_line`, keep the code for `$?`:
+
+```c title="src/shell.c (in run_line)"
+        if (run) {
+            worked = run_pipeline(tokens + start, end - start);
+            /* For $?: 0, or the failed command's code (at least 1). */
+            last_status = worked ? 0 : command_status ? command_status : 1;
+        }
+```
+
+<ExampleFile path="step-34/src/shell.c" />
+
+<CodeInfo>
+<What>
+- `command_status` is the exit code of the command running now. `shell_failed` makes it 1 if nothing else set it. `shell_exit_status(code)` sets it to a program's code, and marks the command as failed when the code is not 0.
+- `shell_piped_input` lets `run` see what came down the pipe, or from a `<` file, without taking ownership of it.
+- `last_status` gets the real code, so `run crash; echo $?` prints 139, not 1.
+</What>
+</CodeInfo>
+
+## Running a program: src/cmd_system.c
+
+`run` builds the environment, fills in a `struct program_io`, and waits with a Ctrl+C check. Replace `cmd_system.c`:
+
+```c title="src/cmd_system.c"
+/* Commands about the machine, threads and programs. */
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "user.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+#include "vars.h"
+
+/* Read a decimal number. False if `text` is not one. */
+static bool parse_number(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+static void cmd_echo(int argc, char **argv) {
+    /* Word by word, so a long list such as {001..100} is not cut short. */
+    for (int i = 1; i < argc; i++) kprintf(i + 1 < argc ? "%s " : "%s", argv[i]);
+    kprintf("\n");
+}
+
+static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const month_names[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+static void cmd_date(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint32_t now = rtc_now();
+    struct date_time t;
+    unix_to_date(now, &t);
+    kprintf("%s %d %s %d %02d:%02d:%02d UTC\n", day_names[day_of_week(now)], t.day,
+            month_names[t.month - 1], t.year, t.hour, t.minute, t.second);
+}
+
+static void cmd_whoami(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* There are no user accounts yet: everything runs as the all-powerful
+       user that Unix calls root. (Changing $USER does not change that.) */
+    kprintf("root\n");
+}
+
+static void cmd_uptime(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t t = timer_ticks();
+    kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+}
+
+static void cmd_mem(int argc, char **argv) {
+    (void)argc; (void)argv;
+    kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+}
+
+static void cmd_lspci(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pci_list();
+}
+
+static void cmd_disk(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                    ata_sector_count(d), ata_sector_count(d) / 2048);
+    }
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void cmd_sector(int argc, char **argv) {
+    uint32_t lba;
+    if (argc != 2 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        shell_error("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put some text at the start of a sector of disk 0, and zeros after it. */
+static void cmd_write(int argc, char **argv) {
+    uint32_t lba;
+    if (argc < 3 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else shell_error("Could not write sector %u\n", lba);
+}
+
+static void cmd_ps(int argc, char **argv) {
+    (void)argc; (void)argv;
+    thread_list();
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct thread *t = thread_create("primes", count_primes, NULL);
+    if (t) kprintf("Started thread %d\n", t->id);
+    else shell_error("Out of memory\n");
+}
+
+static void cmd_sleep(int argc, char **argv) {
+    uint32_t seconds;
+    if (argc != 2 || !parse_number(argv[1], &seconds)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    thread_sleep(seconds * 1000);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void cmd_race(int argc, char **argv) {
+    bool use_lock = argc == 2 && strcmp(argv[1], "lock") == 0;
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. argv[1] is its
+   path; the words after it are its arguments. If `wait` is true, wait
+   until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+/* The exported variables as "NAME=value" lines, for a new program. */
+static char env_text[ENV_MAX];
+static size_t env_used;
+
+static void add_exported(const char *name, const char *value, bool exported) {
+    size_t n = strlen(name), v = strlen(value);
+    if (!exported || env_used + n + v + 3 > sizeof(env_text)) return;
+    memcpy(env_text + env_used, name, n);
+    env_text[env_used + n] = '=';
+    memcpy(env_text + env_used + n + 1, value, v);
+    env_used += n + v + 1;
+    env_text[env_used++] = '\n';
+    env_text[env_used] = '\0';
+}
+
+static const char *environment(void) {
+    env_used = 0;
+    env_text[0] = '\0';
+    var_each(add_exported);
+    return env_text;
+}
+
+static void run_program(int argc, char **argv, bool wait) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    /* A name with no '/' in it, such as "cat", means a program in /bin. */
+    char path[PATH_MAX];
+    bool has_slash = false;
+    for (const char *p = argv[1]; *p; p++) if (*p == '/') has_slash = true;
+    if (has_slash) {
+        if (!shell_path(argv[1], path)) return;
+    } else {
+        if (strlen(argv[1]) + 6 > sizeof(path)) return;
+        memcpy(path, "/bin/", 5);
+        memcpy(path + 5, argv[1], strlen(argv[1]) + 1);
+    }
+    char args[ARGS_MAX];
+    shell_join(argc, argv, 2, args, sizeof(args));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        shell_error("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        shell_error("Could not read %s\n", path);
+        return;
+    }
+    /* Where its standard input and output go. A program run with "run"
+       prints as the shell does, so pipes and "> file" catch it; one run
+       with "start" prints on the screen and reads nothing. */
+    /* If the program crashes, exit() never runs and the code stays 139:
+       Unix shells report a crash as 128 + 11, the number of SIGSEGV. */
+    int exit_code = 139;
+    struct program_io io = { NULL, NULL, 0, false, environment(), wait ? &exit_code : NULL };
+    if (wait) {
+        io.prints_for = thread_current();
+        io.keyboard = !shell_piped_input(&io.input, &io.input_length);
+    }
+    keyboard_interrupted();                      /* forget an old Ctrl+C */
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd(), &io);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        shell_error("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    /* Wait for it without using the CPU, checking for Ctrl+C every 20 ms.
+       The program may be reading the keyboard itself, so the shell must
+       not take keys: keyboard_interrupted only looks at a flag. */
+    while (thread_exists(id)) {
+        if (keyboard_interrupted() && thread_kill(id)) {
+            kprintf_error("^C\n");
+            exit_code = 130;                     /* what Unix shells report for Ctrl+C */
+            while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
+            break;
+        }
+        thread_sleep(20);
+    }
+    if (exit_code != 0) shell_exit_status(exit_code);
+}
+
+static void cmd_run(int argc, char **argv) {
+    run_program(argc, argv, true);
+}
+
+static void cmd_start(int argc, char **argv) {
+    run_program(argc, argv, false);
+}
+
+static void cmd_kill(int argc, char **argv) {
+    uint32_t id;
+    if (argc != 2 || !parse_number(argv[1], &id)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_reboot(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+const struct command system_commands[] = {
+    { "echo",   "echo TEXT...",      "print TEXT (echo TEXT > FILE saves it)", NEEDS_NOTHING, cmd_echo },
+    { "date",   "date",              "show the date and time (from the CMOS clock)", NEEDS_NOTHING, cmd_date },
+    { "whoami", "whoami",            "show which user you are",                  NEEDS_NOTHING, cmd_whoami },
+    { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
+    { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
+    { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },
+    { "disk",   "disk",              "list the disks",                           NEEDS_DISK,    cmd_disk },
+    { "sector", "sector N",          "show sector N of disk 0",                  NEEDS_DISK,    cmd_sector },
+    { "write",  "write N TEXT",      "put TEXT in sector N of disk 0 (careful!)", NEEDS_DISK,   cmd_write },
+    { "ps",     "ps",                "list the threads",                         NEEDS_NOTHING, cmd_ps },
+    { "spawn",  "spawn",             "count primes in a background thread",      NEEDS_NOTHING, cmd_spawn },
+    { "sleep",  "sleep N",           "wait N seconds",                           NEEDS_NOTHING, cmd_sleep },
+    { "race",   "race [lock]",       "show a race between two threads",          NEEDS_NOTHING, cmd_race },
+    { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
+    { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
+    { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<CodeInfo>
+<What>
+- `environment()` builds `"NAME=value\n"` lines from the exported variables, with `var_each` and `add_exported`. A variable that would not fit in the `ENV_MAX` bytes is left out.
+- `run_program` sets `exit_code` to 139 before starting. With `run` (`wait` true), the program prints as the shell and reads the pipe, or else the keyboard. With `start`, it prints on the screen and reads nothing.
+- `keyboard_interrupted()` is called once before starting, to forget a Ctrl+C pressed earlier at the prompt.
+- The wait loop sleeps 20 ms at a time. On Ctrl+C it tries `thread_kill`. If that works, it prints `^C`, sets 130 and throws away the Ctrl+C left in the key buffer. If the program was reading the keyboard, `thread_kill` refuses, and the program ends itself with 130 when it sees the key.
+- At the end, a non-zero code goes to `shell_exit_status`, so `&&`, `||` and `$?` see it.
+</What>
+<Why>
+**Why poll every 20 ms instead of waiting for an event?** It is the simplest thing that works: `thread_sleep` gives the CPU away, so waiting costs almost nothing, and 20 ms is faster than anyone notices. A Unix shell instead sleeps in the `waitpid` system call until the child ends.
+</Why>
+</CodeInfo>
+
+## The programs: user/syscall.h
+
+Programs get names for the three fds, `getenv`, and `print_error`. Replace `user/syscall.h`:
+
+```c title="user/syscall.h"
+/* The system calls, wrapped as C functions for user programs.
+   Each one puts the call number in rax and the arguments in rdi and rsi,
+   runs int 0x80, and returns what the kernel left in rax. */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SYS_EXIT    0
+#define SYS_WRITE   1
+#define SYS_SLEEP   2
+#define SYS_GETPID  3
+#define SYS_UPTIME  4
+#define SYS_OPEN        5
+#define SYS_READ        6
+#define SYS_WRITE_FILE  7
+#define SYS_CLOSE       8
+#define SYS_ARGS        9
+#define SYS_GETENV     10
+
+/* Every program starts with these three open (step 34). */
+#define STDIN  0                    /* standard input: a pipe, or the keyboard */
+#define STDOUT 1                    /* standard output: the screen, or a pipe  */
+#define STDERR 2                    /* standard error: for error messages      */
+
+#define OPEN_READ   0       /* read an existing file                      */
+#define OPEN_WRITE  1       /* write from the start: make it, or empty it */
+#define OPEN_APPEND 2       /* write at the end: make it if needed        */
+
+static inline int64_t syscall2(uint64_t number, uint64_t arg1, uint64_t arg2) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2)
+                      : "memory");
+    return result;
+}
+
+/* The same, with a third argument in rdx. */
+static inline int64_t syscall3(uint64_t number, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2), "d"(arg3)
+                      : "memory");
+    return result;
+}
+
+static inline __attribute__((noreturn)) void exit(int code) {
+    syscall2(SYS_EXIT, code, 0);
+    for (;;) { }                    /* never reached */
+}
+
+static inline int64_t write(const char *text, uint64_t length) {
+    return syscall2(SYS_WRITE, (uint64_t)text, length);
+}
+
+static inline void sleep(uint64_t milliseconds) {
+    syscall2(SYS_SLEEP, milliseconds, 0);
+}
+
+static inline int getpid(void) {
+    return syscall2(SYS_GETPID, 0, 0);
+}
+
+static inline uint64_t uptime(void) {
+    return syscall2(SYS_UPTIME, 0, 0);
+}
+
+/* Files. Each returns -1 if it fails. */
+static inline int open(const char *path, int mode) {
+    return syscall2(SYS_OPEN, (uint64_t)path, mode);
+}
+
+static inline int64_t read(int file, void *buffer, uint64_t length) {
+    return syscall3(SYS_READ, file, (uint64_t)buffer, length);
+}
+
+static inline int64_t write_file(int file, const void *data, uint64_t length) {
+    return syscall3(SYS_WRITE_FILE, file, (uint64_t)data, length);
+}
+
+static inline int close(int file) {
+    return syscall2(SYS_CLOSE, file, 0);
+}
+
+/* Copy the program's arguments (the text after its name) into `buffer`. */
+static inline int64_t args(char *buffer, uint64_t size) {
+    return syscall2(SYS_ARGS, (uint64_t)buffer, size);
+}
+
+/* Copy the value of exported variable `name` into `buffer`. -1 if there
+   is no such variable. getenv("", ...) gives all of them, one per line. */
+static inline int64_t getenv(const char *name, char *buffer, uint64_t size) {
+    return syscall3(SYS_GETENV, (uint64_t)name, (uint64_t)buffer, size);
+}
+
+/* An error message: to standard error, so it is not lost in a pipe. */
+static inline void print_error(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write_file(STDERR, text, length);
+}
+
+/* Two helpers built on write: print a string, and print a number. */
+static inline void print(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write(text, length);
+}
+
+static inline void print_number(uint64_t value) {
+    char digits[20];
+    int count = 0;
+    do {
+        digits[19 - count++] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    write(digits + 20 - count, count);
+}
+
+static inline void print_hex(uint64_t value) {
+    char digits[18] = "0x";
+    for (int i = 0; i < 16; i++) {
+        digits[17 - i] = "0123456789abcdef"[value & 0xF];
+        value >>= 4;
+    }
+    write(digits, 18);
+}
+```
+
+<CodeInfo>
+<What>
+- `STDIN`, `STDOUT` and `STDERR` are 0, 1 and 2. Programs use them with the `read` and `write_file` calls they already had.
+- `getenv(name, buffer, size)` wraps the new system call 10.
+- `print_error` writes to `STDERR`. The old `print` still uses the `write` call, which now means standard output.
+</What>
+</CodeInfo>
+
+Rewrite `cat` so that with no file names it copies standard input, and so its errors go to standard error. Replace `user/cat.c`:
+
+```c title="user/cat.c"
+/* cat [FILE...]: print files, or with no files, standard input. */
+#include "syscall.h"
+
+/* Copy everything from file descriptor `from` to standard output. */
+static int copy_out(int from) {
+    char buffer[512];
+    int64_t n;
+    while ((n = read(from, buffer, sizeof(buffer))) > 0) {
+        write_file(STDOUT, buffer, n);
+    }
+    return n < 0 ? 1 : 0;               /* n is 0 at the end, -1 on an error */
+}
+
+int main(void) {
+    char list[64];
+    if (args(list, sizeof(list)) <= 0) {
+        return copy_out(STDIN);         /* "ls | run cat", or typed lines */
+    }
+    int result = 0;
+    /* The arguments are one string: split it at the spaces. */
+    char *name = list;
+    while (*name) {
+        char *end = name;
+        while (*end && *end != ' ') end++;
+        char after = *end;
+        *end = '\0';
+        int file = open(name, OPEN_READ);
+        if (file < 0) {
+            print_error("cat: cannot open ");
+            print_error(name);
+            print_error("\n");
+            result = 1;
+        } else {
+            if (copy_out(file) != 0) result = 1;
+            close(file);
+        }
+        name = after ? end + 1 : end;
+    }
+    return result;
+}
+```
+
+Add a filter that turns its input into capitals. Create `user/upper.c`:
+
+```c title="user/upper.c"
+/* upper: copy standard input to standard output in capital letters.
+   A filter, like grep: "ls | run upper", or type lines and press Ctrl+D. */
+#include "syscall.h"
+
+int main(void) {
+    char buffer[256];
+    int64_t n;
+    while ((n = read(STDIN, buffer, sizeof(buffer))) > 0) {
+        for (int64_t i = 0; i < n; i++) {
+            if (buffer[i] >= 'a' && buffer[i] <= 'z') buffer[i] -= 32;
+        }
+        write_file(STDOUT, buffer, n);
+    }
+    return 0;
+}
+```
+
+And a program that shows the environment. Create `user/printenv.c`:
+
+```c title="user/printenv.c"
+/* printenv [NAME]: print an exported variable, or all of them. */
+#include "syscall.h"
+
+int main(void) {
+    char name[64], value[512];
+    bool all = args(name, sizeof(name)) <= 0;
+    if (getenv(all ? "" : name, value, sizeof(value)) < 0) {
+        return 1;                       /* no such variable: print nothing */
+    }
+    print(value);
+    if (!all) print("\n");
+    return 0;
+}
+```
+
+<CodeInfo>
+<What>
+- `cat` returns 1 if any file could not be opened. `_start` in `user/start.c` already passes `main`'s result to `exit`, so that becomes the exit code.
+- `upper` reads fd 0 in pieces of 256 bytes until `read` returns 0, changes `a` to `z` into capitals, and writes each piece to fd 1.
+- `printenv NAME` prints one variable, or fails with 1 if there is none; `printenv` alone prints them all.
+- The Makefile builds every `.c` file in `user/` and copies it to `/bin` on the disk, so there is nothing else to add.
+</What>
+<Why>
+`upper` is a complete Unix **filter** in 13 lines: it does not know about files, pipes or keyboards. That is the payoff of standard streams. The same program works in `ls | run upper`, `run upper < notes.txt > shout.txt`, or typed by hand.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`. Typed lines for `run upper` end with Ctrl+D on an empty line:
+
+<Checkpoint>
+```text
+root:/home> run cat welcome.txt | wc -l
+      1
+root:/home> ls / | run upper
+BIN
+DOCS
+HOME
+LOST+FOUND
+README.TXT
+root:/home> run upper < welcome.txt > shout.txt; cat shout.txt
+THIS IS YOUR HOME DIRECTORY. CD WITH NO ARGUMENT BRINGS YOU HERE.
+root:/home> run cat nope.txt 2> err.txt; echo code $?; cat err.txt
+code 1
+cat: cannot open nope.txt
+root:/home> run cat nope.txt || echo failed
+cat: cannot open nope.txt
+failed
+root:/home> run printenv HOME
+/home
+root:/home> export GREETING=hi
+root:/home> run printenv
+HOME=/home
+USER=root
+PWD=/home
+GREETING=hi
+root:/home> run upper
+typed by hand
+TYPED BY HAND
+
+root:/home> run upper
+abc^C
+root:/home> echo $?
+130
+root:/home> run twins
+Thread 12: I put my id in my_number, at address 0x0000000000402000
+^C
+root:/home> echo $?
+130
+root:/home> run crash | wc
+
+[user] thread 13: Page fault at 0x0000000000400045 (error code 0x7)
+[user] it touched 0xffffffff80000000
+[user] ending the thread.
+      1       9      46
+```
+
+`ls / | run upper` sent a built-in command's output into a program, and `run upper < welcome.txt > shout.txt` sent a file through a program into another file. In `run crash | wc`, the program's normal output went to `wc`, but the fault messages, which are errors, stayed on the screen. Close QEMU and `e2fsck -fn root.img` still finds nothing wrong.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **`run cat x | wc -l` still prints the text and counts 0**: `put_char` must use `t->prints_for` when it is set, and `run_program` must set `io.prints_for` for `run`.
+- **`run upper` with a pipe waits for typing**: `keyboard_input` must be false when there is piped input.
+- **`run upper` never ends after Ctrl+D**: `read_input` must return 0 for `LINE_END`, and `upper` must stop when `read` returns 0.
+- **Ctrl+C during `run upper` freezes the kernel**: `thread_kill` freed a thread that was asleep in the keyboard driver. Check `reading_keyboard` is set around `line_read` and checked in `thread_kill`.
+- **The next program ends at once**: an old Ctrl+C was still flagged. `run_program` must call `keyboard_interrupted()` once before starting.
+- **`$?` shows `1` for a crash**: `exit_code` must start at 139, and `last_status` must use `command_status`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Every Unix program starts with three open files: 0 standard input, 1 standard output, 2 standard error. The shell decides where they lead before the program starts.
+- A program that only reads fd 0 and writes fd 1 is a filter, and works with keyboards, files and pipes without knowing which.
+- `read` returning 0 means end of file. On a terminal, Ctrl+D on an empty line produces it.
+- Exit codes travel from `exit()` to the shell's `$?`. Shells report Ctrl+C as 130 and a crash as 139: 128 plus the signal's number.
+- A thread asleep inside a driver cannot simply be freed; it has to wake up and leave by itself.
+- The environment is a list of `NAME=value` texts copied into each program.
+
+**Extra 2 complete.** Your shell has `;`, `&&`, `||`, `|`, `<`, `>`, `>>`, `2>`, variables and the environment, and user programs take part in all of it.
+
+**Next:** [Step 35: Edit text on the screen](/build/edit-text-on-screen) starts Extra 3 with a full-screen editor.
+</Summary>
