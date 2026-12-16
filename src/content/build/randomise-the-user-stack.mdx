@@ -292,4 +292,6 @@ Our programs' code and data stay at `0x400000`, because they are linked to run a
 - ASLR works best with position-independent code, and fails against bugs that leak addresses.
 </Summary>
 
-This is the end of the guide so far. Your kernel runs on every CPU, and SMEP, SMAP, guard pages, canaries and ASLR protect it and its programs from many common kinds of bug. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.
+This is the end of Advanced 2. SMEP, SMAP, guard pages, canaries and ASLR now protect the kernel and its programs from many common kinds of bug.
+
+**Next:** [Step 50: Send interrupts as messages with MSI](/build/send-interrupts-as-messages-with-msi) starts Advanced 3, on scaling to many CPUs.

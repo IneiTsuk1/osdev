@@ -184,6 +184,13 @@ export const buildParts: BuildPart[] = [
     result: 'Buggy system calls, stack overflows and stack smashing are caught as they happen, and no two runs of a program put its stack in the same place.',
     advanced: true,
   },
+  {
+    id: 'scale',
+    title: 'Scale to many CPUs',
+    summary: 'Send device interrupts straight to the right CPU with MSI and MSI-X, balance them automatically, keep the TLB warm across switches with global pages and PCIDs, and handle NMIs with a paranoid entry.',
+    result: 'A network card interrupts four CPUs at once, a balancer moves interrupts away from busy CPUs, programs give memory back without any IPIs, and every CPU answers an NMI, even with interrupts off.',
+    advanced: true,
+  },
 ]
 
 /** Which list on the build page a part belongs to. */

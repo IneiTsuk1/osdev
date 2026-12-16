@@ -491,7 +491,7 @@ The BSP counts its timer, keyboard and system call interrupts. The APs count non
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-A **non-maskable interrupt** (NMI) can arrive at any moment, even between the CPU entering the kernel and our `swapgs`, so the CS test cannot tell which GS is loaded. Linux's NMI entry reads `IA32_GS_BASE` with `rdmsr` to find out ("paranoid entry"). Our kernel does not handle NMIs, so we can skip this. Newer CPUs also have the **FSGSBASE** instructions (`rdgsbase`, `wrgsbase`), which are faster than the MSRs; the kernel must switch them on in CR4 first.
+A **non-maskable interrupt** (NMI) can arrive at any moment, even between the CPU entering the kernel and our `swapgs`, so the CS test cannot tell which GS is loaded. Linux's NMI entry reads `IA32_GS_BASE` with `rdmsr` to find out ("paranoid entry"). Newer CPUs also have the **FSGSBASE** instructions (`rdgsbase`, `wrgsbase`), which are faster than the MSRs; the kernel must switch them on in CR4 first. [Step 54](/build/handle-nmis-safely) adds both: an NMI handler with a paranoid entry, and FSGSBASE.
 </Callout>
 
 ## What have we learned?

@@ -14,6 +14,18 @@ The reference library now covers every category, with 21 new pages checked again
 - Lessons list the matching reference pages under Related, and each reference page links back to its lessons and build steps
 - The Assembly and Drivers categories are renamed "Assembly and binaries" and "Drivers and firmware"
 
+## 0.14.0
+
+Build your own OS: a new part, Advanced 3, scale to many CPUs (steps 50 to 54).
+
+- Step 50 finds a PCI device's MSI capability and sends QEMU's `edu` device's interrupt straight to any CPU's local APIC. New command `msi`
+- Step 51 fills in the e1000e network card's MSI-X table, so its four queues interrupt four CPUs on four vectors. New command `queues`
+- Step 52 adds an irqbalance kernel thread that measures CPU load and interrupt rates once a second and moves I/O APIC, MSI and MSI-X interrupts off busy CPUs. New command `irqbalance`
+- Step 53 marks kernel pages global, tags each program's TLB entries with a PCID when the CPU has them, and adds a `memory` system call whose frees are flushed once per call, here, with other CPUs flushing lazily and no IPIs. New program `memtest` and command `tlb`
+- Step 54 handles NMIs on their own IST stack with a paranoid entry (`rdmsr` of `IA32_GS_BASE`, or `rdgsbase`/`wrgsbase` with FSGSBASE), switches FSGSBASE on, and saves each program's FS and GS bases. New program `gsbase` and commands `nmi` and `fsgsbase`
+- Steps 39, 44, 45 and 49 point to the new steps
+- Book pointers for the new steps on the Resources page
+
 ## 0.13.0
 
 Build your own OS: Advanced 1 grows to step 45, and a new part, Advanced 2, protect the kernel (steps 46 to 49).

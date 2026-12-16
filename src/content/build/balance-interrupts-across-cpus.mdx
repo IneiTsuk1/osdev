@@ -1,0 +1,392 @@
+---
+title: "Step 52: Balance interrupts across CPUs"
+description: "Write a small irqbalance: a kernel thread that measures how busy each CPU is and how often each interrupt comes, and moves interrupts from busy CPUs to idle ones, whether they come through the I/O APIC, MSI or MSI-X."
+type: guide
+difficulty: advanced
+category: scale
+order: 52
+estimatedTime: 50
+architecture: x86-64
+prerequisites:
+  - give-each-queue-its-own-interrupt
+related:
+  - interrupt-controllers
+  - scheduling
+  - multiprocessing
+sources:
+  - title: irqbalance (the Linux daemon)
+    url: https://github.com/Irqbalance/irqbalance
+  - title: Linux kernel documentation – SMP IRQ affinity
+    url: https://docs.kernel.org/core-api/irq/irq-affinity.html
+---
+
+<LearningObjectives title="In this step you will">
+- See why the CPU an interrupt goes to matters for performance.
+- Give the balancer one view of three kinds of interrupt: I/O APIC inputs, MSI and MSI-X.
+- Measure each CPU's load and each interrupt's rate once a second.
+- Move interrupts from busy CPUs to idle ones, without making them hop to and fro.
+</LearningObjectives>
+
+## Where an interrupt goes matters
+
+Every interrupt takes time away from whatever its CPU was running. If a busy CPU also gets 10,000 network interrupts a second, its program runs slower while another CPU sits idle. And if two busy interrupts share a CPU, they queue behind each other.
+
+Since step 44 we can choose the CPU by hand (`irqs IRQ CPU`, `msi CPU`, `queues QUEUE CPU`). Linux leaves the choice to a program, **irqbalance**, which looks at the numbers every few seconds and writes new CPU choices into `/proc/irq/N/smp_affinity`. We build a small one into the kernel, as a kernel thread.
+
+Our rule, once a second:
+
+1. Measure how busy each CPU was (from its timer and idle ticks) and how many times each interrupt came.
+2. Hand out the interrupts, busiest first. Each goes to the CPU with the lowest **score**: its busy percentage, plus one point for every 10 interrupts a second it has already been given this round.
+3. Only move an interrupt if the new CPU's score is at least 20 points lower. Otherwise two CPUs with similar loads would swap interrupts every second.
+
+Quiet interrupts (0 a second) stay where they are: moving them gains nothing.
+
+## Counting and moving: src/irq.h, src/irq.c, src/edu.h, src/edu.c
+
+The balancer needs to read each source's count and CPU, and to move it. For the I/O APIC, add to the end of `src/irq.h`:
+
+```c title="src/irq.h"
+/* For the balancer (step 52): does IRQ `irq` have a handler and go through
+   the I/O APIC, how often has it come, and which CPU does it go to? */
+bool irq_balanceable(uint8_t irq);
+uint64_t irq_count(uint8_t irq);
+int irq_target(uint8_t irq);
+```
+
+And to the end of `src/irq.c`:
+
+```c title="src/irq.c"
+bool irq_balanceable(uint8_t irq) {
+    return using_ioapic && irq < 16 && handlers[irq] != NULL;
+}
+
+uint64_t irq_count(uint8_t irq) {
+    return __atomic_load_n(&counts[irq], __ATOMIC_RELAXED);
+}
+
+int irq_target(uint8_t irq) {
+    return target_cpu[irq];
+}
+```
+
+The edu card counts per CPU; the balancer wants a total. In `src/edu.h`, after `edu_count`:
+
+```c title="src/edu.h"
+uint64_t edu_total(void);      /* on all CPUs (step 52) */
+```
+
+And at the end of `src/edu.c`:
+
+```c title="src/edu.c"
+uint64_t edu_total(void) {
+    uint64_t total = 0;
+    for (int i = 0; i < cpu_count; i++) total += counts[i];
+    return total;
+}
+```
+
+<CodeInfo>
+<What>
+- **`irq_balanceable`**: only IRQs that have a handler and go through the I/O APIC can be moved (with the old PICs, every IRQ goes to the BSP).
+- **`irq_count`** reads the count with an atomic load, because other CPUs add to it.
+</What>
+</CodeInfo>
+
+## The balancer: src/balance.h and src/balance.c
+
+Create `src/balance.h`:
+
+```c title="src/balance.h"
+#pragma once
+#include <stdbool.h>
+
+/* An interrupt balancer (step 52), like Linux's irqbalance: once a second
+   it looks at how often each interrupt came and how busy each CPU was,
+   and moves interrupts away from busy CPUs and apart from each other. */
+
+/* Start the balancer's kernel thread. It starts switched off. */
+void balance_init(void);
+
+/* Switch it on or off, and say whether it is on. */
+void balance_set(bool on);
+bool balance_on(void);
+
+/* Print every interrupt source, its rate and its CPU, and each CPU's load. */
+void balance_show(void);
+```
+
+And `src/balance.c`:
+
+```c title="src/balance.c"
+#include "balance.h"
+#include "irq.h"
+#include "edu.h"
+#include "msix.h"
+#include "cpu.h"
+#include "thread.h"
+#include "print.h"
+
+/* Every interrupt the balancer can move, whatever kind it is: an I/O APIC
+   input, an MSI, or one MSI-X queue. */
+struct source {
+    char name[24];
+    uint64_t (*count)(int n);       /* how many times it has come */
+    int (*target)(int n);           /* the CPU it goes to now */
+    bool (*route)(int n, int cpu);  /* send it to another CPU */
+    int n;                          /* which IRQ or queue */
+    uint64_t last_count;
+    uint64_t rate;                  /* per second, over the last second */
+};
+
+#define MAX_SOURCES 24
+static struct source sources[MAX_SOURCES];
+static int source_count;
+static volatile bool enabled;
+static uint64_t last_ticks[MAX_CPUS], last_idle[MAX_CPUS];
+static uint64_t busy[MAX_CPUS];     /* percent, over the last second */
+static uint64_t moves;
+
+/* Adapters, so every kind of source looks the same. */
+static uint64_t ioapic_count(int n) { return irq_count(n); }
+static int ioapic_target(int n) { return irq_target(n); }
+static bool ioapic_route(int n, int cpu) { return irq_route(n, cpu); }
+static uint64_t msi_count(int n) { (void)n; return edu_total(); }
+static int msi_target(int n) { (void)n; return edu_target(); }
+static bool msi_route(int n, int cpu) { (void)n; return edu_route(cpu); }
+static uint64_t queue_count(int n) { return msix_count(n); }
+static int queue_target(int n) { return msix_target(n); }
+static bool queue_route(int n, int cpu) { return msix_route(n, cpu); }
+
+static void add(const char *name, int n, uint64_t (*count)(int), int (*target)(int),
+                bool (*route)(int, int)) {
+    if (source_count == MAX_SOURCES) return;
+    struct source *s = &sources[source_count++];
+    int i = 0;
+    for (; name[i] && i < (int)sizeof(s->name) - 4; i++) s->name[i] = name[i];
+    if (n >= 0) {                                   /* "IRQ 1", "queue 2" */
+        s->name[i++] = ' ';
+        if (n >= 10) s->name[i++] = '0' + n / 10;
+        s->name[i++] = '0' + n % 10;
+    }
+    s->name[i] = '\0';
+    s->count = count;
+    s->target = target;
+    s->route = route;
+    s->n = n < 0 ? 0 : n;
+    s->last_count = count(s->n);
+}
+
+/* Measure the last second: each CPU's busy share, each source's rate. */
+static void measure(void) {
+    for (int c = 0; c < cpu_count; c++) {
+        uint64_t ticks = cpus[c].timer_ticks, idle = cpus[c].idle_ticks;
+        uint64_t dt = ticks - last_ticks[c], di = idle - last_idle[c];
+        busy[c] = dt ? 100 - di * 100 / dt : 0;
+        last_ticks[c] = ticks;
+        last_idle[c] = idle;
+    }
+    for (int i = 0; i < source_count; i++) {
+        uint64_t now = sources[i].count(sources[i].n);
+        sources[i].rate = now - sources[i].last_count;
+        sources[i].last_count = now;
+    }
+}
+
+/* How loaded a CPU looks: its busy share, plus one point for every 10
+   interrupts a second already given to it in this round. */
+static uint64_t score(int cpu, const uint64_t *given) {
+    return busy[cpu] + given[cpu] / 10;
+}
+
+/* One round: hand out the sources, busiest first, each to the CPU with
+   the lowest score. Only move a source if that is clearly better than
+   where it is (20 points), so interrupts do not hop to and fro. */
+static void rebalance(void) {
+    uint64_t given[MAX_CPUS] = { 0 };
+    bool done[MAX_SOURCES] = { false };
+    for (int round = 0; round < source_count; round++) {
+        int pick = -1;
+        for (int i = 0; i < source_count; i++) {
+            if (!done[i] && (pick < 0 || sources[i].rate > sources[pick].rate)) pick = i;
+        }
+        struct source *s = &sources[pick];
+        done[pick] = true;
+        int now = s->target(s->n);
+        if (s->rate == 0) {                         /* quiet: leave it where it is */
+            continue;
+        }
+        int best = now;
+        for (int c = 0; c < cpu_count; c++) {
+            if (cpus[c].online && score(c, given) < score(best, given)) best = c;
+        }
+        if (best != now && score(best, given) + 20 < score(now, given) && s->route(s->n, best)) {
+            kprintf("[irqbalance] %s (%lu a second): CPU %d -> CPU %d\n", s->name, s->rate, now, best);
+            moves++;
+            now = best;
+        }
+        given[now] += s->rate;
+    }
+}
+
+static void balance_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        thread_sleep(1000);
+        measure();
+        if (enabled) rebalance();
+    }
+}
+
+void balance_init(void) {
+    for (int irq = 0; irq < 16; irq++) {
+        if (irq_balanceable(irq)) add("IRQ", irq, ioapic_count, ioapic_target, ioapic_route);
+    }
+    if (edu_present()) add("edu MSI", -1, msi_count, msi_target, msi_route);
+    if (msix_present()) {
+        for (int q = 0; q < MSIX_QUEUES; q++) add("e1000e queue", q, queue_count, queue_target, queue_route);
+    }
+    thread_create("irqbalance", balance_thread, NULL);
+}
+
+void balance_set(bool on) {
+    enabled = on;
+}
+
+bool balance_on(void) {
+    return enabled;
+}
+
+void balance_show(void) {
+    kprintf("irqbalance is %s, %lu moves so far. Over the last second:\n", enabled ? "on" : "off", moves);
+    for (int c = 0; c < cpu_count; c++) kprintf("  CPU %d  %3lu%% busy\n", c, busy[c]);
+    for (int i = 0; i < source_count; i++) {
+        kprintf("  %s: %lu a second, on CPU %d\n", sources[i].name, sources[i].rate,
+                sources[i].target(sources[i].n));
+    }
+}
+```
+
+<ExampleFile path="step-52/src/balance.c" />
+
+<CodeInfo>
+<What>
+- **`struct source`** hides what kind of interrupt it is behind three functions: `count`, `target` and `route`. The small adapters connect each kind (I/O APIC IRQ, edu MSI, e1000e queue) to them.
+- **`measure`** works out each CPU's busy percentage from the change in its timer ticks and idle ticks since last time, and each source's rate from the change in its count.
+- **`rebalance`** picks the busiest source not yet handled, finds the CPU with the lowest score, and moves the source only if that is 20 points better. Then it adds the source's rate to its CPU's `given`, so the next busy source tends to go elsewhere.
+- **`balance_thread`** wakes once a second. It always measures, so `irqbalance` can show the numbers even while switched off.
+</What>
+<Why>
+**Why a kernel thread?** It sleeps between rounds, so it costs nothing while it waits, and it moves interrupts from ordinary kernel code, with interrupts on. Linux's irqbalance is a user program for the same reason: it is policy, not something the kernel needs to do quickly.
+
+**Why the 20-point margin?** Without it, two CPUs at 40% and 45% would trade an interrupt back and forth every second. Each move has a cost: the new CPU's caches do not yet hold the handler's data.
+</Why>
+</CodeInfo>
+
+## Starting it: src/main.c
+
+Add `#include "balance.h"`, and after `msix_init`:
+
+```c title="src/main.c (in kmain)"
+    balance_init();                         /* after every interrupt source (step 52) */
+```
+
+## The command: src/cmd_system.c
+
+Add `#include "balance.h"`, and this command after `cmd_queues`:
+
+```c title="src/cmd_system.c"
+/* irqbalance [on|off]: show the interrupt balancer, or switch it (step 52). */
+static void cmd_irqbalance(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        balance_set(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    balance_show();
+}
+```
+
+And its row, after `queues`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "irqbalance", "irqbalance [on|off]", "spread interrupts over the CPUs",    NEEDS_NOTHING, cmd_irqbalance },
+```
+
+## Build and run
+
+Run `make run`. Keep two CPUs busy with `spin`, put the timer and keyboard interrupts on those busy CPUs by hand, and switch the balancer on:
+
+<Checkpoint>
+```text
+root:/home> start spin
+Started spin as thread 2
+Spinning: press Ctrl+C (or use kill) to stop me.
+root:/home> start spin
+Started spin as thread 3
+Spinning: press Ctrl+C (or use kill) to stop me.
+root:/home> irqs 0 1
+IRQ 0 now goes to CPU 1
+root:/home> irqs 1 2
+IRQ 1 now goes to CPU 2
+root:/home> cpus
+  CPU 0  BSP    2% busy     8 IPIs   0 waiting    3 stolen  running main
+  CPU 1  AP    71% busy     4 IPIs   0 waiting    1 stolen  running spin
+  CPU 2  AP    53% busy     1 IPIs   0 waiting    0 stolen  running spin
+  CPU 3  AP     0% busy     3 IPIs   0 waiting    2 stolen  running idle
+root:/home> irqbalance on
+irqbalance is on, 0 moves so far. Over the last second:
+  CPU 0    0% busy
+  CPU 1  100% busy
+  CPU 2  100% busy
+  CPU 3    0% busy
+  IRQ 0: 100 a second, on CPU 1
+  IRQ 1: 12 a second, on CPU 2
+  edu MSI: 0 a second, on CPU 0
+  e1000e queue 0: 0 a second, on CPU 0
+  e1000e queue 1: 0 a second, on CPU 1
+  e1000e queue 2: 0 a second, on CPU 2
+  e1000e queue 3: 0 a second, on CPU 3
+[irqbalance] IRQ 0 (100 a second): CPU 1 -> CPU 0
+[irqbalance] IRQ 1 (6 a second): CPU 2 -> CPU 3
+root:/home> irqbalance
+irqbalance is on, 2 moves so far. Over the last second:
+  CPU 0    0% busy
+  CPU 1  100% busy
+  CPU 2  100% busy
+  CPU 3    0% busy
+  IRQ 0: 100 a second, on CPU 0
+  IRQ 1: 14 a second, on CPU 3
+  edu MSI: 0 a second, on CPU 0
+  e1000e queue 0: 0 a second, on CPU 0
+  e1000e queue 1: 0 a second, on CPU 1
+  e1000e queue 2: 0 a second, on CPU 2
+  e1000e queue 3: 0 a second, on CPU 3
+root:/home> irqs
+  IRQ  0  input  2  CPU 0    2487 times  timer (PIT)
+  IRQ  1  input  1  CPU 3     150 times  keyboard
+```
+
+The timer (100 a second) left busy CPU 1 for idle CPU 0. The keyboard then went to CPU 3, the other idle one, because CPU 0 had just been given the timer's 100 a second. The quiet MSI and MSI-X sources stayed put, even those on busy CPUs.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Nothing ever moves**: the balancer is off (`irqbalance on`), or every CPU's busy share is the same (start some `spin`s).
+- **Interrupts hop back and forth every second**: the 20-point margin is missing.
+- **Every CPU shows 0% busy**: `measure` reads `timer_ticks` and `idle_ticks` from step 41's per-CPU data. Check that each CPU's local APIC timer is running.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux's irqbalance also knows the machine's layout: it keeps a device's interrupts on CPUs that share a cache with it, or in the same NUMA node as its memory, and it can leave some CPUs alone entirely (`isolcpus`). For MSI-X queues, drivers usually ask for **managed** interrupts, spread over the CPUs by the kernel once, which irqbalance then leaves alone. Many busy systems switch irqbalance off and pin interrupts by hand.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- An interrupt on a busy CPU slows that CPU's work; spreading them helps.
+- One small interface (count, target, route) lets the balancer treat I/O APIC IRQs, MSIs and MSI-X queues alike.
+- Measure, hand out the busiest first, and only move when it clearly helps.
+- Balancing is policy: Linux does it in a user program, and many systems tune it by hand.
+</Summary>
+
+**Next:** [Step 53: Keep the TLB warm with PCIDs](/build/keep-the-tlb-warm-with-pcids) makes switching between programs cheaper, and lets a program give memory back without interrupting other CPUs.

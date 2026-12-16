@@ -1,0 +1,648 @@
+---
+title: "Step 53: Keep the TLB warm with PCIDs"
+description: "Mark kernel pages global, tag each program's TLB entries with a PCID so they survive a switch, and let programs give memory back with one batched flush and no IPIs, by flushing other CPUs lazily."
+type: guide
+difficulty: advanced
+category: scale
+order: 53
+estimatedTime: 75
+architecture: x86-64
+prerequisites:
+  - balance-interrupts-across-cpus
+  - shoot-down-stale-tlb-entries
+related:
+  - x86-64-paging
+  - virtual-memory-manager
+  - multiprocessing
+sources:
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3, "Process-Context Identifiers (PCIDs)" and "Invalidation of TLBs and Paging-Structure Caches"
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – TLB
+    url: https://wiki.osdev.org/TLB
+  - title: Linux kernel documentation – The x86 TLB (Documentation/arch/x86/tlb.rst)
+    url: https://docs.kernel.org/arch/x86/tlb.html
+---
+
+<LearningObjectives title="In this step you will">
+- See what a CR3 load costs, and how **global pages** and **PCIDs** cut it.
+- Switch on CR4.PGE and CR4.PCIDE, and mark every kernel page global.
+- Give each program a PCID, and decide on each switch whether its old TLB entries are still good.
+- Add a `memory` system call that grows and shrinks a program's heap.
+- Flush a program's freed pages once per call, here, and leave other CPUs to flush lazily: no IPIs.
+</LearningObjectives>
+
+## What a switch costs
+
+The TLB caches translations from virtual to physical addresses. Since step 23, every switch between programs loads a new CR3, and a CR3 load **throws away every TLB entry**. Worse, that includes the kernel's own pages, which are the same in every address space. So after each switch, the program and the kernel both start cold: every first touch of a page walks four levels of page tables.
+
+Two CPU features fix this:
+
+- **Global pages** (CR4.PGE, bit 7, on every x86-64 CPU). A page table entry with bit 8 (G) set is kept across CR3 loads. We set it on every kernel page, because they are in every address space anyway.
+- **Process-context identifiers** (CR4.PCIDE, bit 17, if CPUID leaf 1 says so in ECX bit 17). With PCIDs on, bits 0 to 11 of CR3 are a 12-bit tag. Every TLB entry is tagged with the PCID that was in CR3 when it was loaded, and the CPU only uses entries with the current tag. If bit 63 of the value written to CR3 is set ("no flush"), the new PCID's old entries are **kept**. So a program coming back to a CPU finds its entries still there.
+
+<Diagram caption="With PCIDs, each program's entries are tagged. A switch with bit 63 set keeps them; without it, that PCID's entries are dropped." chart={`
+flowchart LR
+  subgraph tlb["One CPU's TLB"]
+    G["kernel pages<br/>(global: always kept)"]
+    P1["PCID 1: shell's program"]
+    P2["PCID 2: memtest"]
+  end
+  S["mov cr3, space | 2 | bit 63"] --> P2
+`} />
+
+## The catch: stale entries on other CPUs
+
+PCIDs make the TLB keep entries **after the program has gone**. So when a program unmaps a page, its old translation may still sit in the TLB of every CPU that ran it, tagged with its PCID. If that CPU ran the program again with "no flush", it could use the stale entry and reach a frame that now belongs to someone else.
+
+Step 45 solved this kind of problem for kernel pages with a **shootdown**: send every other CPU an IPI and wait. For a program's pages we can do much better, as Linux does:
+
+1. **Skip CPUs that cannot hold the entry.** Each program remembers which CPUs have run it since its last flush (`tlb_cpus`). A CPU that never ran it cannot cache its pages.
+2. **Flush lazily.** Our programs have one thread, so while a program is running here, no other CPU is running it. Those CPUs do not need to flush **now**, only before they run it again. Each PCID has a **generation** number. Unmapping bumps it. Each CPU remembers the generation it last saw for each PCID; when it switches to the program and the numbers differ, it loads CR3 without bit 63, which drops that PCID's entries. No IPI at all.
+3. **Batch.** A program that gives back 64 pages gets one flush for all of them, not 64.
+
+The same generation trick handles a PCID that is freed and given to a new program: freeing it bumps the generation, so no CPU keeps the old program's entries for the new one.
+
+<Callout type="warning" title="QEMU cannot emulate PCIDs">
+QEMU's TCG emulator (what `make run` uses) does not implement PCIDs; with `-cpu ...,+pcid` it prints "TCG doesn't support requested feature" and leaves the feature off. Our code checks CPUID, so it simply runs without them: global pages and the batched, lazy flush still work. To see PCIDs in action, run QEMU with hardware acceleration on a Linux machine whose CPU has them (`-accel kvm -cpu host`), or use the Bochs emulator. We checked the PCID path in Bochs; its output is below.
+</Callout>
+
+<LearnMore slugs={['x86-64-paging', 'virtual-memory-manager']} />
+
+## Global kernel pages: src/vmm.h and src/vmm.c
+
+In `src/vmm.h`, after `PTE_NO_CACHE`, add:
+
+```c title="src/vmm.h"
+#define PTE_GLOBAL     (1ull << 8)   /* in every address space: kept in the TLB across CR3 loads (step 53) */
+```
+
+And after `vmm_unmap`:
+
+```c title="src/vmm.h"
+/* The same in a program's address space (step 53). No TLB flush: the
+   caller flushes once for all the pages it unmapped. Returns 0 if the
+   page was not mapped. */
+uint64_t vmm_unmap_user(uint64_t space, uint64_t virt);
+```
+
+In `src/vmm.c`, `map_in` marks every upper-half page global:
+
+```c title="src/vmm.c"
+/* Map one page in the address space whose top-level table is `top`. */
+static void map_in(uint64_t *top, uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t *pdpt = next_table(top, (virt >> 39) & 511);
+    uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
+    uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    /* Kernel pages (the upper half) are the same in every address space,
+       so mark them global (step 53): a CR3 load does not drop them from
+       the TLB. Only invlpg, or switching CR4.PGE off and on, does. */
+    if (virt >> 63) flags |= PTE_GLOBAL;
+    if (!(flags & PTE_NO_EXECUTE) || nx_flag) {
+        pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | flags | PTE_PRESENT;
+    } else {
+        /* The CPU has no NX bit: setting it would be an error, so leave it out. */
+        pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | (flags & ~PTE_NO_EXECUTE) | PTE_PRESENT;
+    }
+    __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+}
+```
+
+And add `vmm_unmap_user` before `map_kernel_range`'s comment:
+
+```c title="src/vmm.c"
+uint64_t vmm_unmap_user(uint64_t space, uint64_t virt) {
+    uint64_t *table = phys_to_virt(space);
+    for (int shift = 39; shift > 12; shift -= 9) {          /* walk, but never create */
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT)) return 0;
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    uint64_t old = table[(virt >> 12) & 511];
+    table[(virt >> 12) & 511] = 0;
+    return (old & PTE_PRESENT) ? (old & PTE_ADDRESS_MASK) : 0;
+}
+```
+
+<CodeInfo>
+<What>
+- **`virt >> 63`** is 1 for every upper-half address: the kernel, the HHDM, the heap and device mappings. Those are shared by every address space (step 23 copies the upper half), so they can be global.
+- **`vmm_unmap_user`** walks a program's tables without creating any, clears the entry, and returns the frame. It does not flush: the caller does that once for all the pages.
+</What>
+<Why>
+**Why must global pages be the same everywhere?** A global entry survives CR3 loads, so it will be used in the next address space too. That is only right if the next address space maps the page the same way. Kernel pages are; user pages are not, so they must never be global.
+</Why>
+</CodeInfo>
+
+## The TLB code: src/tlb.h and src/tlb.c
+
+`src/tlb.h` gains the PCID functions:
+
+```c title="src/tlb.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+struct thread;
+
+/* After changing or removing kernel mappings for [start, end), make every
+   CPU forget them: flush this CPU's TLB, then ask the others (step 45). */
+void tlb_shootdown(uint64_t start, uint64_t end);
+
+/* How many shootdowns have been sent. */
+uint64_t tlb_shootdown_count(void);
+
+/* Step 53: switch on global pages (CR4.PGE) and, if the CPU has them,
+   PCIDs (CR4.PCIDE) on the CPU running this. Call on every CPU. */
+void tlb_init_cpu(void);
+bool tlb_have_pcid(void);
+
+/* A PCID (process-context identifier, 1-4095) for a new address space,
+   or -1 if all are in use; and give one back when it has ended. */
+int pcid_alloc(void);
+void pcid_free(int pcid);
+
+/* Load `next`'s address space on this CPU, keeping its TLB entries if
+   they are still good. Called by schedule(). */
+void tlb_switch_to(struct thread *next);
+
+/* The running program `t` has unmapped user pages [start, end): flush
+   them here, and make every other CPU that may have them drop them before
+   it runs `t` again. Batched: one call for all the pages. */
+void tlb_user_flush(struct thread *t, uint64_t start, uint64_t end);
+
+/* Print what the TLB code has done. */
+void tlb_stats(void);
+```
+
+And `src/tlb.c` becomes:
+
+```c title="src/tlb.c"
+#include "tlb.h"
+#include "smpcall.h"
+#include "memory.h"
+#include "cpu.h"
+#include "thread.h"
+#include "vmm.h"
+#include "lock.h"
+#include "print.h"
+
+#define CR4_PGE   (1ull << 7)       /* global pages                      */
+#define CR4_PCIDE (1ull << 17)      /* process-context identifiers       */
+#define CR3_NOFLUSH (1ull << 63)    /* with PCIDs: keep this PCID's entries */
+
+struct range {
+    uint64_t start, end;
+};
+
+static uint64_t shootdowns;
+
+/* Forget the TLB entries for a range of pages, on the CPU that runs this. */
+static void flush_range(void *arg) {
+    const struct range *r = arg;
+    if ((r->end - r->start) / PAGE_SIZE > 32) {
+        /* Many pages: flush the whole TLB at once. Since step 53 kernel
+           pages are global, and a CR3 load keeps them: switching CR4.PGE
+           off and on again is what drops every entry, in every PCID. */
+        uint64_t cr4;
+        __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+        __asm__ volatile ("mov %0, %%cr4; mov %1, %%cr4"
+                          : : "r"(cr4 & ~CR4_PGE), "r"(cr4) : "memory");
+        return;
+    }
+    for (uint64_t page = r->start; page < r->end; page += PAGE_SIZE) {
+        __asm__ volatile ("invlpg (%0)" : : "r"(page) : "memory");
+    }
+}
+
+void tlb_shootdown(uint64_t start, uint64_t end) {
+    struct range r = { start, end };
+    flush_range(&r);                    /* this CPU */
+    smp_call_others(flush_range, &r);   /* every other CPU, and wait for them */
+    __atomic_fetch_add(&shootdowns, 1, __ATOMIC_RELAXED);
+}
+
+uint64_t tlb_shootdown_count(void) {
+    return shootdowns;
+}
+
+/* ---- PCIDs (step 53) ----------------------------------------------------
+
+   Without PCIDs, every CR3 load empties the TLB (except global pages), so
+   a program that comes back to a CPU starts with a cold TLB. With PCIDs,
+   each TLB entry is tagged with the PCID that was in CR3 (bits 0-11) when
+   it was loaded, and only entries with the current PCID are used. Setting
+   bit 63 when loading CR3 keeps the new PCID's old entries.
+
+   The catch: entries of a PCID stay in a CPU's TLB after it switches
+   away. If the program's mappings change, or the PCID is given to a new
+   program, those entries are stale. We use a generation number per PCID:
+   it goes up whenever its old entries become stale, and each CPU
+   remembers the generation it last saw. A CPU that sees a newer one
+   loads CR3 without bit 63, which drops that PCID's entries first. So no
+   other CPU needs an IPI: it flushes lazily, only if it runs the program
+   again. (Our programs have one thread, so no other CPU is running the
+   address space at that moment. With threads, those CPUs would still
+   need an IPI.) */
+
+#define MAX_PCIDS 4096
+static bool have_pcid;
+static bool pcid_used[MAX_PCIDS];
+static uint32_t pcid_gen[MAX_PCIDS];                /* bumped when its entries go stale */
+static uint32_t pcid_seen[MAX_CPUS][MAX_PCIDS];     /* the generation each CPU has */
+static struct lock pcid_lock;
+
+/* Counters for the tlb command. */
+static uint64_t loads_kept, loads_flushed;
+static uint64_t user_flushes, user_pages, lazy_cpus, broadcast_ipis;
+
+void tlb_init_cpu(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    uint64_t cr4;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= CR4_PGE;                                 /* every x86-64 CPU has it */
+    /* CR4.PCIDE may only be set while CR3's PCID bits are 0: they are. */
+    if (ecx & (1u << 17)) cr4 |= CR4_PCIDE;
+    __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    have_pcid = (cr4 & CR4_PCIDE) != 0;
+}
+
+bool tlb_have_pcid(void) {
+    return have_pcid;
+}
+
+int pcid_alloc(void) {
+    lock_acquire(&pcid_lock);
+    int found = -1;
+    for (int p = 1; p < MAX_PCIDS; p++) {           /* PCID 0 is the kernel's */
+        if (!pcid_used[p]) {
+            pcid_used[p] = true;
+            found = p;
+            break;
+        }
+    }
+    lock_release(&pcid_lock);
+    return found;
+}
+
+void pcid_free(int pcid) {
+    lock_acquire(&pcid_lock);
+    /* Its entries are stale for whoever gets the PCID next. */
+    __atomic_fetch_add(&pcid_gen[pcid], 1, __ATOMIC_RELEASE);
+    pcid_used[pcid] = false;
+    lock_release(&pcid_lock);
+}
+
+void tlb_switch_to(struct thread *next) {
+    struct cpu *c = cpu_current();
+    uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
+    if (next->address_space) {
+        /* From now on this CPU's TLB may hold the program's entries. */
+        __atomic_fetch_or(&next->tlb_cpus, 1ull << c->index, __ATOMIC_RELAXED);
+    }
+    int p = have_pcid ? next->pcid : 0;
+    uint64_t cr3 = space | p;                       /* the PCID goes in bits 0-11 */
+    uint64_t loaded;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
+    if (loaded == cr3) return;                      /* already loaded */
+
+    if (have_pcid) {
+        uint32_t gen = __atomic_load_n(&pcid_gen[p], __ATOMIC_ACQUIRE);
+        if (pcid_seen[c->index][p] == gen) {
+            cr3 |= CR3_NOFLUSH;                     /* its entries here are still good */
+        } else {
+            pcid_seen[c->index][p] = gen;           /* stale: drop them as we load it */
+        }
+    }
+    if (cr3 & CR3_NOFLUSH) loads_kept++;            /* per-CPU races: only statistics */
+    else loads_flushed++;
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(cr3) : "memory");
+}
+
+void tlb_user_flush(struct thread *t, uint64_t start, uint64_t end) {
+    uint64_t flags = interrupts_off();              /* stay on this CPU */
+    struct cpu *c = cpu_current();
+    /* Here, where the address space is loaded: invlpg works on the
+       current PCID. */
+    for (uint64_t page = start; page < end; page += PAGE_SIZE) {
+        __asm__ volatile ("invlpg (%0)" : : "r"(page) : "memory");
+    }
+    /* Elsewhere: the other CPUs that ran it may still hold its entries. */
+    uint64_t others = __atomic_load_n(&t->tlb_cpus, __ATOMIC_RELAXED) & ~(1ull << c->index);
+    if (have_pcid && others) {
+        uint32_t gen = __atomic_add_fetch(&pcid_gen[t->pcid], 1, __ATOMIC_RELEASE);
+        pcid_seen[c->index][t->pcid] = gen;         /* we have just flushed */
+    }
+    /* Without PCIDs, a CPU that switched away already dropped them. */
+    __atomic_store_n(&t->tlb_cpus, 1ull << c->index, __ATOMIC_RELAXED);
+    user_flushes++;
+    user_pages += (end - start) / PAGE_SIZE;
+    if (have_pcid) lazy_cpus += __builtin_popcountll(others);
+    broadcast_ipis += cpu_count - 1;                /* what step 45's way would send */
+    interrupts_restore(flags);
+}
+
+void tlb_stats(void) {
+    kprintf("PCIDs: %s. Kernel pages are global.\n", have_pcid ? "on" : "not supported by this CPU");
+    kprintf("CR3 loads: %lu kept the TLB, %lu flushed it\n", loads_kept, loads_flushed);
+    kprintf("Programs gave back memory %lu times (%lu pages), one flush each\n",
+            user_flushes, user_pages);
+    kprintf("IPIs sent for that: 0. CPUs left to flush lazily: %lu. "
+            "Broadcast shootdowns would have sent %lu IPIs.\n", lazy_cpus, broadcast_ipis);
+}
+```
+
+<ExampleFile path="step-53/src/tlb.c" />
+
+<CodeInfo>
+<What>
+- **`flush_range`**: for more than 32 pages it used to reload CR3. With global pages that no longer drops the kernel's entries, so it switches CR4.PGE off and on, which drops **every** entry, global or not, in every PCID.
+- **`tlb_init_cpu`** switches on PGE, and PCIDE if CPUID says the CPU has it. It runs on every CPU. PCIDE may only be switched on while CR3's low 12 bits are 0, which they are.
+- **`pcid_alloc`** hands out PCIDs 1 to 4095; 0 stays the kernel's. **`pcid_free`** bumps the generation before the PCID can be reused.
+- **`tlb_switch_to`** builds CR3 from the address space and the PCID. If this CPU has seen the PCID's current generation, it sets bit 63 and the entries stay; if not, it records the new generation and loads without bit 63, which drops that PCID's stale entries. It also adds this CPU to the program's `tlb_cpus`.
+- **`tlb_user_flush`** runs `invlpg` on each unmapped page, here (where the program's PCID is loaded). If any other CPU may hold the entries, it bumps the generation instead of sending IPIs, and resets `tlb_cpus` to this CPU alone. It counts what a step 45 broadcast would have sent, for comparison.
+</What>
+<Why>
+**Why is skipping CPUs safe without PCIDs?** Without PCIDs, a CPU that switches away from a program loads another CR3, which drops the program's (non-global) entries. So only the CPU running it can hold them.
+
+**Why are the counters not locked?** They are statistics. A lost increment only makes a number slightly wrong; a lock on every switch would cost more than the counting is worth.
+</Why>
+</CodeInfo>
+
+## Switching with PCIDs: src/thread.h and src/thread.c
+
+In `struct thread` (`src/thread.h`), after `user_stack_top`, add:
+
+```c title="src/thread.h (in struct thread)"
+    int pcid;                   /* its address space's TLB tag; 0: the kernel's (step 53) */
+    uint64_t tlb_cpus;          /* CPUs whose TLBs may hold its entries (step 53) */
+    uint64_t heap_pages;        /* pages of memory() it has now (step 53) */
+```
+
+In `src/thread.c`, add `#include "tlb.h"`. In `schedule`, the lines that read CR3 and loaded the next address space become one call:
+
+```c title="src/thread.c (in schedule)"
+    /* Load the next thread's address space, with its PCID (step 53). */
+    tlb_switch_to(next);
+```
+
+And in the reaper, after `vmm_free_address_space`:
+
+```c title="src/thread.c (in the reaper)"
+        if (dead->pcid) pcid_free(dead->pcid);  /* step 53 */
+```
+
+## A PCID for each program: src/user.c
+
+Add `#include "tlb.h"`. In `user_run_program`, after the address space is created:
+
+```c title="src/user.c (in user_run_program)"
+    /* And a PCID, to tag its TLB entries (step 53). */
+    int pcid = 0;
+    if (tlb_have_pcid() && (pcid = pcid_alloc()) < 0) {
+        kfree(input);
+        vmm_free_address_space(space);
+        return -1;
+    }
+```
+
+Both failure paths below it also give the PCID back:
+
+```c title="src/user.c (in user_run_program, twice)"
+        kfree(input);
+        vmm_free_address_space(space);
+        if (pcid) pcid_free(pcid);
+        return -1;
+```
+
+And after `t->user_stack_top = stack_top;`:
+
+```c title="src/user.c (in user_run_program)"
+        t->pcid = pcid;
+```
+
+## Switching it on: src/main.c and src/cpu.c
+
+In `src/main.c`, add `#include "tlb.h"`, and after the "Page tables used" line:
+
+```c title="src/main.c (in kmain)"
+    tlb_init_cpu();                         /* global kernel pages, and PCIDs (step 53) */
+    kprintf("TLB: kernel pages are global; PCIDs %s\n",
+            tlb_have_pcid() ? "on" : "not supported by this CPU");
+```
+
+In `src/cpu.c`, add `#include "tlb.h"`, and in `ap_main`, after `protect_init_cpu();`:
+
+```c title="src/cpu.c (in ap_main)"
+    tlb_init_cpu();             /* global pages and PCIDs too (step 53) */
+```
+
+## Giving memory back: the memory system call
+
+In `src/syscall.h`, add:
+
+```c title="src/syscall.h"
+#define SYS_MEMORY     13   /* memory(pages) -> address: resize the heap (step 53) */
+```
+
+In `src/syscall.c`, add `#include "pmm.h"`, `#include "memory.h"` and `#include "tlb.h"`, and before `syscall_dispatch`:
+
+```c title="src/syscall.c"
+/* memory(pages): grow or shrink the program's heap (step 53). */
+#define USER_HEAP_START 0x10000000ull       /* below the stack, above the code */
+#define USER_HEAP_MAX   256                 /* pages: 1 MiB */
+
+static int64_t sys_memory(uint64_t pages) {
+    struct thread *t = thread_current();
+    if (pages > USER_HEAP_MAX) return -1;
+    while (t->heap_pages < pages) {                         /* grow */
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return -1;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);          /* never leak old data */
+        vmm_map_user(t->address_space, USER_HEAP_START + t->heap_pages * PAGE_SIZE, frame,
+                     PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE);
+        t->heap_pages++;
+    }
+    if (t->heap_pages > pages) {                            /* shrink */
+        uint64_t frames[USER_HEAP_MAX];
+        uint64_t count = 0;
+        uint64_t start = USER_HEAP_START + pages * PAGE_SIZE;
+        uint64_t end = USER_HEAP_START + t->heap_pages * PAGE_SIZE;
+        for (uint64_t page = start; page < end; page += PAGE_SIZE) {
+            uint64_t frame = vmm_unmap_user(t->address_space, page);
+            if (frame) frames[count++] = frame;
+        }
+        /* One flush for all the pages, and only then reuse the frames:
+           until it, a TLB could still reach them. */
+        tlb_user_flush(t, start, end);
+        for (uint64_t i = 0; i < count; i++) pmm_free(frames[i]);
+        t->heap_pages = pages;
+    }
+    return USER_HEAP_START;
+}
+```
+
+And its case, after `SYS_BUGGY_CALL`:
+
+```c title="src/syscall.c (in syscall_dispatch)"
+    case SYS_MEMORY:
+        result = sys_memory(frame->rdi);
+        break;
+```
+
+<CodeInfo>
+<What>
+- Growing maps zeroed frames at `0x10000000` onwards, one page at a time.
+- Shrinking unmaps every page past the new end, collecting the frames, then makes **one** `tlb_user_flush` call for the whole range, and only then frees the frames.
+</What>
+<Why>
+**Why free the frames only after the flush?** Until then, a TLB entry could still point at them. If a frame were handed to someone else first, the program could write into their memory through the stale entry.
+</Why>
+</CodeInfo>
+
+In `user/syscall.h`, add the number and the wrapper, before `print_error`:
+
+```c title="user/syscall.h"
+#define SYS_MEMORY     13              /* step 53 */
+```
+
+```c title="user/syscall.h"
+/* Make the program's heap `pages` pages long; 0 gives it all back.
+   Returns the heap's address, or -1 (step 53). */
+static inline void *memory(uint64_t pages) {
+    return (void *)syscall2(SYS_MEMORY, pages, 0);
+}
+```
+
+## A test program: user/memtest.c
+
+```c title="user/memtest.c"
+/* memtest: grow the heap, use it, give it back, many times (step 53).
+   Each time it gives memory back, the kernel must make every TLB forget
+   those pages. Run a few at once with start, then look at tlb. */
+#include "syscall.h"
+
+#define PAGES  64
+#define ROUNDS 200
+
+int main(void) {
+    uint64_t sum = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        uint64_t *heap = memory(PAGES);
+        if (heap == (uint64_t *)-1) {
+            print_error("memtest: out of memory\n");
+            return 1;
+        }
+        for (int page = 0; page < PAGES; page++) {
+            uint64_t *word = heap + page * 512;     /* 512 words in a page */
+            if (*word != 0) {                       /* new memory must be zero */
+                print_error("memtest: memory was not cleared\n");
+                return 1;
+            }
+            *word = round + page;
+            sum += *word;
+        }
+        memory(0);                                  /* give it all back */
+    }
+    print("memtest: ");
+    print_number(ROUNDS);
+    print(" rounds of ");
+    print_number(PAGES);
+    print(" pages, checksum ");
+    print_number(sum);
+    print("\n");
+    return 0;
+}
+```
+
+## The command: src/cmd_system.c
+
+Add this before `cmd_reboot`:
+
+```c title="src/cmd_system.c"
+/* tlb: what the TLB code has done (step 53). */
+static void cmd_tlb(int argc, char **argv) {
+    if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    tlb_stats();
+    kprintf("Kernel TLB shootdowns (step 45): %lu\n", tlb_shootdown_count());
+}
+```
+
+And its row, before `protect`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "tlb",    "tlb",               "show PCID and TLB flush counts",           NEEDS_NOTHING, cmd_tlb },
+```
+
+## Build and run
+
+Rebuild the disk so it has `memtest` (`rm root.img; make root.img`), then `make run`:
+
+<Checkpoint>
+```text
+TLB: kernel pages are global; PCIDs not supported by this CPU
+...
+root:/home> run memtest
+memtest: 200 rounds of 64 pages, checksum 1676800
+root:/home> start memtest
+Started memtest as thread 3
+memtest: 200 rounds of 64 pages, checksum 1676800
+[kernel] thread 3 exited with code 0
+root:/home> start memtest
+Started memtest as thread 4
+memtest: 200 rounds of 64 pages, checksum 1676800
+[kernel] thread 4 exited with code 0
+root:/home> start memtest
+Started memtest as thread 5
+memtest: 200 rounds of 64 pages, checksum 1676800
+[kernel] thread 5 exited with code 0
+root:/home> tlb
+PCIDs: not supported by this CPU. Kernel pages are global.
+CR3 loads: 0 kept the TLB, 8 flushed it
+Programs gave back memory 800 times (51200 pages), one flush each
+IPIs sent for that: 0. CPUs left to flush lazily: 0. Broadcast shootdowns would have sent 2400 IPIs.
+Kernel TLB shootdowns (step 45): 4
+```
+
+51,200 pages were given back with 800 local flushes and no IPIs; step 45's way would have interrupted the other three CPUs 2,400 times. Every round found its new memory zeroed, so no stale entry ever reached an old frame.
+</Checkpoint>
+
+We also ran this kernel in the Bochs emulator, set up as a Skylake CPU, which has PCIDs. Bochs needed a test build: it gives the bootloader no graphics mode, it wires the PIT to I/O APIC input 2 without saying so in the ACPI tables, and its firmware started only one CPU. The test build typed the commands itself (`script>`). It reported:
+
+```text
+TLB: kernel pages are global; PCIDs on
+...
+script> tlb
+PCIDs: on. Kernel pages are global.
+CR3 loads: 177 kept the TLB, 0 flushed it
+Programs gave back memory 615 times (39360 pages), one flush each
+IPIs sent for that: 0. CPUs left to flush lazily: 0. Broadcast shootdowns would have sent 0 IPIs.
+Kernel TLB shootdowns (step 45): 0
+```
+
+All 177 switches between the three `memtest`s and the shell kept their TLB entries.
+
+<Callout type="danger" title="If something goes wrong">
+- **A general protection fault at the `mov cr4`**: PCIDE was set on a CPU without PCIDs, or while CR3's low 12 bits were not 0.
+- **Programs crash at random after `memory(0)`**, or memtest says its memory was not cleared: a stale TLB entry was used. Check that `tlb_user_flush` runs before the frames are freed, and that `tlb_switch_to` drops bit 63 when the generations differ.
+- **The kernel behaves strangely after `heapdemo` or a device mapping**: `flush_range` still reloads CR3, which no longer removes global entries.
+- **A user program reads kernel data through a user address**: `PTE_GLOBAL` was set on a lower-half page.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux keeps a few PCIDs per CPU (`TLB_NR_DYN_ASIDS`, 6) instead of one per process, and uses **INVPCID** to flush one PCID without loading it. Since Meltdown, Linux gives each process **two** PCIDs, one for its user page tables and one for its kernel ones (page table isolation). Threads make the lazy trick harder: other CPUs may be running the same address space right now, and those still need an IPI. AMD's **INVLPGB** instruction, with **TLBSYNC**, broadcasts an invalidation to every CPU without any IPI; Linux uses it on recent AMD CPUs. QEMU's emulator does not have it, so we only mention it.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A CR3 load used to empty the TLB, even of the kernel's own pages.
+- Global pages keep the kernel's entries across switches; PCIDs keep each program's.
+- Kept entries can go stale on other CPUs. A per-PCID generation lets each CPU flush only when it runs the program again.
+- Batching and skipping CPUs that cannot hold an entry turn many IPIs into none.
+</Summary>
+
+**Next:** [Step 54: Handle NMIs safely](/build/handle-nmis-safely) adds the one interrupt a CPU cannot switch off, and the entry code it needs.

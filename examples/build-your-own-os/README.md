@@ -53,6 +53,11 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-47` | Step 47: Put guard pages under kernel stacks |
 | `step-48` | Step 48: Catch stack smashing with canaries |
 | `step-49` | Step 49: Put each program's stack somewhere new |
+| `step-50` | Step 50: Send interrupts as messages with MSI |
+| `step-51` | Step 51: Give each queue its own interrupt |
+| `step-52` | Step 52: Balance interrupts across CPUs |
+| `step-53` | Step 53: Keep the TLB warm with PCIDs |
+| `step-54` | Step 54: Handle NMIs safely |
 
 Step 1 only installs tools, so it has no folder.
 

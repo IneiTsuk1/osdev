@@ -383,6 +383,26 @@ export const furtherReading: Record<string, Reading[]> = {
   'randomise-the-user-stack': [
     { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (address space randomization)'] },
   ],
+  'send-interrupts-as-messages-with-msi': [
+    { book: 'ostep', parts: ['36.4 Lowering CPU Overhead With Interrupts'] },
+    { book: 'osc', parts: ['13.2.2 Interrupts'] },
+  ],
+  'give-each-queue-its-own-interrupt': [
+    { book: 'osc', parts: ['13.2.2 Interrupts'] },
+  ],
+  'balance-interrupts-across-cpus': [
+    { book: 'osc', parts: ['5.5.3 Load Balancing'] },
+    { book: 'stallings', parts: ['10.1 Multiprocessor Scheduling'] },
+  ],
+  'keep-the-tlb-warm-with-pcids': [
+    { book: 'ostep', parts: ['19.5 TLB Issue: Context Switches'] },
+    { book: 'osc', parts: ['8.4.2 Hardware Support (the TLB and ASIDs)'] },
+    { book: 'stallings', parts: ['8.1 Hardware and Control Structures (translation lookaside buffer)'] },
+  ],
+  'handle-nmis-safely': [
+    { book: 'osc', parts: ['13.2.2 Interrupts (maskable and nonmaskable)'] },
+    { book: 'stallings', parts: ['1.4 Interrupts'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

@@ -720,7 +720,7 @@ Change `-smp 4` to `-smp 1` in the `Makefile`: `tlbdemo` says it needs a second 
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux batches shootdowns, skips CPUs that cannot hold the entry (a CPU that has never run a process cannot cache its user pages), and uses **PCIDs** to keep several address spaces in the TLB at once. Newer CPUs can even broadcast an invalidation without an IPI (AMD's `INVLPGB`).
+Linux batches shootdowns, skips CPUs that cannot hold the entry (a CPU that has never run a process cannot cache its user pages), and uses **PCIDs** to keep several address spaces in the TLB at once. Newer CPUs can even broadcast an invalidation without an IPI (AMD's `INVLPGB`). [Step 53](/build/keep-the-tlb-warm-with-pcids) adds global pages, PCIDs, and batched, lazy flushes that skip CPUs.
 </Callout>
 
 ## What have we learned?

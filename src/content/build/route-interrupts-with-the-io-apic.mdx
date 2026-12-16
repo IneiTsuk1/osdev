@@ -595,7 +595,7 @@ After `irqs 1 2`, every key press interrupts CPU 2, and typing still works: the 
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux spreads device interrupts over the CPUs (`/proc/irq/N/smp_affinity`, and the `irqbalance` program). Modern PCI devices skip the I/O APIC entirely with **MSI** and **MSI-X**: the device writes the interrupt message to the local APIC itself, and a network card can have one interrupt per CPU.
+Linux spreads device interrupts over the CPUs (`/proc/irq/N/smp_affinity`, and the `irqbalance` program). Modern PCI devices skip the I/O APIC entirely with **MSI** and **MSI-X**: the device writes the interrupt message to the local APIC itself, and a network card can have one interrupt per CPU. Steps [50](/build/send-interrupts-as-messages-with-msi) to [52](/build/balance-interrupts-across-cpus) build all three.
 </Callout>
 
 ## What have we learned?
