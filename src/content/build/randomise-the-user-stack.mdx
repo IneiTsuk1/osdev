@@ -1,0 +1,295 @@
+---
+title: "Step 49: Put each program's stack somewhere new"
+description: "Add address space layout randomisation (ASLR) for user stacks. Each program's stack starts at a random page in a 256 MiB window, so an exploit cannot hard-code where its buffers or return addresses are."
+type: guide
+difficulty: advanced
+category: security
+order: 49
+estimatedTime: 40
+architecture: x86-64
+prerequisites:
+  - catch-stack-smashing-with-canaries
+related:
+  - security
+  - loading-programs
+  - virtual-memory-manager
+sources:
+  - title: Wikipedia – Address space layout randomization
+    url: https://en.wikipedia.org/wiki/Address_space_layout_randomization
+  - title: Linux kernel documentation – randomize_va_space
+    url: https://docs.kernel.org/admin-guide/sysctl/kernel.html#randomize-va-space
+---
+
+<LearningObjectives title="In this step you will">
+- See why exploits depend on knowing addresses, and how ASLR takes that away.
+- Put each program's stack at a random page below the old fixed top.
+- Move the random number code into `random.c`, for anyone who needs one.
+- Keep programs' code and data clear of the whole random window.
+- Watch the stack move with a `where` program, and switch ASLR off and on with an `aslr` command.
+</LearningObjectives>
+
+## Why addresses matter to an attacker
+
+Most exploits need an address. To overwrite a return address with something useful, the attacker must say where to jump. To make a buffer on the stack hold their data and then use it, they must know where that buffer is. In step 48's `smash`, the attacker had to guess what to put in place of the `A`s.
+
+In our kernel, every program's stack has started at the same address since step 22: `0x00007FFFFFFFF000`. Run a program twice and a local variable sits at exactly the same place. An exploit that works once works every time, on every machine running our kernel.
+
+**Address space layout randomisation** (ASLR) puts things at a different, random address each time a program starts. An exploit that hard-codes an address now usually lands on unmapped memory and crashes, instead of working. Every major operating system does it.
+
+We randomise the **stack**: its top moves down from `USER_STACK_TOP` by a random number of whole pages, from 0 to 65535. That is a 256 MiB window and 16 bits of randomness: a guess is right once in 65536 tries. Linux on x86-64 randomises the stack over 22 bits of pages (16 GiB), and also shifts it within the page.
+
+```text
+  0x00007FFFFFFFF000  USER_STACK_TOP: the highest a stack can start
+        ↓   a random number of pages, 0 to 65535
+  0x00007FFFF0000000  USER_STACK_TOP - 256 MiB: the lowest a stack can start
+        ↓   USER_STACK_SIZE (16 KiB) more
+  USER_STACK_LOWEST: a program's code and data must end below here
+```
+
+<LearnMore slugs={['security', 'loading-programs']} />
+
+## Random numbers: src/random.h and src/random.c
+
+Step 48's canary code has its own RDRAND helper, inside a file that must run before anything else. For everyone else, create `src/random.h`:
+
+```c title="src/random.h"
+#pragma once
+#include <stdint.h>
+
+/* A random 64-bit number (step 49): from the CPU's RDRAND instruction if
+   it has one, else a weak one made from the time-stamp counter. */
+uint64_t random_u64(void);
+```
+
+And `src/random.c`:
+
+```c title="src/random.c"
+#include <stdbool.h>
+#include "random.h"
+
+/* CPUID leaf 1, ECX bit 30: does the CPU have RDRAND? */
+static bool have_rdrand(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    return ecx & (1u << 30);
+}
+
+uint64_t random_u64(void) {
+    if (have_rdrand()) {
+        for (int i = 0; i < 10; i++) {          /* it can fail for a moment */
+            uint64_t value;
+            bool ok;
+            __asm__ volatile ("rdrand %0" : "=r"(value), "=@ccc"(ok));
+            if (ok) return value;
+        }
+    }
+    /* Weak: someone who knows roughly when we asked can guess it. */
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return (((uint64_t)high << 32) | low) * 0x9E3779B97F4A7C15ull;
+}
+```
+
+<CodeInfo>
+<What>
+- **`random_u64`** asks RDRAND up to 10 times, and falls back to the time-stamp counter, multiplied by a large odd constant so that nearby counts give very different numbers.
+</What>
+</CodeInfo>
+
+## A random stack top: src/user.h and src/user.c
+
+In `user.h`, after `USER_STACK_SIZE`, add:
+
+```c title="src/user.h"
+/* ASLR (step 49): each program's stack ends up to this far below
+   USER_STACK_TOP, at a random page: 65536 places, 16 bits of chance. */
+#define USER_STACK_RANDOM (256ull * 1024 * 1024)
+/* So a program's own code and data must end below here. */
+#define USER_STACK_LOWEST (USER_STACK_TOP - USER_STACK_RANDOM - USER_STACK_SIZE)
+```
+
+And before `user_run_program`:
+
+```c title="src/user.h"
+/* Switch stack randomisation on or off for programs started from now on. */
+void user_set_aslr(bool on);
+bool user_aslr(void);
+```
+
+In `user.c`, add `#include "random.h"`, and replace `user_thread_entry` with this, which also adds the ASLR switch and `pick_stack_top`:
+
+```c title="src/user.c"
+/* The new thread starts here, in the kernel, then leaves for user mode. */
+static void user_thread_entry(void *arg) {
+    uint64_t entry = (uint64_t)arg;      /* each program has its own entry point */
+    enter_user_mode(entry, thread_current()->user_stack_top);
+}
+
+/* ASLR (step 49): put each program's stack somewhere new, so an attack
+   cannot rely on knowing where its buffers or return addresses are. */
+static bool aslr = true;
+
+void user_set_aslr(bool on) {
+    aslr = on;
+}
+
+bool user_aslr(void) {
+    return aslr;
+}
+
+/* A stack top a random whole number of pages below USER_STACK_TOP. */
+static uint64_t pick_stack_top(void) {
+    if (!aslr) return USER_STACK_TOP;
+    uint64_t pages = USER_STACK_RANDOM / PAGE_SIZE;         /* 65536: a power of two */
+    return USER_STACK_TOP - (random_u64() & (pages - 1)) * PAGE_SIZE;
+}
+```
+
+In `user_run_program`, the stack is mapped at the random place:
+
+```c title="src/user.c (in user_run_program)"
+    uint64_t entry;
+    uint64_t stack_top = pick_stack_top();
+    if (!elf_load(space, elf, size, &entry) ||
+        !map_user_memory(space, stack_top - USER_STACK_SIZE, USER_STACK_SIZE,
+                         PTE_WRITABLE | PTE_NO_EXECUTE)) {
+        kfree(input);
+        vmm_free_address_space(space);
+        return -1;
+    }
+```
+
+And the thread remembers it. After `t->address_space = space;` add:
+
+```c title="src/user.c (in user_run_program)"
+        t->user_stack_top = stack_top;
+```
+
+<CodeInfo>
+<What>
+- **`pick_stack_top`** takes a random number, keeps its low 16 bits (65536 is a power of two, so `& (pages - 1)` is the same as `% pages`), and moves the stack down by that many pages.
+- **`user_thread_entry`** enters user mode with the thread's own stack top instead of the fixed one.
+- **`aslr`** is the switch for the `aslr` command. It only affects programs started afterwards.
+</What>
+<Why>
+**Why whole pages?** The stack must be mapped in whole pages anyway, and the program's own startup code expects a 16-byte aligned stack. Linux also shifts the stack by a random amount within its first page, for a few more bits.
+</Why>
+</CodeInfo>
+
+In `thread.h`, after `address_space`, add:
+
+```c title="src/thread.h (in struct thread)"
+    uint64_t user_stack_top;    /* a program's random stack top (step 49) */
+```
+
+## Keeping programs clear: src/elf.c
+
+The ELF loader refuses segments that would overlap the stack. The stack can now be anywhere in the window, so in `elf_load`, the last test of the segment check becomes:
+
+```c title="src/elf.c (in elf_load)"
+            p->vaddr + p->memsz > USER_STACK_LOWEST) {        /* step 49 */
+```
+
+## Showing it: user/where.c and src/cmd_system.c
+
+Create `user/where.c`:
+
+```c title="user/where.c"
+/* where: print where this program's code, data and stack are (step 49).
+   Run it a few times: with ASLR on, the stack moves every time. */
+#include "syscall.h"
+
+static int a_global = 1;
+
+int main(void) {
+    int a_local = 2;
+    print("code  (main):     ");
+    print_hex((uint64_t)main);
+    print("\ndata  (a global): ");
+    print_hex((uint64_t)&a_global);
+    print("\nstack (a local):  ");
+    print_hex((uint64_t)&a_local);
+    print("\n");
+    return a_global + a_local - 3;          /* 0: uses both, so neither goes away */
+}
+```
+
+In `cmd_system.c`, add this command before `cmd_protect`:
+
+```c title="src/cmd_system.c"
+/* aslr [on|off]: show or switch stack randomisation (step 49). */
+static void cmd_aslr(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        user_set_aslr(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    kprintf("ASLR: %s\n", user_aslr() ? "on, each program gets its stack at a random place"
+                                       : "off, every program gets the same stack");
+}
+```
+
+And its row, before `protect`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "aslr",   "aslr [on|off]",     "show or switch stack randomisation",       NEEDS_NOTHING, cmd_aslr },
+```
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> aslr
+ASLR: on, each program gets its stack at a random place
+root:/home> run where
+code  (main):     0x0000000000400030
+data  (a global): 0x0000000000402000
+stack (a local):  0x00007ffff0670fc4
+root:/home> run where
+code  (main):     0x0000000000400030
+data  (a global): 0x0000000000402000
+stack (a local):  0x00007fffff718fc4
+root:/home> run where
+code  (main):     0x0000000000400030
+data  (a global): 0x0000000000402000
+stack (a local):  0x00007ffff3a6afc4
+root:/home> aslr off
+ASLR: off, every program gets the same stack
+root:/home> run where
+code  (main):     0x0000000000400030
+data  (a global): 0x0000000000402000
+stack (a local):  0x00007fffffffefc4
+root:/home> run where
+code  (main):     0x0000000000400030
+data  (a global): 0x0000000000402000
+stack (a local):  0x00007fffffffefc4
+root:/home> aslr on
+ASLR: on, each program gets its stack at a random place
+```
+
+With ASLR on, the local variable is somewhere new every run; only its offset within the page (`fc4`) stays the same. With it off, it is always at the same place. The code and data never move: see below.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Every program crashes at once with a page fault near `0x00007FFF...`**: `user_thread_entry` still uses `USER_STACK_TOP`, while the stack was mapped somewhere else.
+- **The stack never moves**: RDRAND is missing (QEMU needs `+rdrand`) and the time-stamp counter fallback is broken, or `aslr` is off.
+- **"ELF: segment N is invalid" for a program that used to load**: its code or data reaches above `USER_STACK_LOWEST`. Our programs are linked at 4 MiB, far below it.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Our programs' code and data stay at `0x400000`, because they are linked to run at that address. Real systems build programs as **position-independent executables** (PIE), so the loader can put the code anywhere too. They also randomise the heap, every `mmap` and shared library, and the kernel itself (**KASLR**: Limine can load a relocatable kernel at a random address). ASLR is weakened by any bug that **leaks** an address: one leaked pointer can reveal the whole layout. That is why kernels also hide their own addresses from user programs, and why ASLR is one layer among the others in this part.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Exploits usually need to know an address. ASLR makes addresses different on every run.
+- Our programs' stacks now start at a random page in a 256 MiB window: 16 bits of randomness.
+- The loader must keep programs clear of the whole window.
+- ASLR works best with position-independent code, and fails against bugs that leak addresses.
+</Summary>
+
+This is the end of the guide so far. Your kernel runs on every CPU, and SMEP, SMAP, guard pages, canaries and ASLR protect it and its programs from many common kinds of bug. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.

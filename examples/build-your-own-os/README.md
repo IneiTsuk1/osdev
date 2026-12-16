@@ -45,6 +45,14 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-39` | Step 39: Give each CPU its own data |
 | `step-40` | Step 40: Give each CPU a timer |
 | `step-41` | Step 41: Schedule threads on every CPU |
+| `step-42` | Step 42: Give each CPU its own run queue |
+| `step-43` | Step 43: Sleep while waiting for a lock |
+| `step-44` | Step 44: Route interrupts with the I/O APIC |
+| `step-45` | Step 45: Shoot down stale TLB entries |
+| `step-46` | Step 46: Stop the kernel using user memory (advanced: protect the kernel) |
+| `step-47` | Step 47: Put guard pages under kernel stacks |
+| `step-48` | Step 48: Catch stack smashing with canaries |
+| `step-49` | Step 49: Put each program's stack somewhere new |
 
 Step 1 only installs tools, so it has no folder.
 

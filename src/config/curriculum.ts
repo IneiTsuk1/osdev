@@ -173,8 +173,15 @@ export const buildParts: BuildPart[] = [
   {
     id: 'smp',
     title: 'Use every CPU',
-    summary: 'Wake the other processors, give each its own data and timer, let them interrupt each other, and schedule threads on all of them at once with real locks.',
-    result: 'Your kernel runs threads and programs on every CPU at the same time: four jobs finish in the time one used to take.',
+    summary: 'Wake the other processors, give each its own data, timer and run queue, let them interrupt each other, route device interrupts to any of them, and keep locks and TLBs right across all of them.',
+    result: 'Your kernel runs threads and programs on every CPU at the same time, balances work between them, sleeps on long locks, and unmaps memory safely.',
+    advanced: true,
+  },
+  {
+    id: 'security',
+    title: 'Protect the kernel',
+    summary: 'Turn kernel bugs that an attacker could use into loud crashes: SMEP and SMAP, guard pages under kernel stacks, stack canaries, and a random stack for every program.',
+    result: 'Buggy system calls, stack overflows and stack smashing are caught as they happen, and no two runs of a program put its stack in the same place.',
     advanced: true,
   },
 ]

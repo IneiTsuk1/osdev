@@ -14,6 +14,21 @@ The reference library now covers every category, with 21 new pages checked again
 - Lessons list the matching reference pages under Related, and each reference page links back to its lessons and build steps
 - The Assembly and Drivers categories are renamed "Assembly and binaries" and "Drivers and firmware"
 
+## 0.13.0
+
+Build your own OS: Advanced 1 grows to step 45, and a new part, Advanced 2, protect the kernel (steps 46 to 49).
+
+- Step 41: the console keeps 1000 lines of scrollback. Page Up and Page Down scroll through output that has left the screen, such as the top of `help`; new output or any key returns to the live screen
+- Step 42 gives each CPU its own run queue and lock. Woken threads go back to the CPU they ran on (cache affinity), new threads go to the least busy CPU, and idle CPUs steal waiting threads. `cpus` shows each queue and the steals
+- Step 43 adds a mutex that hands itself to waiters in order, and uses it for the file system, so disk reads no longer spin with interrupts off. New commands `readers` and `locks`
+- Step 44 finds the I/O APIC through the ACPI RSDP, XSDT and MADT, follows the interrupt source overrides, switches the 8259 PICs off, and adds `irqs` to send an IRQ to any CPU
+- Step 45 adds cross-CPU function calls and TLB shootdowns, and lets the heap give pages back. `tlbdemo` shows a real stale TLB entry on another CPU; `heapdemo` grows and shrinks the heap
+- Step 46 turns on SMEP and SMAP, routes every user memory access through `copy_from_user` and `copy_to_user`, clears AC on every interrupt, and ends the program when a kernel bug is caught. New program `exploit` and command `protect`
+- Step 47 puts every kernel thread stack in its own slot with an unmapped guard page, and catches an overflow in the double fault handler. New command `overflow`
+- Step 48 compiles the kernel with `-fstack-protector-strong` and a canary from RDRAND. New command `smash`
+- Step 49 starts each program's stack at a random page in a 256 MiB window. New program `where` and command `aslr`
+- Book pointers for the new steps on the Resources page
+
 ## 0.12.0
 
 Build your own OS: a new "Advanced" area after the extra features, starting with Advanced 1, use every CPU (steps 38 to 41).

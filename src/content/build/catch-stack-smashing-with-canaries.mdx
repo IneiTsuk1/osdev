@@ -1,0 +1,319 @@
+---
+title: "Step 48: Catch stack smashing with canaries"
+description: "Compile the kernel with stack protection. A random canary sits between each function's arrays and its return address, and a buffer overflow that runs over it is caught before the function returns."
+type: guide
+difficulty: advanced
+category: security
+order: 48
+estimatedTime: 45
+architecture: x86-64
+prerequisites:
+  - put-guard-pages-under-kernel-stacks
+related:
+  - security
+  - system-v-abi
+  - c-and-assembly-for-kernels
+sources:
+  - title: OSDev Wiki – Stack Smashing Protector
+    url: https://wiki.osdev.org/Stack_Smashing_Protector
+  - title: Clang command line reference – -fstack-protector-strong, -mstack-protector-guard
+    url: https://clang.llvm.org/docs/ClangCommandLineReference.html
+  - title: Intel – RDRAND and the Digital Random Number Generator
+    url: https://www.intel.com/content/www/us/en/developer/articles/guide/intel-digital-random-number-generator-drng-software-implementation-guide.html
+---
+
+<LearningObjectives title="In this step you will">
+- See how a buffer overflow on the stack can overwrite a function's return address.
+- Let the compiler put a **canary** in each function that has arrays, and check it before returning.
+- Pick a random canary with the CPU's **RDRAND** instruction, before anything else runs.
+- Provide `__stack_chk_guard` and `__stack_chk_fail`, which the compiler's code expects.
+- Catch a real overflow with a `smash` command.
+</LearningObjectives>
+
+## Smashing the stack
+
+Here is a classic bug: copy a string into a fixed-size array without checking its length.
+
+```c
+char name[16];
+int i = 0;
+while (text[i] != '\0') { name[i] = text[i]; i++; }   /* no check */
+```
+
+Local arrays live in the function's stack frame, **below** the saved return address. The stack grows down, but an array fills up, towards higher addresses. Copy 40 bytes into `name` and the copy runs past its end, over the saved registers, and over the **return address**. When the function returns, `ret` jumps wherever the copied bytes say. If an attacker chose those bytes, they chose where the kernel goes next. This is "smashing the stack", the best-known exploit there is.
+
+A **stack canary** (named after the canaries miners took underground to warn of bad air) catches it. With `-fstack-protector-strong`, the compiler changes every function that has a local array, or takes the address of a local:
+
+1. On entry, it copies a secret value, the canary, into the frame, **between the locals and the return address**.
+2. Before returning, it compares that copy with the secret. If they differ, it calls `__stack_chk_fail` instead of returning.
+
+```text
+  higher addresses
+  ┌───────────────────────┐
+  │ return address        │  ← what the attacker wants
+  │ saved rbp             │
+  │ canary                │  ← an overflow must cross this first
+  │ name[15] ... name[0]  │  ← the copy starts here and goes up
+  └───────────────────────┘
+  lower addresses
+```
+
+An overflow from `name` must write over the canary before it reaches the return address. Unless the attacker knows the canary, the check catches it. So the canary must be **secret**: random, chosen at boot, and never printed.
+
+<LearnMore slugs={['security', 'system-v-abi']} />
+
+## Where the canary comes from
+
+By default, clang and gcc on x86-64 read the canary from `fs:0x28`, which is where a user-space C library keeps it. A kernel has no such thing. `-mstack-protector-guard=global` tells the compiler to read a global variable called `__stack_chk_guard` instead. We provide it, and the function the check calls, `__stack_chk_fail`.
+
+The value comes from **RDRAND**, an instruction that returns a random number from a hardware generator in the CPU. CPUID leaf 1, ECX bit 30 says whether the CPU has it. It can fail for a moment (the carry flag says whether it worked), so we try a few times. Without it we fall back to the time-stamp counter, which is weak: an attacker who knows roughly when the machine booted could guess it.
+
+The canary's lowest byte is always **zero**, as in Linux and glibc. It is the first byte an overflow from below reaches, and string functions stop at a zero byte, so a string copy cannot write the canary back intact, and a string read cannot leak it.
+
+## The canary: src/canary.h and src/canary.c
+
+Create `src/canary.h`:
+
+```c title="src/canary.h"
+#pragma once
+#include <stdint.h>
+
+/* Stack canaries (step 48). The compiler (-fstack-protector-strong) puts
+   a secret value, the canary, between a function's local arrays and its
+   saved return address, and checks it before the function returns. A
+   buffer overflow that reaches the return address must write over the
+   canary first, so the check catches it and calls __stack_chk_fail. */
+
+/* Pick a random canary. Call it first thing in kmain, before any other
+   function with a canary is running, and before the other CPUs start.
+   Returns where the random value came from, to print later: it runs too
+   early to print anything itself. */
+const char *canary_init(void);
+```
+
+Create `src/canary.c`:
+
+```c title="src/canary.c"
+#include <stdbool.h>
+#include "canary.h"
+#include "print.h"
+#include "thread.h"
+
+/* The value the compiler's checks compare against. Until canary_init runs
+   it is this fixed number, which an attacker could look up. */
+uint64_t __stack_chk_guard = 0x2f8a6c1d9e3b5a70;
+
+/* Does the CPU have RDRAND? CPUID leaf 1, ECX bit 30. */
+static bool have_rdrand(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    return ecx & (1u << 30);
+}
+
+/* RDRAND asks the CPU's own random number generator. It sets the carry
+   flag when it worked; it can fail for a moment, so try a few times. */
+static bool rdrand(uint64_t *value) {
+    for (int i = 0; i < 10; i++) {
+        bool ok;
+        __asm__ volatile ("rdrand %0" : "=r"(*value), "=@ccc"(ok));
+        if (ok) return true;
+    }
+    return false;
+}
+
+static uint64_t rdtsc(void) {
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+/* No canary in here: it changes the value a check would compare with. */
+__attribute__((no_stack_protector)) const char *canary_init(void) {
+    uint64_t value;
+    const char *source = "RDRAND";
+    if (!have_rdrand() || !rdrand(&value)) {
+        /* Weak fallback: the time-stamp counter, which an attacker could
+           guess roughly. Mixed so that nearby counts differ a lot. */
+        value = rdtsc() * 0x9E3779B97F4A7C15ull;
+        source = "the time-stamp counter (weak: no RDRAND on this CPU)";
+    }
+    /* Make the lowest byte zero, as Linux and glibc do. The canary is the
+       first byte an overflow upwards reaches, and string functions stop at
+       a zero byte, so a string copy can neither write the whole canary
+       back nor print it out. */
+    __stack_chk_guard = value & ~0xFFull;
+    return source;
+}
+
+/* Called by the compiler's check when a canary has changed: a buffer
+   overflow has written over this function's stack frame, perhaps its
+   return address too. Returning is not safe, so never return. */
+__attribute__((noreturn)) void __stack_chk_fail(void) {
+    struct thread *t = thread_current();
+    kprintf_error("\n[kernel] thread %d (%s): stack smashing detected, a canary was overwritten\n",
+                  t->id, t->name);
+    if (t->id > 0 && t->mutexes_held == 0) {     /* not main or an idle thread */
+        kprintf_error("[kernel] ending the thread.\n");
+        thread_exit();
+    }
+    kprintf_error("*** KERNEL PANIC: stack smashed in a thread we cannot end ***\nSystem halted.\n");
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+```
+
+<CodeInfo>
+<What>
+- **`__stack_chk_guard`** is the value every check compares with. It starts as a fixed number, until `canary_init` replaces it.
+- **`rdrand`** uses clang's `=@ccc` output, which turns the carry flag into a `bool`.
+- **`canary_init`** has `__attribute__((no_stack_protector))`: it changes the value a check would compare with, so it must not have a check itself. It returns where the value came from, for `kmain` to print once printing works.
+- **`__stack_chk_fail`** ends the thread whose stack was smashed, unless it is `main` or an idle thread (id 0 or less) or holds a mutex: then it stops the machine. It never returns, because the return address may be the attacker's.
+</What>
+<Why>
+**Why must `canary_init` run first in `kmain`?** Every protected function that is running when the value changes has the **old** value in its frame, and its check would fail when it returns. Only `kmain` is running at that point, and `kmain` never returns. The other CPUs start much later, and every thread after that.
+</Why>
+</CodeInfo>
+
+## Compile with it: the Makefile and src/main.c
+
+In the `Makefile`, replace `-fno-stack-protector` in `CFLAGS`:
+
+```makefile title="Makefile"
+CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -g \
+          -Wall -Wextra \
+          -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+          -fno-stack-check \
+          -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone \
+          -mno-80387 -mno-mmx -mno-sse -mno-sse2
+```
+
+And add RDRAND to QEMU's CPU:
+
+```makefile title="Makefile"
+QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand -smp 4 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+The user programs keep `-fno-stack-protector`: they have no `__stack_chk_guard`.
+
+In `main.c`, add `#include "canary.h"`, and make the start of `kmain`:
+
+```c title="src/main.c (in kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    const char *canary_source = canary_init();   /* a random stack canary (step 48) */
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("Stack canary: picked at random by %s.\n", canary_source);
+    kprintf("kmain is at %p\n", (void *)kmain);
+```
+
+## Something to smash: src/cmd_system.c
+
+Add this before `cmd_protect`:
+
+```c title="src/cmd_system.c"
+/* smash NAME: a kernel thread with a classic buffer overflow (step 48).
+   It copies NAME into a 16-byte array without checking the length. A long
+   NAME runs past the array, over the canary, towards the return address. */
+static char smash_text[LINE_MAX];
+
+static void greet_thread(void *arg) {
+    const char *text = arg;
+    char name[16];
+    int i = 0;
+    while (text[i] != '\0') {          /* bug: no check that it fits in name */
+        name[i] = text[i];
+        i++;
+    }
+    name[i] = '\0';
+    kprintf("Hello, %s!\n", name);
+}                                       /* the canary check runs here */
+
+static void cmd_smash(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    size_t length = strlen(argv[1]);
+    if (length >= sizeof(smash_text)) length = sizeof(smash_text) - 1;
+    memcpy(smash_text, argv[1], length);
+    smash_text[length] = '\0';
+    kprintf("Copying %lu bytes into a 16-byte array...\n", length + 1);
+    thread_create("greet", greet_thread, smash_text);
+    thread_sleep(200);
+}
+```
+
+And its row, before `protect`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "smash",  "smash NAME",        "overflow a buffer on a kernel stack",      NEEDS_NOTHING, cmd_smash },
+```
+
+<CodeInfo>
+<What>
+- **`greet_thread`** has the classic bug: it copies the text into `name[16]` without checking the length.
+- **`cmd_smash`** copies NAME into a static buffer (the thread may run after the command returns) and runs the greeting in its own kernel thread, so only that thread dies.
+</What>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`. Near the top of the boot messages:
+
+<Checkpoint>
+```text
+Hello from my kernel!
+Stack canary: picked at random by RDRAND.
+...
+root:/home> smash Ada
+Copying 4 bytes into a 16-byte array...
+Hello, Ada!
+root:/home> smash AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+Copying 41 bytes into a 16-byte array...
+Hello, AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!
+
+[kernel] thread 2 (greet): stack smashing detected, a canary was overwritten
+[kernel] ending the thread.
+root:/home> ps
+   0  running on CPU 0     16 ticks  main
+```
+
+The long name overflowed `name`, and the function still printed it: the damage is only noticed at the end, when the check runs. Instead of returning to an address made of `A`s (`0x4141414141414141`), the thread was ended.
+</Checkpoint>
+
+<Callout type="tip" title="Try it">
+Build with `-fno-stack-protector` again and run the long `smash`. Nothing checks the frame, the function returns to the address the `A`s wrote, and the kernel panics:
+
+```text
+*** KERNEL PANIC: General protection fault (vector 13) ***
+Error code: 0x0
+RIP=0x4141414141414141  RSP=0xffffe00000009ff0  RFLAGS=0x282
+```
+
+`0x4141414141414141` is not a canonical address, so the CPU refused to jump there. With a carefully chosen string, it would have jumped anywhere the attacker liked.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **The link fails with "undefined symbol: __stack_chk_guard"**: `canary.c` is not compiled, or the variable is `static`.
+- **Accesses through `%fs` and a crash at the first protected function**: `-mstack-protector-guard=global` is missing, so the compiler reads the canary from `fs:0x28`.
+- **"stack smashing detected" in the main thread right after boot**: some protected function was running when `canary_init` changed the value. Call it first in `kmain`, and keep `no_stack_protector` on it.
+- **`Stack canary: picked at random by the time-stamp counter`**: QEMU needs `+rdrand` in `-cpu`.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux keeps a separate canary for each task, and loads it on every context switch, so leaking one thread's canary does not reveal the others. Canaries only catch overflows that run **over** them. An attacker who can write to one chosen address, or who can read the canary first, gets past them: that is why they are one layer among several.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A buffer overflow in a stack frame can overwrite the return address and take control when the function returns.
+- `-fstack-protector-strong` puts a canary between the arrays and the return address, and checks it before returning.
+- The canary must be random and secret: we take it from RDRAND, and set its lowest byte to zero.
+- The kernel provides `__stack_chk_guard` and `__stack_chk_fail`, and must set the canary before any protected function that will return is running.
+</Summary>
+
+**Next:** [Step 49: Put each program's stack somewhere new](/build/randomise-the-user-stack) adds ASLR.

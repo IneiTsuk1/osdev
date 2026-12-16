@@ -11,6 +11,10 @@ void console_clear(void);
 uint64_t console_columns(void);
 uint64_t console_rows(void);
 
+/* Look back through earlier output: move the view `lines` further back
+   (negative: towards the live screen). New output jumps back to live. */
+void console_scroll_view(int64_t lines);
+
 /* Show or hide a block cursor where the next character will go. */
 void console_show_cursor(bool show);
 

@@ -349,6 +349,40 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['5.5 Multiple-Processor Scheduling', '6.4 Synchronization Hardware'] },
     { book: 'stallings', parts: ['10.1 Multiprocessor Scheduling', '5.2 Mutual Exclusion: Hardware Support'] },
   ],
+  'share-work-between-cpus': [
+    { book: 'ostep', parts: ['10.3 One Final Issue: Cache Affinity', '10.5 Multi-Queue Scheduling'] },
+    { book: 'osc', parts: ['5.5.2 Processor Affinity', '5.5.3 Load Balancing'] },
+    { book: 'stallings', parts: ['10.1 Multiprocessor Scheduling'] },
+  ],
+  'sleep-while-waiting-for-a-lock': [
+    { book: 'ostep', parts: ['28.12 Too Much Spinning: What Now?', '28.14 Using Queues: Sleeping Instead Of Spinning'] },
+    { book: 'osc', parts: ['6.5 Semaphores (mutex locks are binary semaphores)'] },
+    { book: 'stallings', parts: ['5.3 Semaphores (mutexes)'] },
+  ],
+  'route-interrupts-with-the-io-apic': [
+    { book: 'ostep', parts: ['36.4 Lowering CPU Overhead With Interrupts'] },
+    { book: 'osc', parts: ['13.2 I/O Hardware (interrupts)'] },
+    { book: 'stallings', parts: ['1.4 Interrupts'] },
+  ],
+  'shoot-down-stale-tlb-entries': [
+    { book: 'ostep', parts: ['19 Paging: Faster Translations (TLBs)'] },
+    { book: 'osc', parts: ['8.4.2 Hardware Support (the TLB)'] },
+    { book: 'stallings', parts: ['8.1 Hardware and Control Structures (translation lookaside buffer)'] },
+  ],
+  'stop-the-kernel-using-user-memory': [
+    { book: 'osc', parts: ['15.2 Program Threats'] },
+    { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (executable address space protection)'] },
+  ],
+  'put-guard-pages-under-kernel-stacks': [
+    { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (guard pages)'] },
+  ],
+  'catch-stack-smashing-with-canaries': [
+    { book: 'osc', parts: ['15.2.4 Stack and Buffer Overflow'] },
+    { book: 'stallings', parts: ['7.5 Security Issues: Buffer Overflow Attacks', '15.5 Dealing with Buffer Overflow Attacks: Compile-Time Defenses (stack protection)'] },
+  ],
+  'randomise-the-user-stack': [
+    { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (address space randomization)'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

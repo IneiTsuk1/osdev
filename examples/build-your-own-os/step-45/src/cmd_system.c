@@ -1,0 +1,461 @@
+/* Commands about the machine, threads and programs. */
+#include <stdint.h>
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "string.h"
+#include "timer.h"
+#include "pmm.h"
+#include "io.h"
+#include "pci.h"
+#include "ata.h"
+#include "vfs.h"
+#include "heap.h"
+#include "thread.h"
+#include "lock.h"
+#include "cpu.h"
+#include "memory.h"
+#include "vmm.h"
+#include "smpcall.h"
+#include "tlb.h"
+#include "irq.h"
+#include "user.h"
+#include "line.h"
+#include "path.h"
+#include "rtc.h"
+#include "vars.h"
+
+/* Read a decimal number. False if `text` is not one. */
+static bool parse_number(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+static void cmd_echo(int argc, char **argv) {
+    /* Word by word, so a long list such as {001..100} is not cut short. */
+    for (int i = 1; i < argc; i++) kprintf(i + 1 < argc ? "%s " : "%s", argv[i]);
+    kprintf("\n");
+}
+
+static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const month_names[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+static void cmd_date(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint32_t now = rtc_now();
+    struct date_time t;
+    unix_to_date(now, &t);
+    kprintf("%s %d %s %d %02d:%02d:%02d UTC\n", day_names[day_of_week(now)], t.day,
+            month_names[t.month - 1], t.year, t.hour, t.minute, t.second);
+}
+
+static void cmd_whoami(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* There are no user accounts yet: everything runs as the all-powerful
+       user that Unix calls root. (Changing $USER does not change that.) */
+    kprintf("root\n");
+}
+
+static void cmd_uptime(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t t = timer_ticks();
+    kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
+}
+
+static void cmd_mem(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t mapped, returned;
+    heap_stats(&mapped, &returned);
+    kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    kprintf("Heap: %lu KiB mapped, %lu pages given back, %lu TLB shootdowns\n",
+            mapped / 1024, returned, tlb_shootdown_count());
+}
+
+static void cmd_lspci(int argc, char **argv) {
+    (void)argc; (void)argv;
+    pci_list();
+}
+
+static void cmd_disk(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) kprintf("Disk %d: %s, %lu sectors (%lu MiB)\n", d, ata_model(d),
+                                    ata_sector_count(d), ata_sector_count(d) / 2048);
+    }
+}
+
+/* Show one sector of disk 0: 16 bytes per line in hex, then the same bytes as text. */
+static void cmd_sector(int argc, char **argv) {
+    uint32_t lba;
+    if (argc != 2 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t data[SECTOR_SIZE];
+    if (!ata_read(ATA_MASTER, lba, 1, data)) {
+        shell_error("Could not read sector %u\n", lba);
+        return;
+    }
+    for (int row = 0; row < SECTOR_SIZE; row += 16) {
+        kprintf("%03x: ", row);
+        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
+        for (int i = 0; i < 16; i++) {
+            char c = data[row + i];
+            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+        }
+        kprintf("\n");
+    }
+}
+
+/* Put some text at the start of a sector of disk 0, and zeros after it. */
+static void cmd_write(int argc, char **argv) {
+    uint32_t lba;
+    if (argc < 3 || !parse_number(argv[1], &lba)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char text[LINE_MAX];
+    shell_join(argc, argv, 2, text, sizeof(text));
+    uint8_t data[SECTOR_SIZE] = {0};
+    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
+    if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
+    else shell_error("Could not write sector %u\n", lba);
+}
+
+static void cmd_ps(int argc, char **argv) {
+    (void)argc; (void)argv;
+    thread_list();
+}
+
+/* A slow job for a background thread: count the primes below 3000000. */
+static void count_primes(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    uint32_t count = 0;
+    for (uint32_t n = 2; n < 3000000; n++) {
+        bool prime = true;
+        for (uint32_t d = 2; d * d <= n; d++) {
+            if (n % d == 0) { prime = false; break; }
+        }
+        if (prime) count++;
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
+}
+
+static void cmd_spawn(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int id = thread_create("primes", count_primes, NULL);
+    if (id >= 0) kprintf("Started thread %d\n", id);
+    else shell_error("Out of memory\n");
+}
+
+static void cmd_sleep(int argc, char **argv) {
+    uint32_t seconds;
+    if (argc != 2 || !parse_number(argv[1], &seconds)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    thread_sleep(seconds * 1000);
+}
+
+/* The race demo: two threads add 1 to the same counter many times. */
+#define RACE_ROUNDS 20000000
+static volatile uint64_t race_counter;
+static int race_finished;
+static bool race_use_lock;
+static struct lock race_lock;      /* protects race_counter      */
+static struct lock finish_lock;    /* protects race_finished     */
+
+static void race_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < RACE_ROUNDS; i++) {
+        if (race_use_lock) lock_acquire(&race_lock);
+        uint64_t value = race_counter;   /* 1. read   */
+        value = value + 1;               /* 2. change */
+        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
+        race_counter = value;            /* 3. write  */
+        if (race_use_lock) lock_release(&race_lock);
+    }
+    lock_acquire(&finish_lock);
+    bool last_one = ++race_finished == 2;
+    lock_release(&finish_lock);
+    if (last_one) {
+        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
+                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
+    }
+}
+
+static void cmd_race(int argc, char **argv) {
+    bool use_lock = argc == 2 && strcmp(argv[1], "lock") == 0;
+    race_counter = 0;
+    race_finished = 0;
+    race_use_lock = use_lock;
+    thread_create("race", race_worker, NULL);
+    thread_create("race", race_worker, NULL);
+    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
+            RACE_ROUNDS, use_lock ? ", with a lock" : "");
+}
+
+/* Load a program from the disk and run it in user mode. argv[1] is its
+   path; the words after it are its arguments. If `wait` is true, wait
+   until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+/* The exported variables as "NAME=value" lines, for a new program. */
+static char env_text[ENV_MAX];
+static size_t env_used;
+
+static void add_exported(const char *name, const char *value, bool exported) {
+    size_t n = strlen(name), v = strlen(value);
+    if (!exported || env_used + n + v + 3 > sizeof(env_text)) return;
+    memcpy(env_text + env_used, name, n);
+    env_text[env_used + n] = '=';
+    memcpy(env_text + env_used + n + 1, value, v);
+    env_used += n + v + 1;
+    env_text[env_used++] = '\n';
+    env_text[env_used] = '\0';
+}
+
+static const char *environment(void) {
+    env_used = 0;
+    env_text[0] = '\0';
+    var_each(add_exported);
+    return env_text;
+}
+
+static void run_program(int argc, char **argv, bool wait) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    /* A name with no '/' in it, such as "cat", means a program in /bin. */
+    char path[PATH_MAX];
+    bool has_slash = false;
+    for (const char *p = argv[1]; *p; p++) if (*p == '/') has_slash = true;
+    if (has_slash) {
+        if (!shell_path(argv[1], path)) return;
+    } else {
+        if (strlen(argv[1]) + 6 > sizeof(path)) return;
+        memcpy(path, "/bin/", 5);
+        memcpy(path + 5, argv[1], strlen(argv[1]) + 1);
+    }
+    char args[ARGS_MAX];
+    shell_join(argc, argv, 2, args, sizeof(args));
+
+    struct vfs_node file;
+    if (!vfs_find(path, &file) || file.is_directory) {
+        shell_error("No such program: %s\n", path);
+        return;
+    }
+    uint8_t *data = vfs_read_file(&file);
+    if (data == NULL) {
+        shell_error("Could not read %s\n", path);
+        return;
+    }
+    /* Where its standard input and output go. A program run with "run"
+       prints as the shell does, so pipes and "> file" catch it; one run
+       with "start" prints on the screen and reads nothing. */
+    /* If the program crashes, exit() never runs and the code stays 139:
+       Unix shells report a crash as 128 + 11, the number of SIGSEGV. */
+    int exit_code = 139;
+    struct program_io io = { NULL, NULL, 0, false, environment(), wait ? &exit_code : NULL };
+    if (wait) {
+        io.prints_for = thread_current();
+        io.keyboard = !shell_piped_input(&io.input, &io.input_length);
+    }
+    keyboard_interrupted();                      /* forget an old Ctrl+C */
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd(), &io);
+    kfree(data);                    /* the program has been copied into place */
+    if (id < 0) {
+        shell_error("Could not start %s\n", path);
+        return;
+    }
+    if (!wait) {
+        kprintf("Started %s as thread %d\n", file.name, id);
+        return;
+    }
+    /* Wait for it without using the CPU, checking for Ctrl+C every 20 ms.
+       The program may be reading the keyboard itself, so the shell must
+       not take keys: keyboard_interrupted only looks at a flag. */
+    while (thread_exists(id)) {
+        if (keyboard_interrupted() && thread_kill(id)) {
+            kprintf_error("^C\n");
+            /* On another CPU it may still be running for a moment (until
+               its next interrupt), and it could still write exit_code:
+               wait until it is gone. */
+            while (thread_exists(id)) thread_sleep(10);
+            exit_code = 130;                     /* what Unix shells report for Ctrl+C */
+            while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
+            break;
+        }
+        thread_sleep(20);
+    }
+    if (exit_code != 0) shell_exit_status(exit_code);
+}
+
+static void cmd_run(int argc, char **argv) {
+    run_program(argc, argv, true);
+}
+
+static void cmd_start(int argc, char **argv) {
+    run_program(argc, argv, false);
+}
+
+static void cmd_kill(int argc, char **argv) {
+    uint32_t id;
+    if (argc != 2 || !parse_number(argv[1], &id)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_cpus(int argc, char **argv) {
+    (void)argc; (void)argv;
+    cpu_list();
+}
+
+/* The mutex demo (step 43): four threads read the same file from the
+   disk over and over, so they keep wanting the file system at once. */
+#define READER_ROUNDS 100
+static void reader(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    for (int i = 0; i < READER_ROUNDS; i++) {
+        struct vfs_node file;
+        if (!vfs_find("/bin/cat", &file)) return;
+        kfree(vfs_read_file(&file));
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("[reader] thread %d read /bin/cat %d times in %lu.%02lu s\n",
+            thread_current()->id, READER_ROUNDS, took / 100, took % 100);
+}
+
+static void cmd_readers(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int i = 0; i < 4; i++) thread_create("reader", reader, NULL);
+}
+
+static void cmd_locks(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t taken, waited;
+    vfs_lock_stats(&taken, &waited);
+    kprintf("  file system mutex: taken %lu times, %lu of them had to sleep and wait\n",
+            taken, waited);
+}
+
+static void cmd_irqs(int argc, char **argv) {
+    uint32_t irq, cpu;
+    if (argc == 1) {
+        irq_list();
+        return;
+    }
+    if (argc != 3 || !parse_number(argv[1], &irq) || !parse_number(argv[2], &cpu)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!irq_route(irq, cpu)) {
+        shell_error("irqs: cannot send IRQ %u to CPU %u\n", irq, cpu);
+        return;
+    }
+    kprintf("IRQ %u now goes to CPU %u\n", irq, cpu);
+}
+
+/* The heap demo (step 45): a big allocation makes the heap grow; freeing
+   it makes the heap shrink, which needs a TLB shootdown. */
+static void cmd_heapdemo(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char *big = kmalloc(2 * 1024 * 1024);
+    if (big == NULL) {
+        shell_error("heapdemo: out of memory\n");
+        return;
+    }
+    memset(big, 1, 2 * 1024 * 1024);
+    cmd_mem(0, NULL);
+    kfree(big);
+    kprintf("Freed 2 MiB.\n");
+    cmd_mem(0, NULL);
+}
+
+/* The TLB demo (step 45): show a stale TLB entry on another CPU. */
+#define DEMO_ADDRESS 0xffffd00000000000ull   /* an unused kernel address */
+static void read_demo_byte(void *arg) {
+    *(char *)arg = *(volatile char *)DEMO_ADDRESS;
+}
+
+static void cmd_tlbdemo(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int other = -1;
+    uint64_t flags = interrupts_off();
+    for (int i = 0; i < cpu_count; i++) {
+        if (cpus[i].online && &cpus[i] != cpu_current()) { other = i; break; }
+    }
+    int me = cpu_current()->index;
+    interrupts_restore(flags);
+    if (other < 0) {
+        shell_error("tlbdemo: needs a second CPU\n");
+        return;
+    }
+    uint64_t a = pmm_alloc(), b = pmm_alloc();
+    memset(phys_to_virt(a), 'A', PAGE_SIZE);
+    memset(phys_to_virt(b), 'B', PAGE_SIZE);
+    char seen;
+
+    vmm_map(DEMO_ADDRESS, a, PTE_WRITABLE | PTE_NO_EXECUTE);
+    smp_call(other, read_demo_byte, &seen);
+    kprintf("1. The address points at page A. CPU %d reads: %c\n", other, seen);
+
+    vmm_map(DEMO_ADDRESS, b, PTE_WRITABLE | PTE_NO_EXECUTE);   /* invlpg on this CPU only */
+    smp_call(me, read_demo_byte, &seen);
+    kprintf("2. Now it points at page B. CPU %d reads: %c\n", me, seen);
+    smp_call(other, read_demo_byte, &seen);
+    kprintf("   but CPU %d still reads: %c%s\n", other, seen,
+            seen == 'A' ? "  (a stale TLB entry!)" : "");
+
+    tlb_shootdown(DEMO_ADDRESS, DEMO_ADDRESS + PAGE_SIZE);
+    smp_call(other, read_demo_byte, &seen);
+    kprintf("3. After a TLB shootdown, CPU %d reads: %c\n", other, seen);
+
+    vmm_unmap(DEMO_ADDRESS);
+    tlb_shootdown(DEMO_ADDRESS, DEMO_ADDRESS + PAGE_SIZE);
+    pmm_free(a);
+    pmm_free(b);
+}
+
+static void cmd_reboot(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* Ask the keyboard controller to pulse the CPU's reset line. */
+    while (inb(0x64) & 2) { }
+    outb(0x64, 0xFE);
+    for (;;) __asm__ volatile ("hlt");
+}
+
+const struct command system_commands[] = {
+    { "echo",   "echo TEXT...",      "print TEXT (echo TEXT > FILE saves it)", NEEDS_NOTHING, cmd_echo },
+    { "date",   "date",              "show the date and time (from the CMOS clock)", NEEDS_NOTHING, cmd_date },
+    { "whoami", "whoami",            "show which user you are",                  NEEDS_NOTHING, cmd_whoami },
+    { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
+    { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
+    { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },
+    { "disk",   "disk",              "list the disks",                           NEEDS_DISK,    cmd_disk },
+    { "sector", "sector N",          "show sector N of disk 0",                  NEEDS_DISK,    cmd_sector },
+    { "write",  "write N TEXT",      "put TEXT in sector N of disk 0 (careful!)", NEEDS_DISK,   cmd_write },
+    { "ps",     "ps",                "list the threads",                         NEEDS_NOTHING, cmd_ps },
+    { "spawn",  "spawn",             "count primes in a background thread",      NEEDS_NOTHING, cmd_spawn },
+    { "sleep",  "sleep N",           "wait N seconds",                           NEEDS_NOTHING, cmd_sleep },
+    { "race",   "race [lock]",       "show a race between two threads",          NEEDS_NOTHING, cmd_race },
+    { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
+    { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
+    { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "cpus",   "cpus",              "list the processors",                      NEEDS_NOTHING, cmd_cpus },
+    { "readers", "readers",          "four threads read a file at once",         NEEDS_FILES,   cmd_readers },
+    { "locks",  "locks",             "how busy the file system mutex is",        NEEDS_NOTHING, cmd_locks },
+    { "irqs",   "irqs [IRQ CPU]",    "show IRQs, or send IRQ to another CPU",    NEEDS_NOTHING, cmd_irqs },
+    { "heapdemo", "heapdemo",        "grow and shrink the heap",                 NEEDS_NOTHING, cmd_heapdemo },
+    { "tlbdemo", "tlbdemo",          "show a stale TLB entry on another CPU",    NEEDS_NOTHING, cmd_tlbdemo },
+    { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};

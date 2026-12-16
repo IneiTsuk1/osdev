@@ -1,0 +1,610 @@
+---
+title: "Step 44: Route interrupts with the I/O APIC"
+description: "Find the I/O APIC through the ACPI tables, switch the old 8259 PICs off, and send each device's interrupt to whichever CPU you choose."
+type: guide
+difficulty: advanced
+category: smp
+order: 44
+estimatedTime: 75
+architecture: x86-64
+prerequisites:
+  - sleep-while-waiting-for-a-lock
+related:
+  - interrupt-controllers
+  - apic
+  - acpi-tables
+  - multiprocessing
+sources:
+  - title: OSDev Wiki – IOAPIC
+    url: https://wiki.osdev.org/IOAPIC
+  - title: OSDev Wiki – MADT
+    url: https://wiki.osdev.org/MADT
+  - title: ACPI Specification (UEFI Forum) – see "Multiple APIC Description Table"
+    url: https://uefi.org/specifications
+  - title: Limine boot protocol – RSDP feature
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+---
+
+<LearningObjectives title="In this step you will">
+- See why the 8259 PICs can only interrupt one CPU.
+- Find ACPI tables from the **RSDP** that Limine gives you, through the **XSDT**, to the **MADT**.
+- Read the MADT's I/O APIC entry and its **interrupt source overrides**.
+- Program the I/O APIC's **redirection table** to send an IRQ to any CPU.
+- Switch the PICs off for good, and send interrupts' EOIs to the local APIC instead.
+- Move the keyboard and timer interrupts to other CPUs with a new `irqs` command.
+</LearningObjectives>
+
+## Why the PICs are not enough
+
+Since step 11, device interrupts come from the two 8259 PICs. They are wired to **one** CPU's LINT0 pin: the BSP's. Every key press and every PIT tick interrupts CPU 0, whatever the other CPUs are doing. On a busy machine with many devices, that one CPU becomes a bottleneck, and an interrupt cannot be sent to the CPU where the thread waiting for it runs.
+
+Every x86 PC since the Pentium era also has an **I/O APIC**. Devices are wired to its inputs, and for each input it has a **redirection entry** that says which vector to raise and **which CPU's local APIC** to send it to. It sends interrupts as messages to local APICs, the same way IPIs travel (step 40).
+
+<Diagram
+  caption="Devices are wired to the I/O APIC. Each input has a redirection entry that names a vector and a destination CPU."
+  chart={`flowchart LR
+    KBD["keyboard"] --> IO["I/O APIC<br/>24 inputs,<br/>one redirection<br/>entry each"]
+    PIT["PIT timer"] --> IO
+    DISK["disk"] --> IO
+    IO -- "vector 33 → APIC ID 2" --> L2["CPU 2's local APIC"]
+    IO -- "vector 32 → APIC ID 3" --> L3["CPU 3's local APIC"]
+    IO -- "vector 46 → APIC ID 0" --> L0["CPU 0's local APIC"]`}
+/>
+
+<LearnMore slugs={['interrupt-controllers', 'apic']} />
+
+## Finding the I/O APIC: ACPI
+
+The I/O APIC's address is not fixed. The firmware describes it in an **ACPI table**, the **MADT** (signature `APIC`), which also lists the local APICs.
+
+1. Limine gives us the **RSDP** (Root System Description Pointer). With base revision 6 its address is already a virtual address in the HHDM.
+2. The RSDP points to the **XSDT** (64-bit pointers, ACPI 2.0 and later, RSDP revision 2 or more) or the older **RSDT** (32-bit pointers).
+3. The XSDT is a header followed by the physical addresses of all the other tables. We look for the one whose signature is `APIC`.
+4. Every table starts with the same 36-byte header, and all of a table's bytes add up to zero: the **checksum**.
+
+The MADT holds variable-length entries. Two matter here:
+
+| Type | Entry | What it tells us |
+| --- | --- | --- |
+| 1 | I/O APIC | its physical address, and the first interrupt input it handles (its **GSI base**) |
+| 2 | Interrupt source override | an ISA IRQ that is **not** wired to the input with the same number, and its polarity and trigger mode |
+
+On QEMU's q35 machine, and on most PCs, the PIT's IRQ 0 arrives on input 2, not input 0. Without reading the overrides, the timer would never arrive.
+
+## ACPI tables: src/acpi.h and src/acpi.c
+
+Create `src/acpi.h`:
+
+```c title="src/acpi.h"
+#pragma once
+#include <stdint.h>
+
+/* Every ACPI table starts with this header (step 44). */
+struct __attribute__((packed)) acpi_header {
+    char signature[4];          /* "APIC" for the MADT, "XSDT", ...    */
+    uint32_t length;            /* the whole table, header included    */
+    uint8_t revision;
+    uint8_t checksum;           /* all bytes of the table add up to 0  */
+    char oem_id[6];
+    char oem_table_id[8];
+    uint32_t oem_revision;
+    uint32_t creator_id;
+    uint32_t creator_revision;
+};
+
+/* Find the ACPI table with this 4-letter signature, or NULL. The table
+   is mapped, so it can be read through the returned pointer. */
+const struct acpi_header *acpi_find_table(const char *signature);
+```
+
+Create `src/acpi.c`:
+
+```c title="src/acpi.c"
+#include <stdbool.h>
+#include <stddef.h>
+#include "acpi.h"
+#include "limine.h"
+#include "memory.h"
+#include "vmm.h"
+#include "string.h"
+
+/* Ask Limine where the RSDP is: the "root system description pointer"
+   that the firmware left in memory, which leads to all the other tables. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_rsdp_request rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST_ID,
+    .revision = 0,
+};
+
+struct __attribute__((packed)) rsdp {
+    char signature[8];          /* "RSD PTR "                              */
+    uint8_t checksum;
+    char oem_id[6];
+    uint8_t revision;           /* 0: ACPI 1.0, RSDT only. 2 or more: XSDT */
+    uint32_t rsdt_address;      /* 32-bit pointers to the tables           */
+    uint32_t length;            /* from here on: ACPI 2.0 and later        */
+    uint64_t xsdt_address;      /* 64-bit pointers to the tables           */
+};
+
+/* ACPI tables are in memory the firmware keeps, which our page tables may
+   not cover. Map every page of [phys, phys + length) at its HHDM address. */
+static void *map_physical(uint64_t phys, uint64_t length) {
+    uint64_t first = phys & ~(uint64_t)(PAGE_SIZE - 1);
+    for (uint64_t page = first; page < phys + length; page += PAGE_SIZE) {
+        vmm_map(page + hhdm_offset, page, PTE_WRITABLE | PTE_NO_EXECUTE);   /* as the rest of the HHDM */
+    }
+    return phys_to_virt(phys);
+}
+
+/* Map a table: first its header, to learn its length, then all of it. */
+static const struct acpi_header *map_table(uint64_t phys) {
+    const struct acpi_header *h = map_physical(phys, sizeof(struct acpi_header));
+    return map_physical(phys, h->length);
+}
+
+static bool checksum_ok(const void *table, uint64_t length) {
+    uint8_t sum = 0;
+    for (uint64_t i = 0; i < length; i++) sum += ((const uint8_t *)table)[i];
+    return sum == 0;
+}
+
+const struct acpi_header *acpi_find_table(const char *signature) {
+    if (rsdp_request.response == NULL) return NULL;   /* no ACPI */
+    /* With our base revision, Limine gives a virtual (HHDM) address. */
+    uint64_t rsdp_phys = (uint64_t)rsdp_request.response->address - hhdm_offset;
+    const struct rsdp *rsdp = map_physical(rsdp_phys, sizeof(struct rsdp));
+
+    /* The XSDT (ACPI 2.0+) holds 8-byte table addresses, the RSDT 4-byte ones. */
+    bool use_xsdt = rsdp->revision >= 2 && rsdp->xsdt_address != 0;
+    const struct acpi_header *root = map_table(use_xsdt ? rsdp->xsdt_address : rsdp->rsdt_address);
+    if (!checksum_ok(root, root->length)) return NULL;
+    size_t entry_size = use_xsdt ? 8 : 4;
+    size_t count = (root->length - sizeof(*root)) / entry_size;
+    const uint8_t *entries = (const uint8_t *)(root + 1);
+
+    for (size_t i = 0; i < count; i++) {
+        uint64_t phys = 0;
+        memcpy(&phys, entries + i * entry_size, entry_size);   /* may not be aligned */
+        const struct acpi_header *table = map_table(phys);
+        if (memcmp(table->signature, signature, 4) == 0 && checksum_ok(table, table->length)) {
+            return table;
+        }
+    }
+    return NULL;
+}
+```
+
+<CodeInfo>
+<What>
+- **`rsdp_request`** asks Limine for the RSDP.
+- **`map_physical`** maps a physical range at its HHDM address. Limine's HHDM only covers RAM, and ACPI tables can lie in reserved memory, so we map their pages ourselves.
+- **`map_table`** maps a table's header, reads its length, then maps the whole table.
+- **`checksum_ok`** adds every byte: a valid table sums to 0.
+- **`acpi_find_table`** walks the XSDT's 8-byte entries, or the RSDT's 4-byte ones, and returns the first table with the right signature and a good checksum.
+</What>
+<Why>
+**Why check the checksum?** Firmware has bugs, and a table that is cut short or overwritten would make us program hardware with nonsense. A table that fails is skipped.
+</Why>
+</CodeInfo>
+
+## The I/O APIC driver: src/ioapic.h and src/ioapic.c
+
+Create `src/ioapic.h`:
+
+```c title="src/ioapic.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Find the I/O APIC in the ACPI MADT and map it. False if there is none. */
+bool ioapic_init(void);
+
+/* Send ISA interrupt `irq` (0-15) as `vector` to the CPU whose local APIC
+   ID is `lapic_id`, and unmask it. Follows the MADT's overrides (on PCs,
+   IRQ 0 is usually wired to input 2). */
+void ioapic_route(uint8_t irq, uint8_t vector, uint32_t lapic_id);
+
+/* The I/O APIC input that ISA `irq` arrives on, after overrides. */
+uint32_t ioapic_gsi_for(uint8_t irq);
+```
+
+Create `src/ioapic.c`:
+
+```c title="src/ioapic.c"
+#include <stddef.h>
+#include "ioapic.h"
+#include "acpi.h"
+#include "memory.h"
+#include "vmm.h"
+#include "print.h"
+#include "lock.h"
+
+/* MADT entries we use. Each starts with a type byte and a length byte. */
+#define MADT_IO_APIC  1
+#define MADT_OVERRIDE 2
+
+struct __attribute__((packed)) madt {
+    struct acpi_header header;  /* signature "APIC" */
+    uint32_t lapic_address;
+    uint32_t flags;             /* bit 0: there are also two 8259 PICs */
+    uint8_t entries[];
+};
+
+struct __attribute__((packed)) madt_io_apic {
+    uint8_t type, length;
+    uint8_t id;
+    uint8_t reserved;
+    uint32_t address;           /* physical address of its registers    */
+    uint32_t gsi_base;          /* the first interrupt input it handles */
+};
+
+struct __attribute__((packed)) madt_override {
+    uint8_t type, length;
+    uint8_t bus;                /* 0: ISA                               */
+    uint8_t source;             /* the ISA IRQ number                   */
+    uint32_t gsi;               /* the I/O APIC input it really uses    */
+    uint16_t flags;             /* polarity (bits 0-1), trigger (2-3)   */
+};
+
+/* The I/O APIC has just two registers: write a register number to
+   IOREGSEL, then read or write its value through IOWIN. */
+#define IOREGSEL 0x00
+#define IOWIN    0x10
+#define IOAPIC_VERSION 0x01      /* bits 16-23: the last input number */
+#define IOAPIC_REDIRECT 0x10     /* input n: registers 0x10 + 2n (low), 0x11 + 2n (high) */
+
+#define REDIRECT_ACTIVE_LOW (1u << 13)
+#define REDIRECT_LEVEL      (1u << 15)
+#define REDIRECT_MASKED     (1u << 16)
+
+static volatile uint32_t *ioapic;
+static uint32_t gsi_base, inputs;
+static struct lock ioapic_lock;      /* the select-then-access pair must not be split */
+
+/* For each ISA IRQ: its input (GSI) and the flags from an override. */
+static uint32_t irq_gsi[16];
+static uint16_t irq_flags[16];
+
+static uint32_t ioapic_read(uint32_t reg) {
+    ioapic[IOREGSEL / 4] = reg;
+    return ioapic[IOWIN / 4];
+}
+
+static void ioapic_write(uint32_t reg, uint32_t value) {
+    ioapic[IOREGSEL / 4] = reg;
+    ioapic[IOWIN / 4] = value;
+}
+
+bool ioapic_init(void) {
+    const struct madt *madt = (const struct madt *)acpi_find_table("APIC");
+    if (madt == NULL) return false;
+
+    for (int irq = 0; irq < 16; irq++) irq_gsi[irq] = irq;   /* unless overridden */
+    uint64_t io_apic_phys = 0;
+    const uint8_t *p = madt->entries;
+    const uint8_t *end = (const uint8_t *)madt + madt->header.length;
+    while (p + 2 <= end && p[1] >= 2) {
+        if (p[0] == MADT_IO_APIC && io_apic_phys == 0) {     /* the first one is enough here */
+            const struct madt_io_apic *e = (const void *)p;
+            io_apic_phys = e->address;
+            gsi_base = e->gsi_base;
+        } else if (p[0] == MADT_OVERRIDE) {
+            const struct madt_override *e = (const void *)p;
+            if (e->bus == 0 && e->source < 16) {
+                irq_gsi[e->source] = e->gsi;
+                irq_flags[e->source] = e->flags;
+                kprintf("I/O APIC: IRQ %u arrives on input %u\n", e->source, e->gsi);
+            }
+        }
+        p += p[1];
+    }
+    if (io_apic_phys == 0) return false;
+
+    uint64_t virt = io_apic_phys + hhdm_offset;
+    vmm_map(virt, io_apic_phys, PTE_WRITABLE | PTE_NO_CACHE | PTE_NO_EXECUTE);
+    ioapic = (volatile uint32_t *)virt;
+    inputs = ((ioapic_read(IOAPIC_VERSION) >> 16) & 0xFF) + 1;
+
+    /* Start with every input masked; ioapic_route switches them on. */
+    for (uint32_t i = 0; i < inputs; i++) {
+        ioapic_write(IOAPIC_REDIRECT + 2 * i, REDIRECT_MASKED);
+        ioapic_write(IOAPIC_REDIRECT + 2 * i + 1, 0);
+    }
+    kprintf("I/O APIC: at %p, %u inputs from %u\n", (void *)io_apic_phys, inputs, gsi_base);
+    return true;
+}
+
+uint32_t ioapic_gsi_for(uint8_t irq) {
+    return irq < 16 ? irq_gsi[irq] : irq;
+}
+
+void ioapic_route(uint8_t irq, uint8_t vector, uint32_t lapic_id) {
+    uint32_t input = ioapic_gsi_for(irq) - gsi_base;
+    if (ioapic == NULL || input >= inputs) return;
+    /* ISA interrupts are edge triggered and active high, unless the
+       override says otherwise (3 in a two-bit field means "low"/"level"). */
+    uint32_t low = vector;                                /* fixed delivery, physical destination */
+    if ((irq_flags[irq] & 3) == 3) low |= REDIRECT_ACTIVE_LOW;
+    if (((irq_flags[irq] >> 2) & 3) == 3) low |= REDIRECT_LEVEL;
+    lock_acquire(&ioapic_lock);
+    ioapic_write(IOAPIC_REDIRECT + 2 * input + 1, lapic_id << 24);   /* destination: bits 56-63 */
+    ioapic_write(IOAPIC_REDIRECT + 2 * input, low);                  /* unmasked */
+    lock_release(&ioapic_lock);
+}
+```
+
+<CodeInfo>
+<What>
+- The I/O APIC has only two memory-mapped registers. Write a register number to **IOREGSEL** (offset 0x00), then read or write the register through **IOWIN** (offset 0x10).
+- Register **0x01** is the version register. Bits 16 to 23 hold the number of the last input, so there are that plus one inputs (24 on QEMU).
+- Input n's **redirection entry** is 64 bits, in registers `0x10 + 2n` (low half) and `0x11 + 2n` (high half). The low half holds the vector, the polarity (bit 13), the trigger mode (bit 15) and the mask (bit 16). Bits 56 to 63 (the top of the high half) hold the destination local APIC ID.
+- **`ioapic_init`** reads the MADT, records the overrides, maps the registers (uncached: they are a device), and masks every input.
+- **`ioapic_route`** writes the destination first, then the low half, which unmasks the input. **`ioapic_lock`** keeps two CPUs from mixing up each other's select-then-access pairs.
+</What>
+<Why>
+**Why write the high half first?** Writing the low half unmasks the input. If we wrote it first, an interrupt arriving in between would go to the old destination.
+</Why>
+</CodeInfo>
+
+## Switching over: src/irq.c and src/irq.h
+
+Replace `irq.c`:
+
+```c title="src/irq.c"
+#include "irq.h"
+#include "io.h"
+#include "lapic.h"
+#include "print.h"
+#include "ioapic.h"
+#include "cpu.h"
+
+/* The two 8259 PICs: a "master" for IRQ 0-7 and a "slave" for IRQ 8-15,
+   chained to the master's IRQ 2. Each has a command and a data port. */
+#define PIC1_COMMAND 0x20
+#define PIC1_DATA    0x21
+#define PIC2_COMMAND 0xA0
+#define PIC2_DATA    0xA1
+#define PIC_EOI      0x20    /* "end of interrupt" command */
+#define PIC_READ_ISR 0x0B    /* ask which IRQ is being serviced */
+
+#define IRQ_BASE_VECTOR 32   /* IRQ 0 becomes vector 32, IRQ 15 vector 47 */
+
+static irq_handler handlers[16];
+
+/* Step 44: once the I/O APIC is working, the PICs are switched off and
+   each IRQ can go to any CPU. */
+static bool using_ioapic;
+static int target_cpu[16];          /* which CPU each IRQ is sent to */
+static uint64_t counts[16];         /* how many times each IRQ came  */
+
+/* Old hardware needs a moment between PIC commands; writing to port 0x80
+   (an unused port) is the traditional way to wait a little. */
+static void io_wait(void) {
+    outb(0x80, 0);
+}
+
+static void pic_remap(void) {
+    /* ICW1: start the setup sequence; an ICW4 will follow. */
+    outb(PIC1_COMMAND, 0x11); io_wait();
+    outb(PIC2_COMMAND, 0x11); io_wait();
+    /* ICW2: the first vector each PIC uses. */
+    outb(PIC1_DATA, IRQ_BASE_VECTOR);     io_wait();
+    outb(PIC2_DATA, IRQ_BASE_VECTOR + 8); io_wait();
+    /* ICW3: the slave is connected to the master's IRQ 2. */
+    outb(PIC1_DATA, 0x04); io_wait();     /* master: "slave on line 2" (bit 2) */
+    outb(PIC2_DATA, 0x02); io_wait();     /* slave: "my number is 2"          */
+    /* ICW4: 8086 mode. */
+    outb(PIC1_DATA, 0x01); io_wait();
+    outb(PIC2_DATA, 0x01); io_wait();
+    /* Mask every IRQ except line 2, which the slave needs to reach the CPU. */
+    outb(PIC1_DATA, 0xFB);
+    outb(PIC2_DATA, 0xFF);
+}
+
+void irq_init(void) {
+    pic_remap();
+    lapic_init_bsp();          /* lapic.c: lets PIC interrupts through */
+    if (ioapic_init()) {
+        /* Switch the PICs off for good: mask all 16 lines, and stop
+           listening to them on LINT0. Even masked, a PIC can send a
+           spurious IRQ 7, so it must be remapped (above) first. */
+        outb(PIC1_DATA, 0xFF);
+        outb(PIC2_DATA, 0xFF);
+        lapic_mask_lint0();
+        using_ioapic = true;
+        kprintf("I/O APIC: in use; the 8259 PICs are off\n");
+    }
+}
+
+void irq_register(uint8_t irq, irq_handler handler) {
+    handlers[irq] = handler;
+    if (using_ioapic) {
+        target_cpu[irq] = 0;                       /* start on the BSP */
+        ioapic_route(irq, IRQ_BASE_VECTOR + irq, cpus[0].lapic_id);
+        return;
+    }
+    if (irq < 8) {
+        outb(PIC1_DATA, inb(PIC1_DATA) & ~(1 << irq));
+    } else {
+        outb(PIC2_DATA, inb(PIC2_DATA) & ~(1 << (irq - 8)));
+    }
+}
+
+/* Is the PIC really servicing this IRQ? (bit set in its In-Service Register) */
+static int in_service(uint16_t command_port, uint8_t line) {
+    outb(command_port, PIC_READ_ISR);
+    return inb(command_port) & (1 << line);
+}
+
+void irq_dispatch(uint8_t irq) {
+    if (using_ioapic) {
+        __atomic_fetch_add(&counts[irq], 1, __ATOMIC_RELAXED);
+        if (handlers[irq]) handlers[irq]();
+        lapic_eoi();                /* the local APIC took this interrupt, not a PIC */
+        return;
+    }
+
+    /* IRQ 7 and 15 can be "spurious": electrical noise that the PIC reports
+       but did not really raise. Ignore them, and don't send an EOI for them
+       (except to the master for a spurious 15, which it did see on line 2). */
+    if (irq == 7 && !in_service(PIC1_COMMAND, 7)) return;
+    if (irq == 15 && !in_service(PIC2_COMMAND, 7)) {
+        outb(PIC1_COMMAND, PIC_EOI);
+        return;
+    }
+
+    if (handlers[irq]) handlers[irq]();
+
+    /* Tell the PIC(s) we are done, so they can send the next interrupt. */
+    if (irq >= 8) outb(PIC2_COMMAND, PIC_EOI);
+    outb(PIC1_COMMAND, PIC_EOI);
+}
+
+bool irq_route(uint8_t irq, int cpu) {
+    if (!using_ioapic || irq >= 16 || handlers[irq] == NULL) return false;
+    if (cpu < 0 || cpu >= cpu_count || !cpus[cpu].online) return false;
+    target_cpu[irq] = cpu;
+    ioapic_route(irq, IRQ_BASE_VECTOR + irq, cpus[cpu].lapic_id);
+    return true;
+}
+
+void irq_list(void) {
+    static const char *names[16] = { "timer (PIT)", "keyboard", 0, 0, "serial port", 0, 0, 0,
+                                     "CMOS clock", 0, 0, 0, "mouse", 0, "disk", "disk" };
+    if (!using_ioapic) {
+        kprintf("  The 8259 PICs are in use: every IRQ goes to CPU 0.\n");
+        return;
+    }
+    for (int irq = 0; irq < 16; irq++) {
+        if (handlers[irq] == NULL) continue;
+        kprintf("  IRQ %2d  input %2u  CPU %d  %6lu times  %s\n", irq, ioapic_gsi_for(irq),
+                target_cpu[irq], counts[irq], names[irq] ? names[irq] : "");
+    }
+}
+```
+
+<ExampleFile path="step-44/src/irq.c" />
+
+<CodeInfo>
+<What>
+- **`irq_init`** still remaps the PICs first: even fully masked, a PIC can raise a spurious IRQ 7, which must not land on an exception vector. Then, if the I/O APIC is found, it masks all 16 PIC lines and masks LINT0 in the local APIC, so the PICs are off for good.
+- **`irq_register`** sends each IRQ to CPU 0 at first, through the I/O APIC.
+- **`irq_dispatch`** counts the interrupt, runs its handler, and sends the EOI to **this CPU's local APIC**, not to a PIC.
+- **`irq_route`** sends an IRQ to another online CPU. **`irq_list`** prints where each IRQ goes.
+- Without an I/O APIC, everything works as before with the PICs.
+</What>
+</CodeInfo>
+
+In `irq.h`, add `#include <stdbool.h>` after the other include, and at the end:
+
+```c title="src/irq.h"
+/* Send IRQ `irq` to CPU number `cpu` from now on (I/O APIC only, step 44). */
+bool irq_route(uint8_t irq, int cpu);
+
+/* Print where each IRQ in use goes, and how often it came. */
+void irq_list(void);
+```
+
+## Ignoring the PICs: src/lapic.c and src/lapic.h
+
+In `lapic.c`, add after `lapic_init_bsp`:
+
+```c title="src/lapic.c"
+void lapic_mask_lint0(void) {
+    lapic_write(LAPIC_LVT_LINT0, LVT_MASKED);
+}
+```
+
+And declare it in `lapic.h`:
+
+```c title="src/lapic.h"
+/* Stop taking PIC interrupts on LINT0 (the I/O APIC is used instead). */
+void lapic_mask_lint0(void);
+```
+
+## The irqs command: src/cmd_system.c
+
+Add `#include "irq.h"` at the top, this command before `cmd_reboot`:
+
+```c title="src/cmd_system.c"
+static void cmd_irqs(int argc, char **argv) {
+    uint32_t irq, cpu;
+    if (argc == 1) {
+        irq_list();
+        return;
+    }
+    if (argc != 3 || !parse_number(argv[1], &irq) || !parse_number(argv[2], &cpu)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!irq_route(irq, cpu)) {
+        shell_error("irqs: cannot send IRQ %u to CPU %u\n", irq, cpu);
+        return;
+    }
+    kprintf("IRQ %u now goes to CPU %u\n", irq, cpu);
+}
+```
+
+And its row in the command table, after `locks`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "irqs",   "irqs [IRQ CPU]",    "show IRQs, or send IRQ to another CPU",    NEEDS_NOTHING, cmd_irqs },
+```
+
+## Build and run
+
+Run `make run`. The boot messages now include the overrides:
+
+<Checkpoint>
+```text
+I/O APIC: IRQ 0 arrives on input 2
+I/O APIC: IRQ 5 arrives on input 5
+I/O APIC: IRQ 9 arrives on input 9
+I/O APIC: IRQ 10 arrives on input 10
+I/O APIC: IRQ 11 arrives on input 11
+I/O APIC: at 0x00000000fec00000, 24 inputs from 0
+I/O APIC: in use; the 8259 PICs are off
+...
+root:/home> irqs
+  IRQ  0  input  2  CPU 0     304 times  timer (PIT)
+  IRQ  1  input  1  CPU 0      10 times  keyboard
+root:/home> irqs 1 2
+IRQ 1 now goes to CPU 2
+root:/home> irqs 0 3
+IRQ 0 now goes to CPU 3
+root:/home> uptime
+Up for 9.79 seconds
+root:/home> irqs
+  IRQ  0  input  2  CPU 3    1154 times  timer (PIT)
+  IRQ  1  input  1  CPU 2      70 times  keyboard
+root:/home> irqs 5 1
+irqs: cannot send IRQ 5 to CPU 1
+root:/home> irqs 1 7
+irqs: cannot send IRQ 1 to CPU 7
+```
+
+After `irqs 1 2`, every key press interrupts CPU 2, and typing still works: the keyboard handler takes `keyboard_lock` (step 41) and wakes the shell on CPU 0. The PIT ticks on CPU 3 and `uptime` still counts. IRQ 5 has no driver, and there is no CPU 7, so both are refused.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The clock stops (uptime stays at 0, sleep never returns)**: IRQ 0 was routed to input 0. Read the overrides: on PCs, IRQ 0 is on input 2.
+- **No key presses arrive after boot**: the low half of the redirection entry still has the mask bit (16) set, or the destination is not a real local APIC ID. Use `cpus[n].lapic_id`, not the CPU number.
+- **Interrupts arrive once and never again**: the EOI went to a PIC. With the I/O APIC, `lapic_eoi()` is the only EOI.
+- **A page fault in `acpi_find_table`**: a table was read before it was mapped. Map the header first, then the whole length.
+- **Under UEFI, no ACPI tables are found**: check that you use the XSDT when the RSDP's revision is 2 or more, and that you add `hhdm_offset` only to physical addresses, not to the RSDP pointer Limine gives you.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux spreads device interrupts over the CPUs (`/proc/irq/N/smp_affinity`, and the `irqbalance` program). Modern PCI devices skip the I/O APIC entirely with **MSI** and **MSI-X**: the device writes the interrupt message to the local APIC itself, and a network card can have one interrupt per CPU.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The 8259 PICs can only interrupt one CPU. The I/O APIC can send each device's interrupt to any CPU.
+- ACPI tables lead from the RSDP through the XSDT to the MADT, which describes the I/O APIC and the interrupt source overrides.
+- Each I/O APIC input has a redirection entry: vector, polarity, trigger mode, mask, and the destination local APIC ID.
+- With the I/O APIC, the PICs are masked and every EOI goes to the local APIC.
+</Summary>
+
+**Next:** [Step 45: Shoot down stale TLB entries](/build/shoot-down-stale-tlb-entries) lets the kernel unmap memory safely on every CPU.

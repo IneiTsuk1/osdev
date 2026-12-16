@@ -32,6 +32,7 @@ sources:
 - Fix the **lost wake-up**, start new threads **paused**, and kill a thread that is running on another CPU.
 - Add locks to the keyboard buffer and the physical memory manager.
 - Watch four prime counters finish in the time one used to take, and see the race demo lose updates for real.
+- Keep the console's text in a **scrollback**, so Page Up and Page Down show output that scrolled off the screen, such as the top of `help`.
 </LearningObjectives>
 
 ## Why "interrupts off" is not enough any more
@@ -1119,6 +1120,320 @@ int main(void) {
 }
 ```
 
+## Scroll back the screen: src/console.c
+
+`help` now lists more commands than fit on the screen, and the top of its list scrolls away. Terminals solve this with a **scrollback**: they keep the lines that scrolled off the top, and let you look back at them. Our console only had pixels, which cannot be scrolled back, so it now also keeps every character it draws as **text**, in a ring of 1,000 lines. Looking back means drawing an older part of that text on the screen.
+
+Replace `console.c`:
+
+```c title="src/console.c"
+#include <stdint.h>
+#include <stdbool.h>
+#include "console.h"
+#include "string.h"
+#include "font8x8_basic.h"
+#include "lock.h"
+
+/* Each character in the font is 8 x 8 pixels. We draw every font pixel
+   as a SCALE x SCALE square, so characters are big enough to read. */
+#define SCALE   2
+#define CHAR_W  (8 * SCALE)
+#define CHAR_H  (8 * SCALE)
+
+#define FOREGROUND 0x00E5E7EB   /* light grey */
+#define BACKGROUND 0x001E3A8A   /* dark blue  */
+
+static struct limine_framebuffer *screen;
+static uint64_t columns, rows;      /* how many characters fit         */
+static uint64_t cursor_x, cursor_y; /* where the next character goes   */
+static bool ready = false;
+static bool cursor_wanted;          /* console_show_cursor(true) was called */
+static bool cursor_drawn;           /* the cursor's cell is inverted now    */
+
+/* Scrollback (step 41): every character on the screen is also kept as
+   text, in a ring of SCROLLBACK lines, so earlier output can be drawn
+   again. Lines are numbered from the start; line n is kept in
+   text[n % SCROLLBACK]. The screen shows lines top .. top + rows - 1. */
+#define SCROLLBACK  1000
+#define MAX_COLUMNS 160
+#define INVERTED    0x100           /* a cell drawn with swapped colours */
+static uint16_t text[SCROLLBACK][MAX_COLUMNS];
+static uint64_t top;                /* the line number of screen row 0     */
+static uint64_t looking_back;       /* lines scrolled back; 0 = live view  */
+/* kprintf holds print_lock, but the line editor and the editor draw
+   directly, maybe on another CPU: one lock for all console changes. */
+static struct lock console_lock;
+
+static uint16_t *text_line(uint64_t line) {
+    return text[line % SCROLLBACK];
+}
+
+/* Address of the first pixel of row y. */
+static uint32_t *pixel_row(uint64_t y) {
+    return (uint32_t *)((uint8_t *)screen->address + y * screen->pitch);
+}
+
+static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t colour) {
+    for (uint64_t row = y; row < y + h; row++) {
+        uint32_t *line = pixel_row(row);
+        for (uint64_t col = x; col < x + w; col++) line[col] = colour;
+    }
+}
+
+/* Draw character c in the text cell at (cx, cy), in the given colours. */
+static void draw_char_in(char c, uint64_t cx, uint64_t cy, uint32_t fg, uint32_t bg) {
+    const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)c & 0x7F];
+    for (int gy = 0; gy < 8; gy++) {
+        for (int gx = 0; gx < 8; gx++) {
+            /* Bit 0 of each byte is the leftmost pixel of that row. */
+            bool on = (glyph[gy] >> gx) & 1;
+            fill_rect(cx * CHAR_W + gx * SCALE, cy * CHAR_H + gy * SCALE,
+                      SCALE, SCALE, on ? fg : bg);
+        }
+    }
+}
+
+static void draw_char(char c, uint64_t cx, uint64_t cy) {
+    draw_char_in(c, cx, cy, FOREGROUND, BACKGROUND);
+    text_line(top + cy)[cx] = (uint8_t)c;
+}
+
+/* Draw one kept cell at screen position (cx, cy). */
+static void draw_cell(uint16_t cell, uint64_t cx, uint64_t cy) {
+    char c = (cell & 0xFF) ? (char)(cell & 0xFF) : ' ';
+    if (cell & INVERTED) draw_char_in(c, cx, cy, BACKGROUND, FOREGROUND);
+    else draw_char_in(c, cx, cy, FOREGROUND, BACKGROUND);
+}
+
+/* Swap the two colours in the cell at (cx, cy). Doing it twice puts the
+   cell back exactly, so the cursor never needs to know which character
+   is under it. */
+static void invert_cell(uint64_t cx, uint64_t cy) {
+    for (uint64_t y = cy * CHAR_H; y < (cy + 1) * CHAR_H; y++) {
+        uint32_t *line = pixel_row(y);
+        for (uint64_t x = cx * CHAR_W; x < (cx + 1) * CHAR_W; x++) {
+            line[x] = line[x] == FOREGROUND ? BACKGROUND : FOREGROUND;
+        }
+    }
+}
+
+static void hide_cursor(void) {
+    if (cursor_drawn) invert_cell(cursor_x, cursor_y);
+    cursor_drawn = false;
+}
+
+static void draw_cursor(void) {
+    if (cursor_wanted && !cursor_drawn && looking_back == 0) {
+        invert_cell(cursor_x, cursor_y);
+        cursor_drawn = true;
+    }
+}
+
+/* Move every line of text up by one and clear the bottom line. The top
+   line is not lost: it stays in text[] until SCROLLBACK lines later. */
+static void scroll(void) {
+    uint64_t line_bytes = CHAR_H * screen->pitch;
+    memmove(pixel_row(0), pixel_row(CHAR_H), (rows - 1) * line_bytes);
+    fill_rect(0, (rows - 1) * CHAR_H, columns * CHAR_W, CHAR_H, BACKGROUND);
+    top++;
+    memset(text_line(top + rows - 1), 0, sizeof(text[0]));
+}
+
+/* Redraw the whole screen from text[], looking_back lines up. */
+static void redraw_screen(void) {
+    for (uint64_t y = 0; y < rows; y++) {
+        uint16_t *line = text_line(top - looking_back + y);
+        for (uint64_t x = 0; x < columns; x++) draw_cell(line[x], x, y);
+    }
+    if (looking_back) {
+        /* Say so on the bottom row, in inverted colours. */
+        char note[64] = " Scrolled back ";
+        char number[24];
+        uint64_t n = looking_back, i = 0;
+        do { number[i++] = '0' + n % 10; n /= 10; } while (n);
+        size_t at = strlen(note);
+        while (i) note[at++] = number[--i];
+        const char *rest = " lines: Page Down to return ";
+        memcpy(note + at, rest, strlen(rest) + 1);
+        size_t note_length = strlen(note);
+        for (uint64_t x = 0; x < columns; x++) {     /* the whole row, padded */
+            draw_char_in(x < note_length ? note[x] : ' ', x, rows - 1, BACKGROUND, FOREGROUND);
+        }
+    }
+}
+
+/* Any new output goes to the live screen: stop looking back first. */
+static void back_to_live(void) {
+    if (looking_back == 0) return;
+    looking_back = 0;
+    redraw_screen();
+}
+
+static void new_line(void) {
+    cursor_x = 0;
+    if (cursor_y + 1 < rows) {
+        cursor_y++;
+    } else {
+        scroll();
+    }
+}
+
+void console_clear(void) {
+    if (!ready) return;
+    lock_acquire(&console_lock);
+    /* Push what is on the screen up into the scrollback, as terminals do,
+       and start a fresh, empty screen below it. */
+    looking_back = 0;
+    top += rows;
+    for (uint64_t y = 0; y < rows; y++) memset(text_line(top + y), 0, sizeof(text[0]));
+    fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
+    cursor_x = cursor_y = 0;
+    cursor_drawn = false;
+    draw_cursor();
+    lock_release(&console_lock);
+}
+
+void console_scroll_view(int64_t lines) {
+    if (!ready) return;
+    lock_acquire(&console_lock);
+    /* How far back can we go: every line kept above the screen. */
+    uint64_t kept = top < SCROLLBACK - rows ? top : SCROLLBACK - rows;
+    int64_t want = (int64_t)looking_back + lines;
+    if (want < 0) want = 0;
+    if ((uint64_t)want > kept) want = kept;
+    if ((uint64_t)want != looking_back) {
+        hide_cursor();
+        looking_back = want;
+        redraw_screen();
+        if (looking_back == 0) draw_cursor();   /* only on the live screen */
+    }
+    lock_release(&console_lock);
+}
+
+uint64_t console_columns(void) {
+    return ready ? columns : 80;
+}
+
+uint64_t console_rows(void) {
+    return ready ? rows : 25;
+}
+
+void console_show_cursor(bool show) {
+    if (!ready) return;
+    lock_acquire(&console_lock);
+    cursor_wanted = show;
+    if (show && looking_back == 0) draw_cursor();
+    else hide_cursor();
+    lock_release(&console_lock);
+}
+
+void console_draw_at(uint64_t column, uint64_t row, char c, bool inverted) {
+    if (!ready || column >= columns || row >= rows) return;
+    lock_acquire(&console_lock);
+    hide_cursor();
+    back_to_live();
+    uint16_t cell = (uint8_t)c | (inverted ? INVERTED : 0);
+    text_line(top + row)[column] = cell;
+    draw_cell(cell, column, row);
+    draw_cursor();
+    lock_release(&console_lock);
+}
+
+void console_move_cursor(uint64_t column, uint64_t row) {
+    if (!ready || column >= columns || row >= rows) return;
+    lock_acquire(&console_lock);
+    hide_cursor();
+    back_to_live();
+    cursor_x = column;
+    cursor_y = row;
+    draw_cursor();
+    lock_release(&console_lock);
+}
+
+void console_init(struct limine_framebuffer *fb) {
+    /* We only know how to draw 32-bit pixels. */
+    if (fb->bpp != 32) return;
+    screen = fb;
+    columns = fb->width / CHAR_W;
+    rows = fb->height / CHAR_H;
+    if (columns > MAX_COLUMNS) columns = MAX_COLUMNS;   /* text[] is this wide */
+    ready = true;
+    console_clear();
+}
+
+static void put(char c) {
+    switch (c) {
+    case '\n':
+        new_line();
+        return;
+    case '\r':
+        cursor_x = 0;
+        return;
+    case '\b':                       /* move back one character */
+        if (cursor_x > 0) cursor_x--;
+        return;
+    case '\t':
+        do put(' '); while (cursor_x % 4 != 0);
+        return;
+    }
+    draw_char(c, cursor_x, cursor_y);
+    if (++cursor_x == columns) new_line();
+}
+
+void console_putc(char c) {
+    if (!ready) return;
+    lock_acquire(&console_lock);
+    hide_cursor();                   /* never draw over (or scroll) the cursor */
+    back_to_live();
+    put(c);
+    draw_cursor();
+    lock_release(&console_lock);
+}
+```
+
+<ExampleFile path="step-41/src/console.c" />
+
+<CodeInfo>
+<What>
+- **`text[SCROLLBACK][MAX_COLUMNS]`** keeps one 16-bit cell per character: the character in the low byte, and `INVERTED` for cells the editor drew with swapped colours. Line `n` lives in `text[n % SCROLLBACK]`, so the oldest line is overwritten when the ring is full.
+- **`top`** is the line number shown in screen row 0. `scroll()` adds one to it and clears the new bottom line.
+- **`draw_char`** writes the character into `text[]` as well as onto the screen. `console_draw_at` does the same for the editor.
+- **`looking_back`** is how many lines the view is scrolled back. `redraw_screen()` draws rows `top - looking_back` onwards from `text[]`, and a note on the bottom row says how far back you are.
+- **`console_scroll_view(lines)`** moves the view, never further back than the kept lines and never past the live screen.
+- **`back_to_live()`** returns to the live screen before any new output, so nothing is ever printed into the past.
+- **`console_clear`** pushes the screen up into the scrollback, as terminals do, instead of throwing it away.
+- **`console_lock`** guards every change. `kprintf` holds `print_lock`, but the line editor and the editor draw directly, and now they can run on another CPU at the same time as a background program prints.
+</What>
+<Why>
+**Why keep text and not pixels?** A screen of pixels is about 4 MB; a screen of text cells is 16 KB. The 1,000 kept lines cost 320 KB, and redrawing them is fast enough to do on every key.
+</Why>
+</CodeInfo>
+
+Declare the new function in `console.h`, before `console_show_cursor`:
+
+```c title="src/console.h"
+/* Look back through earlier output: move the view `lines` further back
+   (negative: towards the live screen). New output jumps back to live. */
+void console_scroll_view(int64_t lines);
+```
+
+In `line.c`'s `line_read`, Page Up and Page Down scroll half a screen. Add this before the `'\t'` case:
+
+```c title="src/line.c (in line_read)"
+        } else if (key == KEY_PAGE_UP || key == KEY_PAGE_DOWN) {
+            /* Look back through earlier output, half a screen at a time.
+               The next key that changes the line returns to the live screen. */
+            int64_t half = console_rows() / 2;
+            console_scroll_view(key == KEY_PAGE_UP ? half : -half);
+            continue;
+```
+
+And `help` mentions it. In `shell.c`, after the line that starts `kprintf("Keys:`, add:
+
+```c title="src/shell.c (in the help command)"
+    kprintf("Page Up and Page Down scroll back through earlier output.\n");
+```
+
 ## Build and run
 
 Run `make run`:
@@ -1181,6 +1496,8 @@ The four prime counts ran **at the same time**, one per CPU, and each took 1.1 t
 </Checkpoint>
 
 <Callout type="tip" title="Try it">
+Type `help`, then press **Page Up**: the start of the list comes back, with "Scrolled back 25 lines" on the bottom row. Page Down (or any key that changes the line) returns to the live screen.
+
 Run `start spin` four times: all four CPUs show `running spin` and the shell still answers, because every CPU switches threads every 50 ms. Then `kill` them all.
 </Callout>
 
@@ -1194,10 +1511,11 @@ Run `start spin` four times: all four CPUs show `running spin` and the shell sti
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-- **Per-CPU run queues** with load balancing, so CPUs do not all wait on one lock, and threads stay on the CPU whose caches hold their data (**cache affinity**).
-- **TLB shootdowns**: when a mapping is removed or changed, other CPUs may still have the old one cached in their TLB. The kernel sends them an IPI asking them to `invlpg` it. Our kernel never removes a kernel mapping, and a program's address space runs on one CPU at a time and is only freed after it ends, so it needs none yet.
-- **Interrupt routing** through the I/O APIC, so devices can interrupt any CPU, not only the BSP.
-- **Sleeping locks** (mutexes), which put a waiting thread to sleep instead of spinning, for things held a long time such as a disk read.
+The next four steps add what real SMP kernels have and ours still lacks:
+- **Per-CPU run queues** with load balancing and cache affinity ([step 42](/build/share-work-between-cpus)).
+- **Sleeping locks** (mutexes) for things held a long time, such as a disk read ([step 43](/build/sleep-while-waiting-for-a-lock)).
+- **Interrupt routing** through the I/O APIC, so devices can interrupt any CPU ([step 44](/build/route-interrupts-with-the-io-apic)).
+- **TLB shootdowns**, so memory can be unmapped safely while other CPUs may still cache it ([step 45](/build/shoot-down-stale-tlb-entries)).
 </Callout>
 
 ## What have we learned?
@@ -1208,6 +1526,8 @@ Run `start spin` four times: all four CPUs show `running spin` and the shell sti
 - Each CPU has its own current thread, idle thread and time slice. Each CPU's own timer ends its time slices.
 - New SMP bugs have SMP fixes: a pending wake-up for lost wake-ups, paused threads for half-built threads, a pending kill for threads running elsewhere, and ids instead of pointers that may already be freed.
 - An IPI lets one CPU hand work to another that is idle.
+- A scrollback buffer keeps the console's text, so Page Up and Page Down can show output that scrolled away.
 
-This is the end of the guide so far. Your kernel boots on all the CPUs of a PC, runs programs in their own address spaces on all of them at once, and keeps a real ext2 disk. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.
 </Summary>
+
+**Next:** [Step 42: Give each CPU its own run queue](/build/share-work-between-cpus) removes the one scheduler lock that every CPU waits for.

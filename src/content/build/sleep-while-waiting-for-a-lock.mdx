@@ -1,0 +1,644 @@
+---
+title: "Step 43: Sleep while waiting for a lock"
+description: "Add a mutex, a lock whose waiters sleep instead of spinning, and use it for the file system. Waiting threads free their CPU, interrupts stay on during disk reads, and the lock is handed to waiters in turn."
+type: guide
+difficulty: advanced
+category: smp
+order: 43
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - share-work-between-cpus
+related:
+  - processes-and-threads
+  - scheduling
+  - multiprocessing
+sources:
+  - title: "Operating Systems: Three Easy Pieces – Locks (spinning versus sleeping, queues)"
+    url: https://pages.cs.wisc.edu/~remzi/OSTEP/threads-locks.pdf
+  - title: Linux kernel documentation – Generic Mutex Subsystem
+    url: https://docs.kernel.org/locking/mutex-design.html
+---
+
+<LearningObjectives title="In this step you will">
+- See why a spinlock is the wrong lock for something held for milliseconds, such as a disk read.
+- Build a **mutex**: a lock whose waiters go to sleep and free their CPU.
+- Hand the mutex straight to the thread that has waited longest, so no waiter is starved.
+- Use it for the file system, and watch four threads share it fairly.
+- Keep `kill` and Ctrl+C safe for a thread that holds, or waits for, a mutex.
+</LearningObjectives>
+
+## Spinning versus sleeping
+
+Since step 24, every file operation takes `fs_lock`, a **spinlock**. While one thread reads a file, a second thread that wants the file system spins: it burns its whole CPU checking the lock, with interrupts off. A disk read through ATA PIO takes milliseconds. That is millions of wasted instructions per wait, a CPU that cannot even take its timer interrupt, and a thread holding the lock that cannot be preempted either.
+
+A **mutex** (from "mutual exclusion") is a lock for waits like that. Only one thread at a time can hold it, like a spinlock, but:
+
+| | Spinlock | Mutex |
+| --- | --- | --- |
+| A waiter... | spins on its CPU | **sleeps**: its CPU runs other threads |
+| Interrupts while held | off | **on**: the holder can be preempted |
+| Good for | short critical sections, a few hundred instructions | long ones: disk I/O, anything that may sleep |
+| In an interrupt handler | yes | **no**: a handler cannot sleep |
+
+A mutex is built from the pieces we already have: a small spinlock (`guard`) that protects the mutex's own fields for a moment, a list of waiting threads, and `thread_block` / `thread_unblock` to sleep and wake.
+
+## Handing it over
+
+The obvious unlock is "mark it free and wake a waiter". That has a flaw called **barging**. The woken thread takes a while to get a CPU. Meanwhile the thread that just unlocked runs on, loops round, and locks the mutex again before the woken thread gets there. The woken thread finds it held and goes back to sleep. We tried that first, and one of the four `readers` finished in 0.21 s while another took 1.16 s.
+
+Our `mutex_unlock` instead **hands** the mutex to the first waiter: it makes that thread the owner before waking it. The mutex never becomes free in between, so nobody can barge in, and waiters get it in the order they arrived (first in, first out). Linux's mutex has a similar handoff for waiters that have been passed over too long.
+
+<Diagram
+  caption="mutex_unlock hands the mutex straight to the first waiter, so the unlocking thread cannot take it back first."
+  chart={`sequenceDiagram
+    participant A as Thread A (holds it)
+    participant M as mutex
+    participant B as Thread B
+    B->>M: mutex_lock: held, join the line, sleep
+    A->>M: mutex_unlock: owner = B, wake B
+    A->>M: mutex_lock again: held (by B), join the line, sleep
+    B->>M: wakes up as the owner`}
+/>
+
+<LearnMore slugs={['processes-and-threads', 'scheduling']} />
+
+## The mutex: src/mutex.h
+
+Create `src/mutex.h`:
+
+```c title="src/mutex.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "lock.h"
+
+struct thread;
+
+/* A sleeping lock (step 43). Like a spinlock, only one thread at a time
+   can hold it. Unlike a spinlock, a thread that has to wait goes to sleep
+   (blocks), so its CPU runs something else, and interrupts stay on while
+   the mutex is held. Use it for things held a long time, such as a disk
+   read. Never use it in an interrupt handler: those cannot sleep. */
+struct mutex {
+    struct lock guard;          /* a spinlock that guards the fields below, briefly */
+    bool held;
+    struct thread *owner;
+    struct thread *first_waiter, *last_waiter;   /* sleeping until it is free */
+    uint64_t taken;             /* statistics, for the locks command */
+    uint64_t waited;
+};
+
+void mutex_lock(struct mutex *m);
+void mutex_unlock(struct mutex *m);
+```
+
+<CodeInfo>
+<What>
+- **`guard`** is an ordinary spinlock, held only while the mutex's own fields change: a few instructions, never across a sleep.
+- **`held`** and **`owner`**: whether it is taken, and by which thread.
+- **`first_waiter` / `last_waiter`**: the line of sleeping threads, linked through each thread's `wait_next`.
+- **`taken` / `waited`**: counts for the `locks` command.
+</What>
+</CodeInfo>
+
+## Locking and unlocking: src/mutex.c
+
+Create `src/mutex.c`:
+
+```c title="src/mutex.c"
+#include "mutex.h"
+#include "thread.h"
+
+void mutex_lock(struct mutex *m) {
+    struct thread *me = thread_current();
+    lock_acquire(&m->guard);
+    m->taken++;
+    if (!m->held) {
+        m->held = true;                 /* free: it is ours at once */
+        m->owner = me;
+    } else {
+        /* Join the back of the line of waiters, and sleep until
+           mutex_unlock hands the mutex to us. The guard must be let go
+           while we sleep: mutex_unlock needs it. If the wake-up comes
+           before we block, thread_block returns at once (step 41), and
+           the loop checks again. */
+        m->waited++;
+        me->wait_next = NULL;
+        if (m->last_waiter) m->last_waiter->wait_next = me;
+        else m->first_waiter = me;
+        m->last_waiter = me;
+        me->waiting_for_mutex = true;
+        while (m->owner != me) {
+            lock_release(&m->guard);
+            thread_block();
+            lock_acquire(&m->guard);
+        }
+        me->waiting_for_mutex = false;
+    }
+    me->mutexes_held++;
+    lock_release(&m->guard);
+}
+
+void mutex_unlock(struct mutex *m) {
+    struct thread *me = thread_current();
+    lock_acquire(&m->guard);
+    me->mutexes_held--;
+    struct thread *next = m->first_waiter;
+    if (next) {
+        /* Hand it straight to the thread that has waited longest: it stays
+           held, so we cannot take it back before that thread wakes up. */
+        m->first_waiter = next->wait_next;
+        if (m->first_waiter == NULL) m->last_waiter = NULL;
+        m->owner = next;
+        thread_unblock(next);
+    } else {
+        m->held = false;
+        m->owner = NULL;
+    }
+    lock_release(&m->guard);
+}
+```
+
+<CodeInfo>
+<What>
+- **`mutex_lock`**: if the mutex is free, take it. Otherwise join the back of the line, mark ourselves `waiting_for_mutex`, and sleep in a loop until `owner` is us. The guard is released before `thread_block` and taken again after.
+- **`mutex_unlock`**: if anyone waits, make the first waiter the owner and wake it; otherwise mark the mutex free.
+- **`mutexes_held`** counts the mutexes each thread holds, so `kill` knows when it is safe to end it.
+</What>
+<Why>
+**Why a loop around `thread_block`?** `thread_block` can return early: if `mutex_unlock` on another CPU called `thread_unblock` between our `lock_release(&m->guard)` and our `thread_block`, the wake-up is remembered (step 41's `wakeup_pending`) and `thread_block` returns at once. It can also return for a wake-up meant for something else. So we always check the condition we were waiting for, `owner == me`, again.
+</Why>
+</CodeInfo>
+
+## Threads that hold mutexes: src/thread.h and src/thread.c
+
+In `struct thread`, after `kill_pending`, add:
+
+```c title="src/thread.h (in struct thread)"
+    int mutexes_held;           /* sleeping locks it holds now (step 43) */
+    bool waiting_for_mutex;     /* asleep in mutex_lock (step 43) */
+    struct thread *wait_next;   /* the next waiter for the same mutex (step 43) */
+```
+
+`kill` must not end a thread that holds a mutex: nobody could ever unlock it again, and every thread that touches files would wait forever. A thread that is in a mutex's line of waiters must not vanish either, or the line would point at a freed thread. So `thread_kill` marks such a thread `kill_pending`, and it ends itself at an interrupt once it holds no mutex. In `thread.c`, the end of `thread_preempt` becomes:
+
+```c title="src/thread.c (in thread_preempt)"
+    /* Killed while it could not stop (step 43): end it now, unless it
+       holds a mutex, which nobody could ever unlock again. */
+    if (c->current->kill_pending && c->current->mutexes_held == 0) thread_exit();
+    if (c->need_switch) thread_yield();
+}
+```
+
+And `thread_kill` becomes:
+
+```c title="src/thread.c"
+bool thread_kill(int id) {
+    lock_acquire(&threads_lock);
+    bool killed = false;
+    struct thread *t = first;
+    do {
+        /* Only user programs, and not one inside a keyboard read (step 41). */
+        if (t->id == id && t->address_space != 0 && !t->reading_keyboard) {
+            struct run_queue *q = lock_home(t);
+            if (t->state == THREAD_RUNNING || t->mutexes_held > 0 || t->waiting_for_mutex) {
+                /* Running on another CPU, holding a mutex (step 43), or in
+                   a mutex's line of waiters: it cannot just vanish. It
+                   ends itself at an interrupt once it holds no mutex. */
+                t->kill_pending = true;
+                killed = true;
+            } else if (t->state != THREAD_DEAD) {
+                if (t->state == THREAD_READY) queue_remove(q, t);
+                t->state = THREAD_DEAD;          /* the idle thread frees it */
+                killed = true;
+            }
+            lock_release(&q->lock);
+            break;
+        }
+        t = t->next;
+    } while (t != first);
+    lock_release(&threads_lock);
+    return killed;
+}
+```
+
+## The file system lock: src/vfs.c
+
+Replace `vfs.c`. `fs_lock` becomes a `struct mutex`, every `lock_acquire(&fs_lock)` becomes `mutex_lock(&fs_lock)`, every `lock_release(&fs_lock)` becomes `mutex_unlock(&fs_lock)`, and `vfs_lock_stats` is new at the end:
+
+```c title="src/vfs.c"
+#include "vfs.h"
+#include "heap.h"
+#include "mutex.h"
+#include "path.h"
+#include "print.h"
+#include "string.h"
+
+#define MAX_MOUNTS 4
+#define MOUNT_PATH_MAX 32
+
+struct mount {
+    char path[MOUNT_PATH_MAX];      /* "/" or "/fat": no '/' at the end */
+    size_t length;
+    const struct vfs_ops *ops;
+};
+
+static struct mount mounts[MAX_MOUNTS];
+static int mount_count;
+
+/* One file system operation at a time: the drivers keep shared buffers,
+   and the shell and user programs can both use files. A disk read can
+   take milliseconds, so this is a mutex (step 43): threads that wait for
+   it sleep, and interrupts stay on while it is held. */
+static struct mutex fs_lock;
+
+bool vfs_mount(const char *path, const struct vfs_ops *ops) {
+    size_t length = strlen(path);
+    if (mount_count == MAX_MOUNTS || path[0] != '/' || length >= MOUNT_PATH_MAX) return false;
+    struct mount *m = &mounts[mount_count++];
+    memcpy(m->path, path, length + 1);
+    m->length = length;
+    m->ops = ops;
+    return true;
+}
+
+void vfs_list_mounts(void) {
+    for (int i = 0; i < mount_count; i++) {
+        kprintf("  %s  (%s)\n", mounts[i].path, mounts[i].ops->type);
+    }
+}
+
+/* Which mount does `path` (starting with '/') belong to? The longest
+   match wins, so "/fat/x" goes to "/fat", not to "/". */
+static struct mount *mount_for(const char *path) {
+    struct mount *best = NULL;
+    for (int i = 0; i < mount_count; i++) {
+        struct mount *m = &mounts[i];
+        bool match;
+        if (m->length == 1) {
+            match = true;                               /* "/" holds everything */
+        } else {
+            match = strncmp(path, m->path, m->length) == 0 &&
+                    (path[m->length] == '\0' || path[m->length] == '/');
+        }
+        if (match && (best == NULL || m->length > best->length)) best = m;
+    }
+    return best;
+}
+
+/* Walk `path` one name at a time from the root of its mount. When a name
+   is a symbolic link, put the link's text in its place and start again,
+   unless it is the last name and `follow_last` is false. */
+static bool find_unlocked(const char *path, struct vfs_node *out, bool follow_last) {
+    char full[PATH_MAX];
+    /* "docs/x" means "/docs/x"; this also takes out "." and "..". */
+    if (!path_resolve("/", path, full)) return false;
+
+    int hops = 0;
+restart:;
+    struct mount *m = mount_for(full);
+    if (m == NULL) return false;
+    m->ops->root(out);
+
+    const char *p = full + (m->length == 1 ? 0 : m->length);
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *name = p;
+        size_t name_length = 0;
+        while (p[name_length] != '\0' && p[name_length] != '/') name_length++;
+        if (!out->is_directory) return false;       /* "hello.txt/x" makes no sense */
+        struct vfs_node next;
+        if (!out->ops->lookup(out, name, name_length, &next)) return false;
+        p += name_length;
+
+        const char *rest = p;
+        while (*rest == '/') rest++;
+        bool last = *rest == '\0';
+        if (vfs_is_link(&next) && (!last || follow_last)) {
+            if (++hops > VFS_MAX_LINK_HOPS) return false;   /* a loop */
+            /* new path = the directory we are in + the link's text + the rest.
+               path_resolve keeps an absolute target as it is, and joins a
+               relative one onto the directory. */
+            char target[PATH_MAX], joined[PATH_MAX * 2], dir[PATH_MAX];
+            if (next.size == 0 || next.size >= sizeof(target) ||
+                next.ops->read(&next, 0, target, next.size) != (int64_t)next.size) return false;
+            target[next.size] = '\0';
+            size_t dir_length = name - full;            /* "/home/" for "/home/link" */
+            memcpy(dir, full, dir_length);
+            dir[dir_length] = '\0';
+            size_t target_length = next.size, rest_length = strlen(p);
+            memcpy(joined, target, target_length);
+            memcpy(joined + target_length, p, rest_length + 1);   /* p starts with '/' or is "" */
+            if (!path_resolve(dir_length ? dir : "/", joined, full)) return false;
+            goto restart;
+        }
+        *out = next;
+    }
+    return true;
+}
+
+bool vfs_find(const char *path, struct vfs_node *out) {
+    mutex_lock(&fs_lock);
+    bool found = find_unlocked(path, out, true);
+    mutex_unlock(&fs_lock);
+    return found;
+}
+
+bool vfs_find_link(const char *path, struct vfs_node *out) {
+    mutex_lock(&fs_lock);
+    bool found = find_unlocked(path, out, false);
+    mutex_unlock(&fs_lock);
+    return found;
+}
+
+bool vfs_list(const char *path, vfs_visit visit, void *context) {
+    mutex_lock(&fs_lock);
+    struct vfs_node dir;
+    bool ok = find_unlocked(path, &dir, true) && dir.is_directory;
+    if (ok) dir.ops->list(&dir, visit, context);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uint64_t length) {
+    if (file->is_directory) return -1;
+    if (offset >= file->size) return 0;                   /* past the end */
+    if (length > file->size - offset) length = file->size - offset;
+    mutex_lock(&fs_lock);
+    int64_t result = file->ops->read(file, offset, buffer, length);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+uint8_t *vfs_read_file(const struct vfs_node *file) {
+    uint8_t *data = kmalloc(file->size + 1);
+    if (data == NULL) return NULL;
+    if (vfs_read(file, 0, data, file->size) != (int64_t)file->size) {
+        kfree(data);
+        return NULL;
+    }
+    data[file->size] = '\0';                              /* handy for text files */
+    return data;
+}
+
+/* Split "/docs/notes.txt" into the directory "/docs" (copied into `parent`)
+   and the name "notes.txt" (returned, pointing into `path`). */
+static const char *split_path(const char *path, char *parent, size_t parent_size) {
+    size_t length = strlen(path);
+    while (length > 1 && path[length - 1] == '/') length--;      /* "dir/" -> "dir" */
+    size_t slash = length;
+    while (slash > 0 && path[slash - 1] != '/') slash--;
+    if (slash >= parent_size) return NULL;
+    memcpy(parent, path, slash);
+    parent[slash] = '\0';
+    return path + slash;
+}
+
+/* The name part ends at a '/' or at the end. */
+static size_t name_length(const char *name) {
+    size_t n = 0;
+    while (name[n] != '\0' && name[n] != '/') n++;
+    return n;
+}
+
+bool vfs_create(const char *path, bool directory, struct vfs_node *out) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+
+    mutex_lock(&fs_lock);
+    struct vfs_node parent, existing;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->create != NULL &&
+              !parent.ops->lookup(&parent, name, length, &existing) &&
+              parent.ops->create(&parent, name, length, directory, out);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length) {
+    if (file->is_directory || file->ops->write == NULL) return -1;
+    mutex_lock(&fs_lock);
+    int64_t result = file->ops->write(file, offset, buffer, length);
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+bool vfs_truncate(struct vfs_node *file) {
+    if (file->is_directory || file->ops->truncate == NULL) return false;
+    mutex_lock(&fs_lock);
+    bool ok = file->ops->truncate(file);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+bool vfs_remove(const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0) return false;                     /* "/" cannot be removed */
+
+    mutex_lock(&fs_lock);
+    struct vfs_node parent, target;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->remove != NULL &&
+              parent.ops->lookup(&parent, name, length, &target);
+    /* A mount point, such as /fat, is not a file that can be deleted. */
+    for (int i = 0; ok && i < mount_count; i++) {
+        if (strncmp(mounts[i].path, path, mounts[i].length) == 0 &&
+            path[mounts[i].length] == '\0' && mounts[i].length > 1) ok = false;
+    }
+    if (ok) ok = parent.ops->remove(&parent, name, length);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+bool vfs_rename(const char *from, const char *to) {
+    char from_parent[256], to_parent[256];
+    const char *from_name = split_path(from, from_parent, sizeof(from_parent));
+    const char *to_name = split_path(to, to_parent, sizeof(to_parent));
+    if (from_name == NULL || to_name == NULL) return false;
+    size_t from_length = name_length(from_name), to_length = name_length(to_name);
+    if (from_length == 0 || to_length == 0 || to_length >= VFS_NAME_MAX) return false;
+
+    /* A directory cannot move inside itself: "mv /a /a/b" would cut it off. */
+    size_t n = strlen(from);
+    if (strncmp(to, from, n) == 0 && to[n] == '/') return false;
+
+    mutex_lock(&fs_lock);
+    struct vfs_node source_dir, target_dir, existing;
+    bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
+              find_unlocked(from_parent, &source_dir, true) &&
+              find_unlocked(to_parent, &target_dir, true) && target_dir.is_directory &&
+              source_dir.ops->rename != NULL &&
+              source_dir.ops->lookup(&source_dir, from_name, from_length, &existing) &&
+              !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
+              source_dir.ops->rename(&source_dir, from_name, from_length,
+                                     &target_dir, to_name, to_length);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+bool vfs_symlink(const char *target, const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name), target_length = strlen(target);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+    if (target_length == 0 || target_length >= PATH_MAX) return false;
+
+    mutex_lock(&fs_lock);
+    struct vfs_node parent, existing, made;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->symlink != NULL &&
+              !parent.ops->lookup(&parent, name, length, &existing) &&
+              parent.ops->symlink(&parent, name, length, target, &made);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+bool vfs_link(const char *existing, const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+
+    mutex_lock(&fs_lock);
+    struct vfs_node file, parent, taken;
+    bool ok = find_unlocked(existing, &file, true) && !file.is_directory &&
+              find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              file.ops == parent.ops &&                  /* one file system */
+              parent.ops->link != NULL &&
+              !parent.ops->lookup(&parent, name, length, &taken) &&
+              parent.ops->link(&parent, name, length, &file);
+    mutex_unlock(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_readlink(const char *path, char *buffer, size_t size) {
+    mutex_lock(&fs_lock);
+    struct vfs_node link;
+    int64_t result = -1;
+    if (find_unlocked(path, &link, false) && vfs_is_link(&link) && link.size < size) {
+        result = link.ops->read(&link, 0, buffer, link.size);
+        if (result >= 0) buffer[result] = '\0';
+    }
+    mutex_unlock(&fs_lock);
+    return result;
+}
+
+void vfs_lock_stats(uint64_t *taken, uint64_t *waited) {
+    *taken = fs_lock.taken;
+    *waited = fs_lock.waited;
+}
+```
+
+<ExampleFile path="step-43/src/vfs.c" />
+
+In `vfs.h`, add at the end:
+
+```c title="src/vfs.h"
+/* How often the file system mutex was taken, and how often a thread had
+   to sleep waiting for it (step 43). */
+void vfs_lock_stats(uint64_t *taken, uint64_t *waited);
+```
+
+<Callout type="warning" title="Interrupts are now on during disk reads">
+With a spinlock, nothing could interrupt a disk read. Now the timer can preempt a thread in the middle of one, and another thread can run. That is fine for the file system, because the mutex still lets only one thread in. But the ATA driver must never be called **without** the mutex, and nothing that holds a spinlock may call into the file system: it would sleep with interrupts off.
+</Callout>
+
+## Something to measure: src/cmd_system.c
+
+Add two commands before `cmd_reboot`:
+
+```c title="src/cmd_system.c"
+/* The mutex demo (step 43): four threads read the same file from the
+   disk over and over, so they keep wanting the file system at once. */
+#define READER_ROUNDS 100
+static void reader(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    for (int i = 0; i < READER_ROUNDS; i++) {
+        struct vfs_node file;
+        if (!vfs_find("/bin/cat", &file)) return;
+        kfree(vfs_read_file(&file));
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("[reader] thread %d read /bin/cat %d times in %lu.%02lu s\n",
+            thread_current()->id, READER_ROUNDS, took / 100, took % 100);
+}
+
+static void cmd_readers(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int i = 0; i < 4; i++) thread_create("reader", reader, NULL);
+}
+
+static void cmd_locks(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t taken, waited;
+    vfs_lock_stats(&taken, &waited);
+    kprintf("  file system mutex: taken %lu times, %lu of them had to sleep and wait\n",
+            taken, waited);
+}
+```
+
+And their rows in the table, after `cpus`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "readers", "readers",          "four threads read a file at once",         NEEDS_FILES,   cmd_readers },
+    { "locks",  "locks",             "how busy the file system mutex is",        NEEDS_NOTHING, cmd_locks },
+```
+
+<CodeInfo>
+<What>
+- **`reader`** reads `/bin/cat` from the disk 100 times, then says how long it took.
+- **`readers`** starts four of them, which all want the file system at once.
+- **`locks`** shows how many times the mutex was taken, and how many of those had to sleep.
+</What>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> locks
+  file system mutex: taken 1 times, 0 of them had to sleep and wait
+root:/home> readers
+[reader] thread 4 read /bin/cat 100 times in 1.63 s
+[reader] thread 1 read /bin/cat 100 times in 1.63 s
+[reader] thread 3 read /bin/cat 100 times in 1.63 s
+[reader] thread 2 read /bin/cat 100 times in 1.63 s
+root:/home> locks
+  file system mutex: taken 801 times, 799 of them had to sleep and wait
+root:/home> run cat /home/welcome.txt
+This is your home directory. cd with no argument brings you here.
+```
+
+Almost every one of the 800 reads had to wait for the mutex, yet all four readers finished together: the handoff serves them in turn. While they waited they slept, so their CPUs were free (try `cpus` during `readers`).
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The kernel freezes in `mutex_lock`**: the guard was not released before `thread_block`. A thread must never sleep while holding a spinlock.
+- **One reader finishes long before the others**: `mutex_unlock` marks the mutex free and wakes a waiter, instead of making the waiter the owner. That lets the unlocking thread barge back in.
+- **A hang after Ctrl+C on a program that reads a file**: the program was ended while it held the mutex. Check `mutexes_held` in `thread_preempt` and `thread_kill`.
+- **"Kernel panic" in the ATA driver after this step**: some code calls the driver without holding `fs_lock`. Every disk access must go through the VFS.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A spinlock suits short waits. For long ones, such as disk I/O, a mutex puts waiters to sleep and keeps interrupts on.
+- A mutex is a small spinlock, a line of waiters, and block and unblock.
+- Handing the mutex straight to the first waiter stops barging and serves waiters in order.
+- A thread that holds a mutex, or waits for one, must not simply vanish when it is killed.
+</Summary>
+
+**Next:** [Step 44: Route interrupts with the I/O APIC](/build/route-interrupts-with-the-io-apic) lets devices interrupt any CPU.

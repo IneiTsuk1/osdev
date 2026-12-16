@@ -1,0 +1,791 @@
+---
+title: "Step 46: Stop the kernel using user memory"
+description: "Start protecting the kernel from its own bugs. Turn on SMEP and SMAP, copy user memory only through copy_from_user and copy_to_user, and watch two deliberately buggy system calls get caught."
+type: guide
+difficulty: advanced
+category: security
+order: 46
+estimatedTime: 75
+architecture: x86-64
+prerequisites:
+  - shoot-down-stale-tlb-entries
+related:
+  - security
+  - user-mode-and-system-calls
+  - x86-64-registers
+  - x86-64-paging
+sources:
+  - title: OSDev Wiki – Supervisor Memory Protection
+    url: https://wiki.osdev.org/Supervisor_Memory_Protection
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A – 4.6 Access Rights (SMEP and SMAP)
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: Linux kernel source – arch/x86/include/asm/smap.h (stac and clac)
+    url: https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/smap.h
+---
+
+<LearningObjectives title="In this step you will">
+- See how a kernel bug that follows a pointer into user memory becomes an attack.
+- Turn on **SMEP**, which stops the kernel running code from user pages.
+- Turn on **SMAP**, which stops the kernel reading or writing user pages, except inside a short `stac` ... `clac` window.
+- Route every user memory access in the system calls through `copy_from_user` and `copy_to_user`.
+- Close the SMAP window on every interrupt, because a program can open it itself.
+- End the program, not the kernel, when SMEP or SMAP catches a bug, and test it with an `exploit` program.
+</LearningObjectives>
+
+## Advanced 2: protect the kernel
+
+So far the kernel trusted itself completely. Real kernels have bugs, and attackers look for ones they can steer. This part adds four defences that real kernels use, each with a demo that shows what it stops:
+
+| Step | Defence | It stops |
+| --- | --- | --- |
+| 46 | SMEP and SMAP | the kernel running or reading a program's memory by mistake |
+| 47 | Guard pages | a kernel stack overflow from quietly overwriting other memory |
+| 48 | Stack canaries | a buffer overflow from reaching a function's return address |
+| 49 | ASLR | an attack from knowing where a program's stack is |
+
+None of them fixes a bug. Each one turns a bug that an attacker could **use** into a bug that just **crashes**, loudly.
+
+<LearnMore slugs={['security', 'user-mode-and-system-calls']} />
+
+## The bug SMEP and SMAP stop
+
+The kernel and the running program share one address space: the program in the lower half, the kernel in the upper half. Kernel code in ring 0 can read, write and run anything, user pages included. That makes a whole class of kernel bugs easy to exploit:
+
+- **A pointer the program controls.** Say a system call has a bug: it uses a pointer without checking it, or a kernel structure that the program can corrupt. The program points it at its own memory. Now the kernel reads data the attacker chose, believing it is kernel data.
+- **A function pointer the program controls.** Worse: if the kernel can be made to **call** such a pointer, it runs the attacker's code, which sits in a user page that the attacker wrote, **in ring 0**, with full control of the machine.
+
+Two CPU features close this door:
+
+| | CR4 bit | CPUID leaf 7, EBX bit | In ring 0, the CPU refuses to... |
+| --- | --- | --- | --- |
+| **SMEP** (Supervisor Mode Execution Prevention) | 20 | 7 | run code from a user page |
+| **SMAP** (Supervisor Mode Access Prevention) | 21 | 20 | read or write a user page, unless the **AC** flag is set |
+
+Either refusal is a page fault. The kernel still needs to reach user memory on purpose, to copy a system call's arguments. For that, SMAP has a switch: `stac` sets the AC flag (bit 18 of RFLAGS) and `clac` clears it. The kernel opens that window only inside two functions, `copy_from_user` and `copy_to_user`, and only for the copy. Everywhere else, a kernel access to user memory is a bug, and now it faults.
+
+## A trap: the program can set AC itself
+
+AC is an ordinary flag in RFLAGS. A program in ring 3 can set it with `popf`. An interrupt or `int 0x80` does **not** clear it on the way into the kernel. So a program could set AC and then make a system call, and SMAP would be switched off for the whole call. The fix is one instruction: run `clac` at the start of every interrupt. When the interrupt returns, `iretq` restores the interrupted code's own RFLAGS, AC included, so an interrupt that arrives in the middle of a `copy_from_user` does no harm either. Linux puts `clac` on every entry into the kernel for the same reason.
+
+## SMEP and SMAP: src/protect.h and src/protect.c
+
+Create `src/protect.h`:
+
+```c title="src/protect.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* SMEP and SMAP (step 46): two CPU features that stop the kernel from
+   using user memory by mistake.
+   SMEP (Supervisor Mode Execution Prevention): the CPU refuses to run
+   code from a user page while in ring 0.
+   SMAP (Supervisor Mode Access Prevention): the CPU refuses to read or
+   write a user page while in ring 0, unless the AC flag is set. */
+
+/* Does this CPU have them? Set by protect_init_cpu on the BSP. */
+extern bool smep_supported, smap_supported;
+
+/* Turn on what this CPU supports. Called on every CPU as it starts. */
+void protect_init_cpu(void);
+
+/* Switch both on or off on every CPU (for the demo). */
+void protect_set(bool on);
+
+/* Print whether each one is on. */
+void protect_status(void);
+
+/* Open and close a window in which the kernel may touch user memory:
+   stac sets the AC flag, clac clears it. Keep the window short, and
+   never block or sleep inside it. The instructions only exist on CPUs
+   with SMAP, so check first. */
+static inline void user_access_begin(void) {
+    if (smap_supported) __asm__ volatile ("stac" : : : "memory");
+}
+
+static inline void user_access_end(void) {
+    if (smap_supported) __asm__ volatile ("clac" : : : "memory");
+}
+```
+
+Create `src/protect.c`:
+
+```c title="src/protect.c"
+#include "protect.h"
+#include "smpcall.h"
+#include "print.h"
+
+#define CR4_SMEP (1ull << 20)
+#define CR4_SMAP (1ull << 21)
+
+bool smep_supported, smap_supported;
+
+static uint64_t read_cr4(void) {
+    uint64_t value;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(value));
+    return value;
+}
+
+static void write_cr4(uint64_t value) {
+    __asm__ volatile ("mov %0, %%cr4" : : "r"(value) : "memory");
+}
+
+/* CPUID leaf 7, subleaf 0: "structured extended features".
+   EBX bit 7 is SMEP, bit 20 is SMAP. */
+static void detect(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0), "c"(0));
+    if (eax < 7) return;                        /* no leaf 7 at all */
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+    smep_supported = ebx & (1u << 7);
+    smap_supported = ebx & (1u << 20);
+}
+
+/* Set or clear the two CR4 bits on the CPU running this. */
+static void set_on_this_cpu(void *on) {
+    uint64_t cr4 = read_cr4() & ~(CR4_SMEP | CR4_SMAP);
+    if (on) {
+        if (smep_supported) cr4 |= CR4_SMEP;
+        if (smap_supported) cr4 |= CR4_SMAP;
+    }
+    write_cr4(cr4);
+}
+
+void protect_init_cpu(void) {
+    static bool detected;
+    if (!detected) {                            /* the BSP comes first */
+        detect();
+        detected = true;
+    }
+    user_access_end();                          /* start with AC clear */
+    set_on_this_cpu((void *)1);
+}
+
+void protect_set(bool on) {
+    smp_call_others(set_on_this_cpu, on ? (void *)1 : NULL);
+    set_on_this_cpu(on ? (void *)1 : NULL);
+}
+
+void protect_status(void) {
+    uint64_t cr4 = read_cr4();
+    kprintf("SMEP: %s\n", !smep_supported ? "not supported by this CPU" :
+                          (cr4 & CR4_SMEP) ? "on" : "off");
+    kprintf("SMAP: %s\n", !smap_supported ? "not supported by this CPU" :
+                          (cr4 & CR4_SMAP) ? "on" : "off");
+}
+```
+
+<CodeInfo>
+<What>
+- **`detect`** checks that CPUID has leaf 7 at all, then reads leaf 7, subleaf 0: EBX bit 7 is SMEP and bit 20 is SMAP.
+- **`set_on_this_cpu`** sets or clears CR4 bits 20 and 21. CR4 is a per-CPU register, so every CPU must do this itself.
+- **`protect_init_cpu`** runs on the BSP at boot and on each AP as it starts. It clears AC first.
+- **`protect_set`** switches both on or off on every CPU, using `smp_call_others` from step 45. It is only for the demo: a real kernel never switches them off.
+- **`user_access_begin`** and **`user_access_end`** are `stac` and `clac`. Those instructions only exist on CPUs with SMAP, so on older CPUs they do nothing.
+</What>
+<Why>
+**Why keep the window short, and never sleep inside it?** While AC is set, SMAP is off for this CPU. A long window, or one that blocks and lets other code run, is a hole an attacker can aim for. A copy is just a `memcpy`.
+</Why>
+</CodeInfo>
+
+## Copying user memory safely: src/syscall.c
+
+Every place that touched user memory directly now goes through one of the copy functions. Data that a driver produces, such as a file read, goes into a kernel buffer first, and is then copied out. Replace `syscall.c`:
+
+```c title="src/syscall.c"
+#include <stdbool.h>
+#include "syscall.h"
+#include "thread.h"
+#include "timer.h"
+#include "vmm.h"
+#include "user.h"
+#include "vfs.h"
+#include "heap.h"
+#include "string.h"
+#include "print.h"
+#include "path.h"
+#include "line.h"
+#include "protect.h"
+
+#define WRITE_MAX 4096              /* the most one write may print      */
+#define IO_MAX    65536             /* the most one read or write may move */
+
+/* What a file descriptor stands for. */
+enum file_kind {
+    FILE_DISK,                      /* a file on a disk, from open      */
+    FILE_INPUT,                     /* standard input: a pipe or keys   */
+    FILE_OUTPUT,                    /* standard output                  */
+    FILE_ERRORS,                    /* standard error                   */
+};
+
+/* A file a program has opened. Its number is its slot in thread->files. */
+struct open_file {
+    enum file_kind kind;
+    struct vfs_node node;           /* FILE_DISK only                    */
+    uint64_t offset;                /* where the next read or write goes */
+    int mode;                       /* OPEN_READ, OPEN_WRITE or OPEN_APPEND */
+};
+
+bool syscall_open_standard(struct thread *t) {
+    static const enum file_kind kinds[3] = { FILE_INPUT, FILE_OUTPUT, FILE_ERRORS };
+    for (int fd = 0; fd < 3; fd++) {
+        struct open_file *f = kmalloc(sizeof(*f));
+        if (f == NULL) return false;             /* the reaper frees the others */
+        memset(f, 0, sizeof(*f));
+        f->kind = kinds[fd];
+        f->mode = fd == STDIN ? OPEN_READ : OPEN_WRITE;
+        t->files[fd] = f;
+    }
+    return true;
+}
+
+/* Is every byte from `address` to `address + length` user memory?
+   Never trust a pointer from a user program: it could point into the
+   kernel, or at nothing at all. With `writable`, the kernel is about to
+   write there, so the pages must be writable too. */
+static bool user_buffer_ok(uint64_t address, uint64_t length, bool writable) {
+    if (address + length < address) return false;            /* wraps around */
+    if (address + length > USER_SPACE_END) return false;     /* kernel half  */
+    for (uint64_t page = address & ~0xFFFull; page < address + length; page += 0x1000) {
+        if (!vmm_is_user_page(page, writable)) return false;
+    }
+    return true;
+}
+
+/* The only ways the kernel touches user memory (step 46). Each checks the
+   pointer, then opens the SMAP window just for the copy. Anywhere else, a
+   kernel bug that follows a user pointer faults at once. */
+static bool copy_from_user(void *to, uint64_t from, uint64_t length) {
+    if (!user_buffer_ok(from, length, false)) return false;
+    user_access_begin();
+    memcpy(to, (const void *)from, length);
+    user_access_end();
+    return true;
+}
+
+static bool copy_to_user(uint64_t to, const void *from, uint64_t length) {
+    if (!user_buffer_ok(to, length, true)) return false;
+    user_access_begin();
+    memcpy((void *)to, from, length);
+    user_access_end();
+    return true;
+}
+
+/* Copy a '\0'-terminated string from a program into `out`, checking each
+   page before touching it. False if it is not readable or too long. */
+static bool copy_string_from_user(char *out, uint64_t address, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        uint64_t at = address + i;
+        if ((i == 0 || (at & 0xFFF) == 0) && !user_buffer_ok(at, 1, false)) return false;
+        user_access_begin();
+        out[i] = *(const char *)at;
+        user_access_end();
+        if (out[i] == '\0') return true;
+    }
+    return false;
+}
+
+/* A kernel copy of `length` bytes of user memory, from kmalloc, or NULL
+   if the pointer is bad or memory ran out. kfree it when done. */
+static void *copy_in(uint64_t address, uint64_t length) {
+    void *copy = kmalloc(length ? length : 1);
+    if (copy != NULL && !copy_from_user(copy, address, length)) {
+        kfree(copy);
+        copy = NULL;
+    }
+    return copy;
+}
+
+/* The open file with number `fd`, or NULL if there is none. */
+static struct open_file *get_file(uint64_t fd) {
+    if (fd >= MAX_FILES) return NULL;
+    return thread_current()->files[fd];
+}
+
+/* The old print call: the same as writing to standard output. */
+static int64_t sys_write(uint64_t text, uint64_t length) {
+    if (length > WRITE_MAX) return -1;
+    char *copy = copy_in(text, length);
+    if (copy == NULL) return -1;
+    print_bytes(copy, length, false);
+    kfree(copy);
+    return length;
+}
+
+/* Lines typed for a program's standard input, and how far it has read. */
+static char typed[LINE_MAX + 1];
+static size_t typed_length, typed_offset;
+
+/* End the running program with `code`, telling whoever waits for it. */
+static __attribute__((noreturn)) void exit_program(int64_t code) {
+    struct thread *t = thread_current();
+    if (t->exit_code) *t->exit_code = code;
+    if (t->prints_for == NULL) {                 /* started with "start": say so */
+        kprintf("[kernel] thread %d exited with code %ld\n", t->id, code);
+    }
+    thread_exit();                               /* the idle thread frees its files */
+}
+
+/* Read standard input: from the pipe, or a line at a time from the
+   keyboard, or nothing at all for a program running in the background. */
+static int64_t read_input(char *buffer, uint64_t length) {
+    struct thread *t = thread_current();
+    if (t->input) {
+        uint64_t left = t->input_length - t->input_offset;
+        if (length > left) length = left;
+        memcpy(buffer, t->input + t->input_offset, length);
+        t->input_offset += length;
+        return length;                           /* 0 at the end: end of file */
+    }
+    if (!t->keyboard_input) return 0;
+    if (typed_offset == typed_length) {          /* nothing left: read a line */
+        char line[LINE_MAX];
+        t->reading_keyboard = true;
+        enum line_result result = line_read("", line, NULL);
+        t->reading_keyboard = false;
+        if (result == LINE_CANCELLED) exit_program(130);   /* Ctrl+C */
+        if (result == LINE_END) return 0;                   /* Ctrl+D */
+        typed_length = strlen(line);
+        memcpy(typed, line, typed_length);
+        typed[typed_length++] = '\n';
+        typed_offset = 0;
+    }
+    uint64_t left = typed_length - typed_offset;
+    if (length > left) length = left;
+    memcpy(buffer, typed + typed_offset, length);
+    typed_offset += length;
+    return length;
+}
+
+static int64_t sys_open(uint64_t path_address, uint64_t mode) {
+    char given[PATH_MAX], path[PATH_MAX];
+    struct thread *t = thread_current();
+    if (mode > OPEN_APPEND || !copy_string_from_user(given, path_address, sizeof(given)) ||
+        !path_resolve(t->cwd, given, path)) {      /* relative to the program's cwd */
+        return -1;
+    }
+    int fd = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (t->files[i] == NULL) { fd = i; break; }
+    }
+    if (fd < 0) return -1;                                   /* too many open */
+
+    struct open_file *f = kmalloc(sizeof(*f));
+    if (f == NULL) return -1;
+    f->kind = FILE_DISK;
+    bool exists = vfs_find(path, &f->node);
+    bool ok;
+    if (mode == OPEN_READ) {
+        ok = exists && !f->node.is_directory;
+    } else if (!exists) {
+        ok = vfs_create(path, false, &f->node);              /* make a new file */
+    } else {
+        ok = !f->node.is_directory &&
+             (mode == OPEN_APPEND || vfs_truncate(&f->node));
+    }
+    if (!ok) {
+        kfree(f);
+        return -1;
+    }
+    f->mode = mode;
+    f->offset = mode == OPEN_APPEND ? f->node.size : 0;
+    t->files[fd] = f;
+    return fd;
+}
+
+static int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || f->mode != OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(buffer, length, true)) return -1;
+    if (f->kind == FILE_INPUT) {
+        /* On the stack, not kmalloc: Ctrl+C ends the program inside
+           read_input, and a kmalloc'd buffer would never be freed. */
+        char chunk[512];
+        if (length > sizeof(chunk)) length = sizeof(chunk);   /* a short read is allowed */
+        int64_t n = read_input(chunk, length);
+        if (n > 0 && !copy_to_user(buffer, chunk, n)) return -1;
+        return n;
+    }
+    /* Read into the kernel's own buffer, then copy it out: the disk driver
+       must not write to user memory itself (SMAP would stop it). */
+    void *data = kmalloc(length ? length : 1);
+    if (data == NULL) return -1;
+    int64_t n = vfs_read(&f->node, f->offset, data, length);
+    if (n > 0 && !copy_to_user(buffer, data, n)) n = -1;
+    kfree(data);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+static int64_t sys_write_file(uint64_t fd, uint64_t data, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || f->mode == OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    char *copy = copy_in(data, length);
+    if (copy == NULL) return -1;
+    int64_t n = length;
+    if (f->kind == FILE_OUTPUT || f->kind == FILE_ERRORS) {
+        print_bytes(copy, length, f->kind == FILE_ERRORS);
+    } else {
+        n = vfs_write(&f->node, f->offset, copy, length);
+        if (n > 0) f->offset += n;
+    }
+    kfree(copy);
+    return n;
+}
+
+static int64_t sys_close(uint64_t fd) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL) return -1;
+    kfree(f);
+    thread_current()->files[fd] = NULL;
+    return 0;
+}
+
+/* Copy the value of exported variable `name` into `buffer`, or with an
+   empty name, all of them as "NAME=value" lines. */
+static int64_t sys_getenv(uint64_t name_address, uint64_t buffer, uint64_t size) {
+    char name[64];
+    if (!copy_string_from_user(name, name_address, sizeof(name))) return -1;
+    const char *env = thread_current()->env;
+    const char *value = env;
+    size_t length = strlen(env);
+    if (name[0]) {
+        size_t n = strlen(name);
+        value = NULL;
+        for (const char *line = env; *line; ) {  /* look for "NAME=" at a line start */
+            if (strncmp(line, name, n) == 0 && line[n] == '=') {
+                value = line + n + 1;
+                break;
+            }
+            while (*line && *line != '\n') line++;
+            if (*line) line++;
+        }
+        if (value == NULL) return -1;
+        length = 0;
+        while (value[length] && value[length] != '\n') length++;
+    }
+    if (size == 0 || length + 1 > size) return -1;
+    if (!copy_to_user(buffer, value, length) || !copy_to_user(buffer + length, "", 1)) return -1;
+    return length;
+}
+
+static int64_t sys_args(uint64_t buffer, uint64_t size) {
+    const char *args = thread_current()->args;
+    uint64_t length = strlen(args);
+    if (size == 0 || length + 1 > size || !copy_to_user(buffer, args, length + 1)) return -1;
+    return length;
+}
+
+/* Two deliberately buggy system calls, for the exploit demo (step 46).
+   Real kernels get bugs like these by accident: a pointer the kernel
+   trusts, that a program has made point into its own memory. */
+static int64_t sys_buggy_peek(uint64_t address) {
+    return *(volatile int64_t *)address;        /* bug: no copy_from_user */
+}
+
+static int64_t sys_buggy_call(uint64_t address) {
+    int64_t (*function)(void) = (int64_t (*)(void))address;
+    return function();                          /* bug: runs whatever it is given */
+}
+
+void syscall_dispatch(struct interrupt_frame *frame) {
+    int64_t result = -1;            /* -1: unknown call or bad arguments */
+    switch (frame->rax) {
+    case SYS_EXIT:
+        exit_program((int64_t)frame->rdi);
+    case SYS_WRITE:
+        result = sys_write(frame->rdi, frame->rsi);
+        break;
+    case SYS_SLEEP:
+        thread_sleep(frame->rdi);
+        result = 0;
+        break;
+    case SYS_GETPID:
+        result = thread_current()->id;
+        break;
+    case SYS_UPTIME:
+        result = timer_ticks() * 10;
+        break;
+    case SYS_OPEN:
+        result = sys_open(frame->rdi, frame->rsi);
+        break;
+    case SYS_READ:
+        result = sys_read(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_WRITE_FILE:
+        result = sys_write_file(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_CLOSE:
+        result = sys_close(frame->rdi);
+        break;
+    case SYS_ARGS:
+        result = sys_args(frame->rdi, frame->rsi);
+        break;
+    case SYS_GETENV:
+        result = sys_getenv(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_BUGGY_PEEK:
+        result = sys_buggy_peek(frame->rdi);
+        break;
+    case SYS_BUGGY_CALL:
+        result = sys_buggy_call(frame->rdi);
+        break;
+    }
+    frame->rax = result;            /* the stub's pops put this in the user's rax */
+}
+```
+
+<ExampleFile path="step-46/src/syscall.c" />
+
+<CodeInfo>
+<What>
+- **`copy_from_user`** and **`copy_to_user`** check the pointer with `user_buffer_ok` (step 21), open the SMAP window, copy, and close it.
+- **`copy_string_from_user`** opens the window for each byte it reads.
+- **`copy_in`** returns a `kmalloc` copy of a user buffer: `sys_write` and `sys_write_file` print or write that copy.
+- **`sys_read`** reads a file into a kernel buffer and copies it out. Keyboard and pipe input goes through a 512-byte buffer on the stack, because Ctrl+C can end the program inside `read_input`, and a `kmalloc` buffer would then never be freed. A read may return fewer bytes than asked; our `cat` already loops.
+- **`sys_getenv`** and **`sys_args`** copy their results out with `copy_to_user`.
+- **`sys_buggy_peek`** and **`sys_buggy_call`** are two deliberate bugs, for the demo: one reads through a pointer the program gave it, the other calls it.
+</What>
+<Why>
+**Why not let the disk driver copy straight into the program's buffer, as before?** With SMAP, it would fault: the driver is kernel code outside the window. We could open the window around the whole driver call, but then SMAP would be off for a long, complicated piece of code that may even sleep on the file system mutex. The bounce buffer keeps the window to one `memcpy`.
+</Why>
+</CodeInfo>
+
+In `syscall.h`, after `SYS_GETENV`, add the two demo calls:
+
+```c title="src/syscall.h"
+#define SYS_BUGGY_PEEK 11   /* demo only: a kernel bug that reads a pointer (step 46) */
+#define SYS_BUGGY_CALL 12   /* demo only: a kernel bug that calls a pointer (step 46) */
+```
+
+## Catching the bug: src/idt.c
+
+In `idt.c`, add these includes:
+
+```c title="src/idt.c"
+#include "protect.h"
+#include "user.h"
+```
+
+`interrupt_dispatch` now starts by closing the SMAP window:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+void interrupt_dispatch(struct interrupt_frame *frame) {
+    /* Close the SMAP window (step 46). An interrupt does not clear the AC
+       flag, and a user program can set AC itself before int 0x80: without
+       this, SMAP would be off for its whole system call. The interrupted
+       code gets its own AC back from the frame when iretq returns. */
+    user_access_end();
+```
+
+And before the breakpoint case (`if (frame->vector == 3)`), add:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    /* A page fault in the kernel on a user address (step 46): SMEP or SMAP
+       caught a kernel bug, in a system call made by the program running now.
+       End that program instead of the whole kernel, as Linux does with an
+       "oops". Not if it holds a mutex: other threads would wait for it
+       forever. (Linux cannot be sure either, so after an oops it marks
+       itself "tainted": something may be left half done.) */
+    if (frame->vector == 14) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        struct thread *t = thread_current();
+        if (cr2 < USER_SPACE_END && t->address_space != 0 && t->mutexes_held == 0) {
+            const char *what =
+                (frame->error_code & 0x10) ? "SMEP stopped the kernel running user code" :
+                (frame->error_code & 0x01) ? "SMAP stopped the kernel touching user memory" :
+                                             "the kernel touched an unmapped user address";
+            kprintf_error("\n[kernel] thread %d: %s at %p\n", t->id, what, (void *)cr2);
+            kprintf_error("[kernel] the bug is at %p; ending the thread.\n", (void *)frame->rip);
+            thread_exit();
+        }
+    }
+```
+
+<CodeInfo>
+<What>
+- A page fault from ring 0 at an address in the lower half, while a program is running, means a system call touched user memory outside the copy functions.
+- The page fault's error code says which: bit 4 (instruction fetch) means **SMEP** stopped the kernel running user code. Bit 0 (the page was present) means **SMAP** stopped a read or write. Neither means the address was simply not mapped.
+- The program is ended, not the kernel, unless it holds a mutex.
+</What>
+<Why>
+**Why end the program instead of panicking?** The bug is in the kernel, but it was found while working for that program, and the kernel's own data is still intact. Linux does the same: it prints an "oops", ends the task, and marks itself "tainted", because it cannot be sure the kernel is in a good state. A spinlock held by the ended code would stay held. Our two buggy calls hold none.
+</Why>
+</CodeInfo>
+
+## Turning them on: src/main.c, src/cpu.c and the Makefile
+
+In `main.c`, add `#include "protect.h"`, and after `kprintf("IDT loaded.\n");`:
+
+```c title="src/main.c (in kmain)"
+    protect_init_cpu();                     /* SMEP and SMAP (step 46) */
+    kprintf("SMEP %s, SMAP %s.\n", smep_supported ? "on" : "not supported",
+            smap_supported ? "on" : "not supported");
+```
+
+In `cpu.c`, add `#include "protect.h"`, and in `ap_main`, after `idt_load();`:
+
+```c title="src/cpu.c (in ap_main)"
+    protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 46) */
+```
+
+QEMU's default CPU model, `qemu64`, does not report SMEP or SMAP. Ask for them in the `Makefile`'s `QEMUFLAGS`:
+
+```makefile title="Makefile"
+QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap -smp 4 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+Real CPUs have had SMEP since Intel's Ivy Bridge (2012) and SMAP since Broadwell (2014), and AMD has both since Zen.
+
+## The protect command: src/cmd_system.c
+
+Add `#include "protect.h"`, this command before `cmd_reboot`:
+
+```c title="src/cmd_system.c"
+/* protect [on|off]: show SMEP and SMAP, or switch them on every CPU (step 46). */
+static void cmd_protect(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        protect_set(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    protect_status();
+}
+```
+
+And its row, after `tlbdemo`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "protect", "protect [on|off]", "show or switch SMEP and SMAP",             NEEDS_NOTHING, cmd_protect },
+```
+
+## The attacker: user/exploit.c
+
+In `user/syscall.h`, after `SYS_GETENV`:
+
+```c title="user/syscall.h"
+#define SYS_BUGGY_PEEK 11              /* demo only (step 46) */
+#define SYS_BUGGY_CALL 12              /* demo only (step 46) */
+```
+
+Create `user/exploit.c`:
+
+```c title="user/exploit.c"
+/* exploit: try two kernel bugs, to show what SMEP and SMAP stop (step 46).
+   "exploit read" asks a buggy system call to read this program's memory.
+   "exploit jump" asks a buggy system call to run this program's code. */
+#include "syscall.h"
+
+static char secret[] = "my secret password";
+
+/* If the kernel can be tricked into calling this, it runs in ring 0,
+   with full control of the machine. Here it only returns a number. */
+static __attribute__((noinline)) int64_t take_over(void) {
+    return 0x1337;
+}
+
+static bool same(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+int main(void) {
+    char mode[16];
+    if (args(mode, sizeof(mode)) < 0) mode[0] = '\0';
+
+    if (same(mode, "read")) {
+        print("Asking the kernel to read my memory at ");
+        print_hex((uint64_t)secret);
+        print("...\n");
+        int64_t value = syscall2(SYS_BUGGY_PEEK, (uint64_t)secret, 0);
+        char text[9];
+        for (int i = 0; i < 8; i++) text[i] = (char)(value >> (8 * i));
+        text[8] = '\0';
+        print("The kernel read: \"");
+        print(text);
+        print("\"\n");
+    } else if (same(mode, "jump")) {
+        print("Asking the kernel to run my code at ");
+        print_hex((uint64_t)take_over);
+        print("...\n");
+        int64_t value = syscall2(SYS_BUGGY_CALL, (uint64_t)take_over, 0);
+        print("My code ran in ring 0 and returned ");
+        print_hex(value);
+        print("\n");
+    } else {
+        print_error("usage: exploit read|jump\n");
+        return 1;
+    }
+    return 0;
+}
+```
+
+<CodeInfo>
+<What>
+- **`exploit read`** passes the address of its own `secret` to the buggy peek, and prints the 8 bytes the kernel read.
+- **`exploit jump`** passes the address of its own function `take_over` to the buggy call. If the kernel calls it, that function runs in ring 0.
+- The Makefile builds every `user/*.c` into `/bin`, so nothing else is needed.
+</What>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`. The boot messages say `SMEP on, SMAP on.`:
+
+<Checkpoint>
+```text
+root:/home> protect
+SMEP: on
+SMAP: on
+root:/home> run exploit read
+Asking the kernel to read my memory at 0x0000000000402000...
+
+[kernel] thread 1: SMAP stopped the kernel touching user memory at 0x0000000000402000
+[kernel] the bug is at 0xffffffff80014dab; ending the thread.
+root:/home> run exploit jump
+Asking the kernel to run my code at 0x0000000000400620...
+
+[kernel] thread 2: SMEP stopped the kernel running user code at 0x0000000000400620
+[kernel] the bug is at 0x0000000000400620; ending the thread.
+root:/home> protect off
+SMEP: off
+SMAP: off
+root:/home> run exploit read
+Asking the kernel to read my memory at 0x0000000000402000...
+The kernel read: "my secre"
+root:/home> run exploit jump
+Asking the kernel to run my code at 0x0000000000400620...
+My code ran in ring 0 and returned 0x0000000000001337
+root:/home> protect on
+SMEP: on
+SMAP: on
+root:/home> run cat /home/welcome.txt
+This is your home directory. cd with no argument brings you here.
+```
+
+With protection on, both bugs are caught at the first bad access, and only the program ends. With it off, the kernel reads the program's memory as if it were its own, and runs the program's code in ring 0: on a real system, that is a complete takeover. `cat` still works, because every legitimate access goes through the copy functions.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"Invalid opcode" at boot**: `stac` or `clac` ran on a CPU without SMAP. Check `smap_supported` in `user_access_begin` and `user_access_end`, and that QEMU has `+smap`.
+- **`SMEP not supported, SMAP not supported.`**: QEMU is missing `-cpu qemu64,+smep,+smap`.
+- **A page fault in `vfs_read`, or in `memcpy` called from `sys_read`**: some code still writes into the program's buffer directly. Every access to a user pointer must go through `copy_from_user`, `copy_to_user` or `copy_string_from_user`.
+- **Programs crash as soon as they print, under SMAP**: the window was closed too early, or `clac` was put before the `memcpy`.
+- **`exploit read` succeeds even with protection on**: AC was left set. Check the `user_access_end()` at the top of `interrupt_dispatch`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- The kernel can reach user memory, so a kernel bug that follows a pointer the program controls can read the program's data, or run its code in ring 0.
+- SMEP stops the kernel running user pages. SMAP stops it reading or writing them outside a `stac` ... `clac` window.
+- All user memory access goes through a few copy functions, which check the pointer and open the window only for the copy.
+- A program can set AC itself, so every entry into the kernel must clear it.
+- These features do not fix bugs: they turn exploitable bugs into page faults.
+</Summary>
+
+**Next:** [Step 47: Put guard pages under kernel stacks](/build/put-guard-pages-under-kernel-stacks) catches a kernel stack overflow.
