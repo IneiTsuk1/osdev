@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of the first release (v0.1.0). Ticked items are done.
+Status as of v0.14.0. Ticked items are done.
 
 ## Phase 1: Foundation
 - [x] Initialise React + TypeScript + Vite
@@ -62,4 +62,3 @@ Next, in order:
 1. More reference pages: AHCI, NVMe, HPET registers, xHCI, virtio, the syscall/sysret fast path, ARM64 and RISC-V equivalents
 2. Architecture branches: ARM64 and RISC-V versions of the x86-64 lessons (boot, interrupts, paging, timers)
 3. Exercises and "check yourself" questions at the end of each lesson
-4. A companion example kernel repository that follows the lessons step by step

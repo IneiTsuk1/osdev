@@ -367,7 +367,7 @@ root:/home> irqs
   IRQ  1  input  1  CPU 3     150 times  keyboard
 ```
 
-The timer (100 a second) left busy CPU 1 for idle CPU 0. The keyboard then went to CPU 3, the other idle one, because CPU 0 had just been given the timer's 100 a second. The quiet MSI and MSI-X sources stayed put, even those on busy CPUs.
+The timer (100 a second) left busy CPU 1 for idle CPU 0. The keyboard then went to CPU 3, the other idle one, because CPU 0 had just been given the timer's 100 a second. The quiet MSI and MSI-X sources stayed put, even those on busy CPUs. When two CPUs are equally idle, which one gets an interrupt can differ from run to run.
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">

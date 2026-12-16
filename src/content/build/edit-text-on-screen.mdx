@@ -801,7 +801,7 @@ const struct command edit_commands[] = {
 - **Cut and paste.** Ctrl+K copies the line into `clipboard` and removes it; the document always keeps at least one line. Ctrl+U puts the clipboard back above the cursor.
 - **Find.** Ctrl+W asks for text with `ask`, then searches from just after the cursor to the end, wrapping round to the start. An empty answer searches for the last text again.
 - **Saving.** `save` adds up the lengths, joins the lines with `'\n'`, and writes them with `shell_write_file`. A file holding one empty line saves as an empty file.
-- **Quitting.** Ctrl+X with unsaved changes asks "Save changes?": `y` saves and quits, `n` quits, Esc goes back to editing.
+- **Quitting.** Ctrl+X with unsaved changes asks "Save changes?": `y` and Enter saves and quits, `n` and Enter quits, Esc goes back to editing.
 - **`cmd_edit`** refuses to run when its output is captured (`edit x > y` makes no sense), loads the file or starts an empty one, clears the screen, runs the key loop, then clears the screen again and prints one line saying what happened.
 </What>
 <Why>
@@ -866,7 +866,7 @@ root:/home> edit new.txt
 edit: new.txt was not saved
 ```
 
-The first `edit notes.txt` started a new file: four lines typed, then Up, Up, End and " and butter", Ctrl+S and Ctrl+X. In the second `edit notes.txt`, Ctrl+K cut the "eggs" line, Ctrl+U pasted it below "milk", Ctrl+W found "milk", End and `!` changed that line, and Ctrl+X then `y` saved it. In `edit new.txt`, typing and then answering `n` left no file behind. On a long file, Page Down moves a whole screen, and the text scrolls sideways on a line wider than 80 columns.
+The first `edit notes.txt` started a new file: four lines typed, then Up, Up, End and " and butter", Ctrl+S and Ctrl+X. In the second `edit notes.txt`, Ctrl+K cut the "eggs" line, Ctrl+U pasted it below "milk", Ctrl+W found "milk", End and `!` changed that line, and Ctrl+X then `y` and Enter saved it. In `edit new.txt`, typing and then answering `n` and Enter left no file behind. On a long file, Page Down moves a whole screen, and the text scrolls sideways on a line wider than 80 columns.
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">

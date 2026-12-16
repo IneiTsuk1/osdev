@@ -50,6 +50,7 @@ Lessons live in `src/content/tutorials/<stage>/`, build guide steps in `src/cont
 - [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md): tokens, typography and components
 - [guideline_development.md](guideline_development.md): coding conventions
 - [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md)
+- [BUGS.md](BUGS.md): known bugs in the build guide, with steps to reproduce
 
 ## Deployment
 
