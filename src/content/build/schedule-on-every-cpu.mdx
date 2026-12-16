@@ -1160,6 +1160,9 @@ static bool cursor_drawn;           /* the cursor's cell is inverted now    */
 static uint16_t text[SCROLLBACK][MAX_COLUMNS];
 static uint64_t top;                /* the line number of screen row 0     */
 static uint64_t looking_back;       /* lines scrolled back; 0 = live view  */
+static uint64_t oldest;             /* the first line you may scroll back to:
+                                       clear moves it, so what was cleared
+                                       stays gone                          */
 /* kprintf holds print_lock, but the line editor and the editor draw
    directly, maybe on another CPU: one lock for all console changes. */
 static struct lock console_lock;
@@ -1281,10 +1284,12 @@ static void new_line(void) {
 void console_clear(void) {
     if (!ready) return;
     lock_acquire(&console_lock);
-    /* Push what is on the screen up into the scrollback, as terminals do,
-       and start a fresh, empty screen below it. */
+    /* Start a fresh, empty screen below everything, and forget all the
+       lines before it: scrolling back stops at the top of the cleared
+       screen, so cleared text never comes back. */
     looking_back = 0;
     top += rows;
+    oldest = top;
     for (uint64_t y = 0; y < rows; y++) memset(text_line(top + y), 0, sizeof(text[0]));
     fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
     cursor_x = cursor_y = 0;
@@ -1296,8 +1301,13 @@ void console_clear(void) {
 void console_scroll_view(int64_t lines) {
     if (!ready) return;
     lock_acquire(&console_lock);
-    /* How far back can we go: every line kept above the screen. */
-    uint64_t kept = top < SCROLLBACK - rows ? top : SCROLLBACK - rows;
+    /* How far back can we go: to the oldest line since the last clear,
+       or the oldest line the ring still holds, whichever is later. */
+    uint64_t first = oldest;
+    if (top + rows > SCROLLBACK && top + rows - SCROLLBACK > first) {
+        first = top + rows - SCROLLBACK;
+    }
+    uint64_t kept = top - first;
     int64_t want = (int64_t)looking_back + lines;
     if (want < 0) want = 0;
     if ((uint64_t)want > kept) want = kept;
@@ -1399,9 +1409,9 @@ void console_putc(char c) {
 - **`top`** is the line number shown in screen row 0. `scroll()` adds one to it and clears the new bottom line.
 - **`draw_char`** writes the character into `text[]` as well as onto the screen. `console_draw_at` does the same for the editor.
 - **`looking_back`** is how many lines the view is scrolled back. `redraw_screen()` draws rows `top - looking_back` onwards from `text[]`, and a note on the bottom row says how far back you are.
-- **`console_scroll_view(lines)`** moves the view, never further back than the kept lines and never past the live screen.
+- **`console_scroll_view(lines)`** moves the view, never past the live screen, and never further back than the oldest kept line or the last `clear`.
 - **`back_to_live()`** returns to the live screen before any new output, so nothing is ever printed into the past.
-- **`console_clear`** pushes the screen up into the scrollback, as terminals do, instead of throwing it away.
+- **`console_clear`** starts a fresh screen below everything and sets **`oldest`** to its first line, so scrolling back stops there: text that was cleared never comes back. The editor clears the screen as it starts and ends, so its screens never show up in the scrollback either.
 - **`console_lock`** guards every change. `kprintf` holds `print_lock`, but the line editor and the editor draw directly, and now they can run on another CPU at the same time as a background program prints.
 </What>
 <Why>
@@ -1417,21 +1427,21 @@ Declare the new function in `console.h`, before `console_show_cursor`:
 void console_scroll_view(int64_t lines);
 ```
 
-In `line.c`'s `line_read`, Page Up and Page Down scroll half a screen. Add this before the `'\t'` case:
+In `line.c`'s `line_read`, Page Up and Page Down scroll one line at a time; holding the key down scrolls smoothly, because the keyboard repeats it. Add this before the `'\t'` case:
 
 ```c title="src/line.c (in line_read)"
         } else if (key == KEY_PAGE_UP || key == KEY_PAGE_DOWN) {
-            /* Look back through earlier output, half a screen at a time.
+            /* Look back through earlier output, one line at a time: hold
+               the key down and the keyboard's repeat scrolls smoothly.
                The next key that changes the line returns to the live screen. */
-            int64_t half = console_rows() / 2;
-            console_scroll_view(key == KEY_PAGE_UP ? half : -half);
+            console_scroll_view(key == KEY_PAGE_UP ? 1 : -1);
             continue;
 ```
 
 And `help` mentions it. In `shell.c`, after the line that starts `kprintf("Keys:`, add:
 
 ```c title="src/shell.c (in the help command)"
-    kprintf("Page Up and Page Down scroll back through earlier output.\n");
+    kprintf("Page Up and Page Down scroll through earlier output, a line at a time.\n");
 ```
 
 ## Build and run
@@ -1496,7 +1506,7 @@ The four prime counts ran **at the same time**, one per CPU, and each took 1.1 t
 </Checkpoint>
 
 <Callout type="tip" title="Try it">
-Type `help`, then press **Page Up**: the start of the list comes back, with "Scrolled back 25 lines" on the bottom row. Page Down (or any key that changes the line) returns to the live screen.
+Type `help`, then hold **Page Up**: the list scrolls back a line at a time until its start comes back, with "Scrolled back N lines" on the bottom row. Page Down (or any key that changes the line) returns to the live screen. Then type `clear` and press Page Up: nothing from before the `clear` comes back.
 
 Run `start spin` four times: all four CPUs show `running spin` and the shell still answers, because every CPU switches threads every 50 ms. Then `kill` them all.
 </Callout>

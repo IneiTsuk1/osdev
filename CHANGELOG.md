@@ -18,7 +18,7 @@ The reference library now covers every category, with 21 new pages checked again
 
 Build your own OS: Advanced 1 grows to step 45, and a new part, Advanced 2, protect the kernel (steps 46 to 49).
 
-- Step 41: the console keeps 1000 lines of scrollback. Page Up and Page Down scroll through output that has left the screen, such as the top of `help`; new output or any key returns to the live screen
+- Step 41: the console keeps 1000 lines of scrollback. Page Up and Page Down scroll a line at a time through output that has left the screen, such as the top of `help`; new output or any key returns to the live screen, and `clear` forgets everything before it
 - Step 42 gives each CPU its own run queue and lock. Woken threads go back to the CPU they ran on (cache affinity), new threads go to the least busy CPU, and idle CPUs steal waiting threads. `cpus` shows each queue and the steals
 - Step 43 adds a mutex that hands itself to waiters in order, and uses it for the file system, so disk reads no longer spin with interrupts off. New commands `readers` and `locks`
 - Step 44 finds the I/O APIC through the ACPI RSDP, XSDT and MADT, follows the interrupt source overrides, switches the 8259 PICs off, and adds `irqs` to send an IRQ to any CPU

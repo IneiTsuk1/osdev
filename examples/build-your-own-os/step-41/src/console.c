@@ -31,6 +31,9 @@ static bool cursor_drawn;           /* the cursor's cell is inverted now    */
 static uint16_t text[SCROLLBACK][MAX_COLUMNS];
 static uint64_t top;                /* the line number of screen row 0     */
 static uint64_t looking_back;       /* lines scrolled back; 0 = live view  */
+static uint64_t oldest;             /* the first line you may scroll back to:
+                                       clear moves it, so what was cleared
+                                       stays gone                          */
 /* kprintf holds print_lock, but the line editor and the editor draw
    directly, maybe on another CPU: one lock for all console changes. */
 static struct lock console_lock;
@@ -152,10 +155,12 @@ static void new_line(void) {
 void console_clear(void) {
     if (!ready) return;
     lock_acquire(&console_lock);
-    /* Push what is on the screen up into the scrollback, as terminals do,
-       and start a fresh, empty screen below it. */
+    /* Start a fresh, empty screen below everything, and forget all the
+       lines before it: scrolling back stops at the top of the cleared
+       screen, so cleared text never comes back. */
     looking_back = 0;
     top += rows;
+    oldest = top;
     for (uint64_t y = 0; y < rows; y++) memset(text_line(top + y), 0, sizeof(text[0]));
     fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
     cursor_x = cursor_y = 0;
@@ -167,8 +172,13 @@ void console_clear(void) {
 void console_scroll_view(int64_t lines) {
     if (!ready) return;
     lock_acquire(&console_lock);
-    /* How far back can we go: every line kept above the screen. */
-    uint64_t kept = top < SCROLLBACK - rows ? top : SCROLLBACK - rows;
+    /* How far back can we go: to the oldest line since the last clear,
+       or the oldest line the ring still holds, whichever is later. */
+    uint64_t first = oldest;
+    if (top + rows > SCROLLBACK && top + rows - SCROLLBACK > first) {
+        first = top + rows - SCROLLBACK;
+    }
+    uint64_t kept = top - first;
     int64_t want = (int64_t)looking_back + lines;
     if (want < 0) want = 0;
     if ((uint64_t)want > kept) want = kept;

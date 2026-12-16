@@ -270,10 +270,10 @@ enum line_result line_read(const char *the_prompt, char *out, line_completer com
             browsing = next;
             set_text(browsing == line_history_last() + 1 ? draft : line_history_get(browsing));
         } else if (key == KEY_PAGE_UP || key == KEY_PAGE_DOWN) {
-            /* Look back through earlier output, half a screen at a time.
+            /* Look back through earlier output, one line at a time: hold
+               the key down and the keyboard's repeat scrolls smoothly.
                The next key that changes the line returns to the live screen. */
-            int64_t half = console_rows() / 2;
-            console_scroll_view(key == KEY_PAGE_UP ? half : -half);
+            console_scroll_view(key == KEY_PAGE_UP ? 1 : -1);
             continue;
         } else if (key == '\t') {
             complete(completer);
