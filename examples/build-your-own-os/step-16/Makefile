@@ -51,13 +51,32 @@ DISKFLAGS := -device piix3-ide,id=piix \
              -device ide-hd,drive=disk,bus=piix.0
 QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
 
+# ---- User programs ----------------------------------------------------------
+# Each user/NAME.c becomes a separate program, user/build/NAME.elf, linked
+# with start.c. They go on the disk in /BIN as NAME.ELF.
+USER_CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -Wall -Wextra \
+               -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+               -mno-80387 -mno-mmx -mno-sse -mno-sse2
+USER_PROGRAMS := $(filter-out start,$(basename $(notdir $(wildcard user/*.c))))
+USER_ELFS := $(patsubst %,user/build/%.elf,$(USER_PROGRAMS))
+
+user/build/%.elf: user/%.c user/start.c user/syscall.h user/linker.ld
+	@mkdir -p user/build
+	$(CC) $(USER_CFLAGS) -c $< -o user/build/$*.o
+	$(CC) $(USER_CFLAGS) -c user/start.c -o user/build/start.o
+	$(LD) -nostdlib -static -T user/linker.ld user/build/start.o user/build/$*.o -o $@
+
 DISK_FILES := $(shell find disk -type f)
 
-disk.img: $(DISK_FILES)
+disk.img: $(DISK_FILES) $(USER_ELFS)
 	rm -f disk.img
 	dd if=/dev/zero of=disk.img bs=1M count=64
 	mkfs.fat -F 32 -s 1 -n MYOS disk.img
 	mcopy -s -i disk.img disk/* ::/
+	mmd -i disk.img ::/BIN
+	for p in $(USER_PROGRAMS); do \
+	    mcopy -i disk.img user/build/$$p.elf ::/BIN/$$(echo $$p | tr a-z A-Z).ELF; \
+	done
 
 run: myos.iso disk.img
 	qemu-system-x86_64 $(QEMUFLAGS)
@@ -66,4 +85,4 @@ debug: myos.iso disk.img
 	qemu-system-x86_64 $(QEMUFLAGS) -d int,cpu_reset -no-shutdown
 
 clean:
-	rm -rf build myos.iso iso_root
+	rm -rf build myos.iso iso_root user/build

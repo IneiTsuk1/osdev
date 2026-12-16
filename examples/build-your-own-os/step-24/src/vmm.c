@@ -83,12 +83,13 @@ static uint64_t read_cr3(void) {
     return cr3 & PTE_ADDRESS_MASK;
 }
 
-bool vmm_is_user_page(uint64_t virt) {
+bool vmm_is_user_page(uint64_t virt, bool writable) {
     /* Check the address space that is loaded now: the calling program's. */
     uint64_t *table = phys_to_virt(read_cr3());
     for (int shift = 39; shift >= 12; shift -= 9) {
         uint64_t entry = table[(virt >> shift) & 511];
         if (!(entry & PTE_PRESENT) || !(entry & PTE_USER)) return false;
+        if (writable && !(entry & PTE_WRITABLE)) return false;   /* every level must allow it */
         if (shift == 12) return true;
         table = phys_to_virt(entry & PTE_ADDRESS_MASK);
     }

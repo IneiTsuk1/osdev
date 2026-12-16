@@ -1,10 +1,10 @@
 ---
-title: "Step 44: Route interrupts with the I/O APIC"
+title: "Step 37: Route interrupts with the I/O APIC"
 description: "Find the I/O APIC through the ACPI tables, switch the old 8259 PICs off, and send each device's interrupt to whichever CPU you choose."
 type: guide
 difficulty: advanced
 category: smp
-order: 44
+order: 37
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -36,9 +36,9 @@ sources:
 
 ## Why the PICs are not enough
 
-Since step 11, device interrupts come from the two 8259 PICs. They are wired to **one** CPU's LINT0 pin: the BSP's. Every key press and every PIT tick interrupts CPU 0, whatever the other CPUs are doing. On a busy machine with many devices, that one CPU becomes a bottleneck, and an interrupt cannot be sent to the CPU where the thread waiting for it runs.
+Since step 8, device interrupts come from the two 8259 PICs. They are wired to **one** CPU's LINT0 pin: the BSP's. Every key press and every PIT tick interrupts CPU 0, whatever the other CPUs are doing. On a busy machine with many devices, that one CPU becomes a bottleneck, and an interrupt cannot be sent to the CPU where the thread waiting for it runs.
 
-Every x86 PC since the Pentium era also has an **I/O APIC**. Devices are wired to its inputs, and for each input it has a **redirection entry** that says which vector to raise and **which CPU's local APIC** to send it to. It sends interrupts as messages to local APICs, the same way IPIs travel (step 40).
+Every x86 PC since the Pentium era also has an **I/O APIC**. Devices are wired to its inputs, and for each input it has a **redirection entry** that says which vector to raise and **which CPU's local APIC** to send it to. It sends interrupts as messages to local APICs, the same way IPIs travel (step 33).
 
 <Diagram
   caption="Devices are wired to the I/O APIC. Each input has a redirection entry that names a vector and a destination CPU."
@@ -79,7 +79,7 @@ Create `src/acpi.h`:
 #pragma once
 #include <stdint.h>
 
-/* Every ACPI table starts with this header (step 44). */
+/* Every ACPI table starts with this header (step 37). */
 struct __attribute__((packed)) acpi_header {
     char signature[4];          /* "APIC" for the MADT, "XSDT", ...    */
     uint32_t length;            /* the whole table, header included    */
@@ -371,7 +371,7 @@ Replace `irq.c`:
 
 static irq_handler handlers[16];
 
-/* Step 44: once the I/O APIC is working, the PICs are switched off and
+/* Step 37: once the I/O APIC is working, the PICs are switched off and
    each IRQ can go to any CPU. */
 static bool using_ioapic;
 static int target_cpu[16];          /* which CPU each IRQ is sent to */
@@ -483,7 +483,7 @@ void irq_list(void) {
 }
 ```
 
-<ExampleFile path="step-44/src/irq.c" />
+<ExampleFile path="step-37/src/irq.c" />
 
 <CodeInfo>
 <What>
@@ -498,7 +498,7 @@ void irq_list(void) {
 In `irq.h`, add `#include <stdbool.h>` after the other include, and at the end:
 
 ```c title="src/irq.h"
-/* Send IRQ `irq` to CPU number `cpu` from now on (I/O APIC only, step 44). */
+/* Send IRQ `irq` to CPU number `cpu` from now on (I/O APIC only, step 37). */
 bool irq_route(uint8_t irq, int cpu);
 
 /* Print where each IRQ in use goes, and how often it came. */
@@ -583,7 +583,7 @@ root:/home> irqs 1 7
 irqs: cannot send IRQ 1 to CPU 7
 ```
 
-After `irqs 1 2`, every key press interrupts CPU 2, and typing still works: the keyboard handler takes `keyboard_lock` (step 41) and wakes the shell on CPU 0. The PIT ticks on CPU 3 and `uptime` still counts. IRQ 5 has no driver, and there is no CPU 7, so both are refused.
+After `irqs 1 2`, every key press interrupts CPU 2, and typing still works: the keyboard handler takes `keyboard_lock` (step 34) and wakes the shell on CPU 0. The PIT ticks on CPU 3 and `uptime` still counts. IRQ 5 has no driver, and there is no CPU 7, so both are refused.
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
@@ -595,7 +595,7 @@ After `irqs 1 2`, every key press interrupts CPU 2, and typing still works: the 
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux spreads device interrupts over the CPUs (`/proc/irq/N/smp_affinity`, and the `irqbalance` program). Modern PCI devices skip the I/O APIC entirely with **MSI** and **MSI-X**: the device writes the interrupt message to the local APIC itself, and a network card can have one interrupt per CPU. Steps [50](/build/send-interrupts-as-messages-with-msi) to [52](/build/balance-interrupts-across-cpus) build all three.
+Linux spreads device interrupts over the CPUs (`/proc/irq/N/smp_affinity`, and the `irqbalance` program). Modern PCI devices skip the I/O APIC entirely with **MSI** and **MSI-X**: the device writes the interrupt message to the local APIC itself, and a network card can have one interrupt per CPU. Steps [50](/build/send-interrupts-as-messages) to [52](/build/balance-interrupts-across-cpus) build all three.
 </Callout>
 
 ## What have we learned?
@@ -607,4 +607,4 @@ Linux spreads device interrupts over the CPUs (`/proc/irq/N/smp_affinity`, and t
 - With the I/O APIC, the PICs are masked and every EOI goes to the local APIC.
 </Summary>
 
-**Next:** [Step 45: Shoot down stale TLB entries](/build/shoot-down-stale-tlb-entries) lets the kernel unmap memory safely on every CPU.
+**Next:** [Step 38: Shoot down stale TLB entries](/build/shoot-down-stale-tlb-entries) lets the kernel unmap memory safely on every CPU.

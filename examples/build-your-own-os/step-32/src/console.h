@@ -13,3 +13,12 @@ uint64_t console_rows(void);
 
 /* Show or hide a block cursor where the next character will go. */
 void console_show_cursor(bool show);
+
+/* For full-screen programs such as the editor (step 29). */
+
+/* Draw `c` in the cell at (column, row), with the colours swapped if
+   `inverted`. Never moves the cursor or scrolls. */
+void console_draw_at(uint64_t column, uint64_t row, char c, bool inverted);
+
+/* Put the cursor (where the next character goes) at (column, row). */
+void console_move_cursor(uint64_t column, uint64_t row);

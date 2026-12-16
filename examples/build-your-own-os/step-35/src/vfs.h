@@ -9,6 +9,16 @@
 
 #define VFS_NAME_MAX 64
 
+/* The type is the top 4 bits of a mode, as in ext2 (and Unix). */
+#define VFS_MODE_TYPE      0xF000
+#define VFS_MODE_DIRECTORY 0x4000
+#define VFS_MODE_FILE      0x8000
+#define VFS_MODE_LINK      0xA000   /* a symbolic link */
+
+/* How many symbolic links one path may pass through. More than this is
+   almost certainly a loop, such as a link that points at itself. */
+#define VFS_MAX_LINK_HOPS 8
+
 struct vfs_ops;
 
 /* One file or directory. */
@@ -59,7 +69,18 @@ struct vfs_ops {
        The new name must not exist yet. */
     bool (*rename)(const struct vfs_node *from, const char *name, size_t length,
                    const struct vfs_node *to, const char *new_name, size_t new_length);
+    /* Make `name` in `dir` a symbolic link holding the text `target`. */
+    bool (*symlink)(const struct vfs_node *dir, const char *name, size_t length,
+                    const char *target, struct vfs_node *out);
+    /* Make `name` in `dir` one more name (a hard link) for the file `file`. */
+    bool (*link)(const struct vfs_node *dir, const char *name, size_t length,
+                 const struct vfs_node *file);
 };
+
+/* Is this node a symbolic link? Reading one gives the path it holds. */
+static inline bool vfs_is_link(const struct vfs_node *node) {
+    return (node->mode & VFS_MODE_TYPE) == VFS_MODE_LINK;
+}
 
 /* Make a file system appear at `path`. Returns false if the table is full. */
 bool vfs_mount(const char *path, const struct vfs_ops *ops);
@@ -68,8 +89,13 @@ bool vfs_mount(const char *path, const struct vfs_ops *ops);
 void vfs_list_mounts(void);
 
 /* Find a file or directory by its path, such as "/docs/notes.txt".
-   A path without a leading '/' is treated as if it had one. */
+   A path without a leading '/' is treated as if it had one. Symbolic
+   links on the way are followed, the last one too. */
 bool vfs_find(const char *path, struct vfs_node *out);
+
+/* Like vfs_find, but if the last name is a symbolic link, give the link
+   itself rather than what it points to (what ls -l and rm want). */
+bool vfs_find_link(const char *path, struct vfs_node *out);
 
 /* List the directory at `path`. False if there is no such directory. */
 bool vfs_list(const char *path, vfs_visit visit, void *context);
@@ -93,6 +119,18 @@ bool vfs_truncate(struct vfs_node *file);
 
 /* Delete the file or empty directory at `path`. */
 bool vfs_remove(const char *path);
+
+/* Make a symbolic link at `path` that holds the text `target`. The target
+   does not have to exist. */
+bool vfs_symlink(const char *target, const char *path);
+
+/* Make `path` a second name (a hard link) for the file at `existing`.
+   Both must be on the same file system; directories cannot be linked. */
+bool vfs_link(const char *existing, const char *path);
+
+/* Copy the path held by the symbolic link at `path` into `buffer`, with
+   a '\0' at the end. Returns its length, or -1 if it is not a link. */
+int64_t vfs_readlink(const char *path, char *buffer, size_t size);
 
 /* Move or rename `from` to `to`. Both must be full paths on the same file
    system, and `to` must not exist yet. */

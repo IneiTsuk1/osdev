@@ -44,14 +44,33 @@ myos.iso: build/kernel limine.conf
 	./limine-binary/limine bios-install $@
 	rm -rf iso_root
 
-# The disk: a 64 MiB FAT32 image holding everything in the disk/ folder,
-# attached to an IDE controller.
+# Two disks on one IDE channel:
+#   disk 0 (master): root.img, a 32 MiB ext2 image of root/ plus the programs
+#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 12
 DISKFLAGS := -device piix3-ide,id=piix \
+             -drive id=root,file=root.img,format=raw,if=none \
+             -device ide-hd,drive=root,bus=piix.0,unit=0 \
              -drive id=disk,file=disk.img,format=raw,if=none \
-             -device ide-hd,drive=disk,bus=piix.0
+             -device ide-hd,drive=disk,bus=piix.0,unit=1
 QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
 
+# ---- User programs ----------------------------------------------------------
+# Each user/NAME.c becomes a separate program, user/build/NAME.elf, linked
+# with start.c. They go on the ext2 disk as /bin/NAME.
+USER_CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -Wall -Wextra \
+               -ffreestanding -fno-stack-protector -fno-pic -fno-pie \
+               -mno-80387 -mno-mmx -mno-sse -mno-sse2
+USER_PROGRAMS := $(filter-out start,$(basename $(notdir $(wildcard user/*.c))))
+USER_ELFS := $(patsubst %,user/build/%.elf,$(USER_PROGRAMS))
+
+user/build/%.elf: user/%.c user/start.c user/syscall.h user/linker.ld
+	@mkdir -p user/build
+	$(CC) $(USER_CFLAGS) -c $< -o user/build/$*.o
+	$(CC) $(USER_CFLAGS) -c user/start.c -o user/build/start.o
+	$(LD) -nostdlib -static -T user/linker.ld user/build/start.o user/build/$*.o -o $@
+
 DISK_FILES := $(shell find disk -type f)
+ROOT_FILES := $(shell find root -type f)
 
 disk.img: $(DISK_FILES)
 	rm -f disk.img
@@ -59,11 +78,23 @@ disk.img: $(DISK_FILES)
 	mkfs.fat -F 32 -s 1 -n MYOS disk.img
 	mcopy -s -i disk.img disk/* ::/
 
-run: myos.iso disk.img
+# mke2fs -d copies a folder into the new file system. We build the folder
+# in build/root: everything in root/, plus the programs in /bin.
+# If mke2fs is not on your PATH, run: make MKE2FS=/path/to/mke2fs
+MKE2FS ?= mke2fs
+
+root.img: $(ROOT_FILES) $(USER_ELFS)
+	rm -rf build/root root.img
+	mkdir -p build/root/bin
+	cp -r root/. build/root/
+	for p in $(USER_PROGRAMS); do cp user/build/$$p.elf build/root/bin/$$p; done
+	$(MKE2FS) -q -t ext2 -b 1024 -O ^dir_index -L myroot -d build/root root.img 32M
+
+run: myos.iso root.img disk.img
 	qemu-system-x86_64 $(QEMUFLAGS)
 
-debug: myos.iso disk.img
+debug: myos.iso root.img disk.img
 	qemu-system-x86_64 $(QEMUFLAGS) -d int,cpu_reset -no-shutdown
 
 clean:
-	rm -rf build myos.iso iso_root
+	rm -rf build myos.iso iso_root user/build

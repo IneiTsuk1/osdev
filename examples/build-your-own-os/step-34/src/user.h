@@ -11,7 +11,7 @@ struct thread;
 #define USER_STACK_SIZE (16 * 1024)
 #define USER_SPACE_END  0x0000800000000000ull   /* the lower half ends here */
 
-/* Where a program's standard input and output go (step 34). */
+/* Where a program's standard input and output go (step 28). */
 struct program_io {
     struct thread *prints_for;      /* print as this thread; NULL: on the screen  */
     const char *input;              /* standard input from a pipe or file, or NULL */

@@ -5,6 +5,7 @@
 #include "irq.h"
 #include "thread.h"
 #include "syscall.h"
+#include "cpu.h"
 
 /* One IDT entry: where a handler is and how to call it. 16 bytes. */
 struct __attribute__((packed)) idt_entry {
@@ -32,9 +33,6 @@ static struct idt_entry idt[256];
 extern uint64_t interrupt_stubs[48];
 extern char stub_128[];          /* the system call entry */
 
-/* A separate stack for double faults, in case the normal stack is broken. */
-static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
-
 static const char *exception_names[32] = {
     "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
     "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
@@ -59,14 +57,18 @@ static void idt_set(int vector, uint64_t handler, uint8_t ist, uint8_t type) {
 }
 
 void idt_init(void) {
-    tss_set_ist(1, (uint64_t)double_fault_stack + sizeof(double_fault_stack));
-
+    /* Double faults (vector 8) switch to IST 1: a separate stack, in case
+       the normal stack is broken. Each CPU's TSS has its own (gdt.c). */
     for (int vector = 0; vector < 48; vector++) {
         uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
         idt_set(vector, interrupt_stubs[vector], ist, INTERRUPT_GATE);
     }
     idt_set(0x80, (uint64_t)stub_128, 0, SYSCALL_GATE);   /* system calls */
+    idt_load();
+}
 
+void idt_load(void) {
+    /* All CPUs share one IDT: the same handlers work on every CPU. */
     struct idt_pointer pointer = { sizeof(idt) - 1, (uint64_t)idt };
     __asm__ volatile ("lidt %0" : : "m"(pointer));
 }
@@ -79,6 +81,7 @@ static void halt_forever(void) {
 
 /* Called by common_stub in interrupts.asm for every interrupt. */
 void interrupt_dispatch(struct interrupt_frame *frame) {
+    cpu_current()->interrupts++;    /* only this CPU writes its own counter */
     /* Vectors 32-47 are hardware interrupts, not errors. */
     if (frame->vector >= 32 && frame->vector < 48) {
         irq_dispatch(frame->vector - 32);
@@ -95,15 +98,17 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
     /* An exception in user mode is the program's fault, not the kernel's:
        report it and end that thread, but keep the kernel running. */
     if ((frame->cs & 3) == 3) {
-        kprintf("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
+        /* As errors: if the program's output goes into a pipe, this
+           message should still reach the screen. */
+        kprintf_error("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
                 thread_current()->id, exception_names[frame->vector],
                 (void *)frame->rip, frame->error_code);
         if (frame->vector == 14) {
             uint64_t cr2;
             __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
-            kprintf("[user] it touched %p\n", (void *)cr2);
+            kprintf_error("[user] it touched %p\n", (void *)cr2);
         }
-        kprintf("[user] ending the thread.\n");
+        kprintf_error("[user] ending the thread.\n");
         thread_exit();
     }
 

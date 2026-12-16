@@ -97,6 +97,10 @@ uint64_t console_columns(void) {
     return ready ? columns : 80;
 }
 
+uint64_t console_rows(void) {
+    return ready ? rows : 25;
+}
+
 void console_show_cursor(bool show) {
     if (!ready) return;
     cursor_wanted = show;

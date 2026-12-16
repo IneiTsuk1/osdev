@@ -8,10 +8,10 @@
 #include "heap.h"
 #include "string.h"
 #include "print.h"
+#include "path.h"
 
 #define WRITE_MAX 4096              /* the most one write may print      */
 #define IO_MAX    65536             /* the most one read or write may move */
-#define PATH_MAX  128
 
 /* A file a program has opened. Its number is its slot in thread->files. */
 struct open_file {
@@ -59,11 +59,12 @@ static int64_t sys_write(uint64_t text, uint64_t length) {
 }
 
 static int64_t sys_open(uint64_t path_address, uint64_t mode) {
-    char path[PATH_MAX];
-    if (mode > OPEN_APPEND || !copy_string_from_user(path, path_address, sizeof(path))) {
+    char given[PATH_MAX], path[PATH_MAX];
+    struct thread *t = thread_current();
+    if (mode > OPEN_APPEND || !copy_string_from_user(given, path_address, sizeof(given)) ||
+        !path_resolve(t->cwd, given, path)) {      /* relative to the program's cwd */
         return -1;
     }
-    struct thread *t = thread_current();
     int fd = -1;
     for (int i = 0; i < MAX_FILES; i++) {
         if (t->files[i] == NULL) { fd = i; break; }

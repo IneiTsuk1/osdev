@@ -1,14 +1,14 @@
 ---
-title: "Step 52: Balance interrupts across CPUs"
+title: "Step 43: Balance interrupts across CPUs"
 description: "Write a small irqbalance: a kernel thread that measures how busy each CPU is and how often each interrupt comes, and moves interrupts from busy CPUs to idle ones, whether they come through the I/O APIC, MSI or MSI-X."
 type: guide
 difficulty: advanced
 category: scale
-order: 52
+order: 43
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
-  - give-each-queue-its-own-interrupt
+  - send-interrupts-as-messages
 related:
   - interrupt-controllers
   - scheduling
@@ -31,7 +31,7 @@ sources:
 
 Every interrupt takes time away from whatever its CPU was running. If a busy CPU also gets 10,000 network interrupts a second, its program runs slower while another CPU sits idle. And if two busy interrupts share a CPU, they queue behind each other.
 
-Since step 44 we can choose the CPU by hand (`irqs IRQ CPU`, `msi CPU`, `queues QUEUE CPU`). Linux leaves the choice to a program, **irqbalance**, which looks at the numbers every few seconds and writes new CPU choices into `/proc/irq/N/smp_affinity`. We build a small one into the kernel, as a kernel thread.
+Since step 37 we can choose the CPU by hand (`irqs IRQ CPU`, `msi CPU`, `queues QUEUE CPU`). Linux leaves the choice to a program, **irqbalance**, which looks at the numbers every few seconds and writes new CPU choices into `/proc/irq/N/smp_affinity`. We build a small one into the kernel, as a kernel thread.
 
 Our rule, once a second:
 
@@ -46,7 +46,7 @@ Quiet interrupts (0 a second) stay where they are: moving them gains nothing.
 The balancer needs to read each source's count and CPU, and to move it. For the I/O APIC, add to the end of `src/irq.h`:
 
 ```c title="src/irq.h"
-/* For the balancer (step 52): does IRQ `irq` have a handler and go through
+/* For the balancer (step 43): does IRQ `irq` have a handler and go through
    the I/O APIC, how often has it come, and which CPU does it go to? */
 bool irq_balanceable(uint8_t irq);
 uint64_t irq_count(uint8_t irq);
@@ -72,7 +72,7 @@ int irq_target(uint8_t irq) {
 The edu card counts per CPU; the balancer wants a total. In `src/edu.h`, after `edu_count`:
 
 ```c title="src/edu.h"
-uint64_t edu_total(void);      /* on all CPUs (step 52) */
+uint64_t edu_total(void);      /* on all CPUs (step 43) */
 ```
 
 And at the end of `src/edu.c`:
@@ -100,7 +100,7 @@ Create `src/balance.h`:
 #pragma once
 #include <stdbool.h>
 
-/* An interrupt balancer (step 52), like Linux's irqbalance: once a second
+/* An interrupt balancer (step 43), like Linux's irqbalance: once a second
    it looks at how often each interrupt came and how busy each CPU was,
    and moves interrupts away from busy CPUs and apart from each other. */
 
@@ -266,7 +266,7 @@ void balance_show(void) {
 }
 ```
 
-<ExampleFile path="step-52/src/balance.c" />
+<ExampleFile path="step-43/src/balance.c" />
 
 <CodeInfo>
 <What>
@@ -287,7 +287,7 @@ void balance_show(void) {
 Add `#include "balance.h"`, and after `msix_init`:
 
 ```c title="src/main.c (in kmain)"
-    balance_init();                         /* after every interrupt source (step 52) */
+    balance_init();                         /* after every interrupt source (step 43) */
 ```
 
 ## The command: src/cmd_system.c
@@ -295,7 +295,7 @@ Add `#include "balance.h"`, and after `msix_init`:
 Add `#include "balance.h"`, and this command after `cmd_queues`:
 
 ```c title="src/cmd_system.c"
-/* irqbalance [on|off]: show the interrupt balancer, or switch it (step 52). */
+/* irqbalance [on|off]: show the interrupt balancer, or switch it (step 43). */
 static void cmd_irqbalance(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
         balance_set(strcmp(argv[1], "on") == 0);
@@ -373,7 +373,7 @@ The timer (100 a second) left busy CPU 1 for idle CPU 0. The keyboard then went 
 <Callout type="danger" title="If something goes wrong">
 - **Nothing ever moves**: the balancer is off (`irqbalance on`), or every CPU's busy share is the same (start some `spin`s).
 - **Interrupts hop back and forth every second**: the 20-point margin is missing.
-- **Every CPU shows 0% busy**: `measure` reads `timer_ticks` and `idle_ticks` from step 41's per-CPU data. Check that each CPU's local APIC timer is running.
+- **Every CPU shows 0% busy**: `measure` reads `timer_ticks` and `idle_ticks` from step 34's per-CPU data. Check that each CPU's local APIC timer is running.
 </Callout>
 
 <Callout type="note" title="What real kernels add">
@@ -389,4 +389,4 @@ Linux's irqbalance also knows the machine's layout: it keeps a device's interrup
 - Balancing is policy: Linux does it in a user program, and many systems tune it by hand.
 </Summary>
 
-**Next:** [Step 53: Keep the TLB warm with PCIDs](/build/keep-the-tlb-warm-with-pcids) makes switching between programs cheaper, and lets a program give memory back without interrupting other CPUs.
+**Next:** [Step 44: Keep the TLB warm with PCIDs](/build/keep-the-tlb-warm-with-pcids) makes switching between programs cheaper, and lets a program give memory back without interrupting other CPUs.

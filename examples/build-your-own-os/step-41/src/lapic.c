@@ -61,6 +61,10 @@ void lapic_enable(void) {
     lapic_write(LAPIC_SPURIOUS, 0x100 | SPURIOUS_VECTOR);
 }
 
+void lapic_mask_lint0(void) {
+    lapic_write(LAPIC_LVT_LINT0, LVT_MASKED);
+}
+
 void lapic_eoi(void) {
     lapic_write(LAPIC_EOI, 0);
 }

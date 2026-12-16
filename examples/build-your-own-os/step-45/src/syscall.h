@@ -16,6 +16,9 @@
 #define SYS_CLOSE       8   /* close(file)                               */
 #define SYS_ARGS        9   /* args(buffer, size) -> length              */
 #define SYS_GETENV     10   /* getenv(name, buffer, size) -> length      */
+#define SYS_BUGGY_PEEK 11   /* demo only: a kernel bug that reads a pointer (step 39) */
+#define SYS_BUGGY_CALL 12   /* demo only: a kernel bug that calls a pointer (step 39) */
+#define SYS_MEMORY     13   /* memory(pages) -> address: resize the heap (step 44) */
 
 /* The standard file descriptors every program starts with. */
 #define STDIN  0

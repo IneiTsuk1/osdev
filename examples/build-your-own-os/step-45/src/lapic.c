@@ -107,6 +107,14 @@ void lapic_send_ipi(uint32_t lapic_id, uint8_t vector) {
     lapic_write(LAPIC_ICR_LOW, vector | ICR_ASSERT);     /* writing the low half sends it */
 }
 
+void lapic_send_nmi(uint32_t lapic_id) {
+    while (lapic_read(LAPIC_ICR_LOW) & ICR_PENDING) __asm__ volatile ("pause");
+    lapic_write(LAPIC_ICR_HIGH, lapic_id << 24);
+    /* Delivery mode 4 (bits 8-10) is NMI: the vector is ignored, and
+       the CPU runs IDT entry 2 even with interrupts off. */
+    lapic_write(LAPIC_ICR_LOW, (4u << 8) | ICR_ASSERT);
+}
+
 void ipi_received(void) {
     /* Another CPU made a thread ready while we were idle (wake_a_cpu in
        thread.c): look for it at the end of this interrupt. */

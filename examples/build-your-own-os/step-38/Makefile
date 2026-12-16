@@ -46,7 +46,7 @@ myos.iso: build/kernel limine.conf
 
 # Two disks on one IDE channel:
 #   disk 0 (master): root.img, a 32 MiB ext2 image of root/ plus the programs
-#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 16
+#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 12
 DISKFLAGS := -device piix3-ide,id=piix \
              -drive id=root,file=root.img,format=raw,if=none \
              -device ide-hd,drive=root,bus=piix.0,unit=0 \

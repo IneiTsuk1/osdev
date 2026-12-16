@@ -1,8 +1,11 @@
 #include <stdbool.h>
 #include "thread.h"
+#include "lock.h"
 #include "heap.h"
 #include "string.h"
 #include "print.h"
+#include "gdt.h"
+#include "vmm.h"
 
 #define STACK_SIZE 16384
 #define TIME_SLICE 5            /* ticks: 50 ms at 100 Hz */
@@ -16,17 +19,10 @@ static int next_id;
 static int slice_left = TIME_SLICE;
 static volatile bool need_switch;
 
-/* Switch interrupts off, and return whether they were on before. */
-static uint64_t interrupts_off(void) {
-    uint64_t flags;
-    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
-    return flags;
-}
+static struct thread *idle;     /* runs when nobody else can     */
+static uint64_t now_tick;       /* the timer's tick count        */
 
-/* Switch interrupts back on, if they were on when interrupts_off was called. */
-static void interrupts_restore(uint64_t flags) {
-    if (flags & 0x200) __asm__ volatile ("sti" : : : "memory");   /* bit 9: IF */
-}
+static void idle_main(void *arg);
 
 void threads_init(void) {
     struct thread *t = kmalloc(sizeof(struct thread));
@@ -37,6 +33,12 @@ void threads_init(void) {
     t->next = t;                /* a ring of one */
     current = last = t;
     /* No stack to set up: main already runs on the stack Limine gave us. */
+
+    idle = thread_create("idle", idle_main, NULL);
+}
+
+struct thread *thread_current(void) {
+    return current;
 }
 
 /* Every new thread starts here, on its own stack. */
@@ -90,24 +92,102 @@ void thread_yield(void) {
     slice_left = TIME_SLICE;    /* whoever runs next gets a full slice */
     need_switch = false;
 
-    /* Find the next thread in the ring that is ready to run. */
+    /* Find the next thread in the ring that is ready to run. The idle
+       thread only gets a turn when no other thread can run. */
     struct thread *old = current;
-    struct thread *next = old->next;
-    while (next != old && next->state != THREAD_READY) next = next->next;
+    struct thread *next = NULL;
+    for (struct thread *t = old->next; t != old; t = t->next) {
+        if (t != idle && t->state == THREAD_READY) { next = t; break; }
+    }
+    if (next == NULL) next = (old->state == THREAD_RUNNING) ? old : idle;
     if (next != old) {
         if (old->state == THREAD_RUNNING) old->state = THREAD_READY;
         next->state = THREAD_RUNNING;
         current = next;
+        /* If this thread is interrupted in user mode, the CPU will switch
+           to the top of its own kernel stack. (main has no stack of ours,
+           but it never runs in user mode.) */
+        if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
+        /* Load the next thread's address space, unless it is already loaded
+           (writing CR3 flushes the TLB, which costs time). */
+        uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
+        uint64_t loaded;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
+        if (loaded != space) __asm__ volatile ("mov %0, %%cr3" : : "r"(space) : "memory");
         switch_context(&old->rsp, next->rsp);
         /* We get here when another thread switches back to `old`. */
     }
     interrupts_restore(flags);
 }
 
-void scheduler_tick(void) {
+void scheduler_tick(uint64_t now) {
+    now_tick = now;
     if (current == NULL) return;        /* threads_init has not run yet */
     current->cpu_ticks++;
     if (--slice_left <= 0) need_switch = true;
+
+    /* Wake every sleeping thread whose time has come. */
+    struct thread *t = current;
+    do {
+        if (t->state == THREAD_SLEEPING && now >= t->wake_tick) {
+            t->state = THREAD_READY;
+            if (current == idle) need_switch = true;   /* don't keep it waiting */
+        }
+        t = t->next;
+    } while (t != current);
+}
+
+void thread_sleep(uint64_t ms) {
+    uint64_t flags = interrupts_off();
+    current->wake_tick = now_tick + (ms + 9) / 10;    /* 10 ms per tick, rounded up */
+    current->state = THREAD_SLEEPING;
+    thread_yield();
+    interrupts_restore(flags);
+}
+
+void thread_block(void) {
+    current->state = THREAD_BLOCKED;
+    thread_yield();
+}
+
+void thread_unblock(struct thread *t) {
+    uint64_t flags = interrupts_off();
+    if (t->state == THREAD_BLOCKED) {
+        t->state = THREAD_READY;
+        if (current == idle) need_switch = true;
+    }
+    interrupts_restore(flags);
+}
+
+/* Free the stacks and records of finished threads. Only the idle thread
+   calls this, so it never frees the stack it is running on. */
+static void reap_dead_threads(void) {
+    uint64_t flags = interrupts_off();
+    struct thread *prev = current;
+    struct thread *t = current->next;
+    while (t != current) {
+        struct thread *following = t->next;
+        if (t->state == THREAD_DEAD) {
+            prev->next = following;             /* unlink it from the ring */
+            if (last == t) last = prev;
+            if (t->address_space) vmm_free_address_space(t->address_space);
+            kfree(t->stack);
+            kfree(t);
+        } else {
+            prev = t;
+        }
+        t = following;
+    }
+    interrupts_restore(flags);
+}
+
+/* The idle thread: tidy up, then sleep the CPU until the next interrupt. */
+static void idle_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        reap_dead_threads();
+        __asm__ volatile ("hlt");
+    }
 }
 
 void thread_preempt(void) {
@@ -118,6 +198,18 @@ void thread_exit(void) {
     current->state = THREAD_DEAD;
     thread_yield();
     for (;;) __asm__ volatile ("hlt");   /* never reached: nobody runs a dead thread */
+}
+
+bool thread_exists(int id) {
+    uint64_t flags = interrupts_off();
+    bool found = false;
+    struct thread *t = current;
+    do {
+        if (t->id == id && t->state != THREAD_DEAD) found = true;
+        t = t->next;
+    } while (t != current);
+    interrupts_restore(flags);
+    return found;
 }
 
 int threads_alive(void) {
@@ -133,7 +225,7 @@ int threads_alive(void) {
 }
 
 void thread_list(void) {
-    static const char *names[] = { "ready  ", "running", "dead   " };
+    static const char *names[] = { "ready   ", "running ", "sleeping", "blocked ", "dead    " };
     uint64_t flags = interrupts_off();   /* keep the ring still while we walk it */
     struct thread *t = current;
     do {

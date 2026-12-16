@@ -5,6 +5,7 @@
 #include "string.h"
 #include "print.h"
 #include "gdt.h"
+#include "vmm.h"
 
 #define STACK_SIZE 16384
 #define TIME_SLICE 5            /* ticks: 50 ms at 100 Hz */
@@ -107,6 +108,12 @@ void thread_yield(void) {
            to the top of its own kernel stack. (main has no stack of ours,
            but it never runs in user mode.) */
         if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
+        /* Load the next thread's address space, unless it is already loaded
+           (writing CR3 flushes the TLB, which costs time). */
+        uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
+        uint64_t loaded;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
+        if (loaded != space) __asm__ volatile ("mov %0, %%cr3" : : "r"(space) : "memory");
         switch_context(&old->rsp, next->rsp);
         /* We get here when another thread switches back to `old`. */
     }
@@ -163,6 +170,8 @@ static void reap_dead_threads(void) {
         if (t->state == THREAD_DEAD) {
             prev->next = following;             /* unlink it from the ring */
             if (last == t) last = prev;
+            if (t->address_space) vmm_free_address_space(t->address_space);
+            for (int i = 0; i < MAX_FILES; i++) kfree(t->files[i]);   /* files left open */
             kfree(t->stack);
             kfree(t);
         } else {
@@ -202,6 +211,27 @@ bool thread_exists(int id) {
     } while (t != current);
     interrupts_restore(flags);
     return found;
+}
+
+bool thread_kill(int id) {
+    uint64_t flags = interrupts_off();
+    bool killed = false;
+    struct thread *t = current->next;            /* never the running thread */
+    while (t != current) {
+        /* Only user programs: kernel threads may be holding things that
+           would never be given back. A user thread that is not running is
+           ready, asleep in a system call, or waiting for its turn, and
+           holds no locks (spinlocks keep interrupts off), so it is safe
+           to stop it where it is. */
+        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD) {
+            t->state = THREAD_DEAD;              /* the idle thread frees it */
+            killed = true;
+            break;
+        }
+        t = t->next;
+    }
+    interrupts_restore(flags);
+    return killed;
 }
 
 int threads_alive(void) {

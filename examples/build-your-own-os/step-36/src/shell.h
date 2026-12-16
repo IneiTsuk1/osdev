@@ -19,6 +19,7 @@ extern const struct command system_commands[];   /* cmd_system.c */
 extern const struct command file_commands[];     /* cmd_files.c  */
 extern const struct command text_commands[];     /* cmd_text.c   */
 extern const struct command edit_commands[];     /* edit.c       */
+extern const struct command tar_commands[];      /* tar.c        */
 
 #define MAX_ARGS 256                /* words after * and {1..9} are expanded */
 

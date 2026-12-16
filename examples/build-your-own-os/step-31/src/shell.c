@@ -9,6 +9,7 @@
 #include "path.h"
 #include "heap.h"
 #include "match.h"
+#include "vars.h"
 
 static bool disk_ready;
 static bool files_ready;
@@ -20,6 +21,7 @@ const char *shell_cwd(void) {
 
 void shell_set_cwd(const char *path) {
     memcpy(cwd, path, strlen(path) + 1);         /* already a full path */
+    var_set("PWD", cwd, true);                   /* $PWD follows it */
 }
 
 bool shell_path(const char *input, char *out) {
@@ -35,15 +37,30 @@ static bool have_piped_input;       /* is there a pipe into this command?   */
 static const char *piped_data;      /* what came down it (may be NULL)      */
 static size_t piped_length;
 
+static int command_status;          /* the running command's exit code */
+
 void shell_failed(void) {
     command_failed = true;
+    if (command_status == 0) command_status = 1;
+}
+
+void shell_exit_status(int code) {
+    command_status = code;
+    command_failed = code != 0;
+}
+
+bool shell_piped_input(const char **data, size_t *length) {
+    if (!have_piped_input) return false;
+    *data = piped_data ? piped_data : "";
+    *length = piped_length;
+    return true;
 }
 
 void shell_error(const char *format, ...) {
-    command_failed = true;
+    shell_failed();
     va_list args;
     va_start(args, format);
-    kvprintf_screen(format, args);
+    kvprintf_error(format, args);
     va_end(args);
 }
 
@@ -104,17 +121,102 @@ static void cmd_clear(int argc, char **argv) {
     console_clear();
 }
 
+/* true and false do nothing but succeed or fail: handy with && and ||. */
+static void cmd_true(int argc, char **argv) {
+    (void)argc; (void)argv;
+}
+
+static void cmd_false(int argc, char **argv) {
+    (void)argc; (void)argv;
+    shell_failed();
+}
+
+/* ---- Variables ------------------------------------------------------------ */
+
+static void print_variable(const char *name, const char *value, bool exported) {
+    (void)exported;
+    kprintf("%s=%s\n", name, value);
+}
+
+static void print_exported(const char *name, const char *value, bool exported) {
+    if (exported) kprintf("%s=%s\n", name, value);
+}
+
+/* "NAME=value": set NAME. Returns false (after an error) if it cannot. */
+static bool assign(const char *word, bool exported) {
+    const char *equals = word;
+    while (*equals && *equals != '=') equals++;
+    char name[VAR_NAME_MAX];
+    size_t length = equals - word;
+    if (!var_valid_name(word, length)) {
+        shell_error("Not a valid variable name: %s\n", word);
+        return false;
+    }
+    memcpy(name, word, length);
+    name[length] = '\0';
+    if (!var_set(name, *equals ? equals + 1 : "", exported)) {
+        shell_error("%s: value too long, or too many variables\n", name);
+        return false;
+    }
+    return true;
+}
+
+/* Is `word` an assignment such as "NAME=value"? */
+static bool is_assignment(const char *word) {
+    size_t length = 0;
+    while (word[length] && word[length] != '=') length++;
+    return word[length] == '=' && var_valid_name(word, length);
+}
+
+static void cmd_set(int argc, char **argv) {
+    (void)argc; (void)argv;
+    var_each(print_variable);
+}
+
+static void cmd_env(int argc, char **argv) {
+    (void)argc; (void)argv;
+    var_each(print_exported);
+}
+
+static void cmd_export(int argc, char **argv) {
+    if (argc == 1) {                             /* just "export": list them */
+        var_each(print_exported);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (is_assignment(argv[i])) assign(argv[i], true);    /* export NAME=value */
+        else if (!var_export(argv[i])) shell_error("export: no variable called %s\n", argv[i]);
+    }
+}
+
+static void cmd_unset(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (!var_unset(argv[i])) shell_error("unset: no variable called %s\n", argv[i]);
+    }
+}
+
 static const struct command shell_commands[] = {
     { "help",    "help [COMMAND]", "list the commands, or explain one", NEEDS_NOTHING, cmd_help },
     { "man",     "man COMMAND",    "the manual page for a command (or: COMMAND --help)", NEEDS_NOTHING, cmd_man },
     { "history", "history",        "list the commands you typed, numbered for !N", NEEDS_NOTHING, cmd_history },
+    { "set",     "set",            "list the shell's variables",    NEEDS_NOTHING, cmd_set },
+    { "export",  "export [NAME[=VALUE]]...", "give variables to programs too (no NAME: list them)", NEEDS_NOTHING, cmd_export },
+    { "unset",   "unset NAME...",  "remove variables",              NEEDS_NOTHING, cmd_unset },
+    { "env",     "env",            "list the exported variables",   NEEDS_NOTHING, cmd_env },
+    { "true",    "true",           "do nothing, and succeed",       NEEDS_NOTHING, cmd_true },
+    { "false",   "false",          "do nothing, and fail",          NEEDS_NOTHING, cmd_false },
     { "clear",   "clear",          "clear the screen (or press Ctrl+L)", NEEDS_NOTHING, cmd_clear },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };
 
 /* Every table of commands, searched in this order. */
 static const struct command *const tables[] = {
-    shell_commands, system_commands, file_commands, text_commands,
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+    tar_commands,
 };
 #define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
 
@@ -142,7 +244,8 @@ static void cmd_help(int argc, char **argv) {
         }
     }
     kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
-    kprintf("Join commands: A && B, A | B, A > FILE, A >> FILE. Quote with \"...\".\n");
+    kprintf("Join commands: A && B, A || B, A ; B, A | B. Quote with \"...\".\n");
+    kprintf("Redirect: A > FILE, A >> FILE, A < FILE, A 2> FILE, A 2>> FILE.\n");
     kprintf("Patterns: * and ? match names, {1..10} counts. Try: man ls\n");
 }
 
@@ -230,44 +333,188 @@ enum token_kind {
     TOKEN_WORD,
     TOKEN_PIPE,                     /* |   the output of one is the input of the next */
     TOKEN_AND,                      /* &&  run the next only if this one worked       */
+    TOKEN_OR,                       /* ||  run the next only if this one failed       */
+    TOKEN_THEN,                     /* ;   run the next whatever happened             */
     TOKEN_TO_FILE,                  /* >   output into a file, replacing it            */
     TOKEN_ADD_TO_FILE,              /* >>  output onto the end of a file               */
+    TOKEN_FROM_FILE,                /* <   input from a file                           */
+    TOKEN_ERRORS_TO_FILE,           /* 2>  errors into a file, replacing it            */
+    TOKEN_ADD_ERRORS_TO_FILE,       /* 2>> errors onto the end of a file               */
+};
+
+/* How each operator is written, for error messages. */
+static const char *const operator_names[] = {
+    [TOKEN_PIPE] = "|", [TOKEN_AND] = "&&", [TOKEN_OR] = "||", [TOKEN_THEN] = ";",
+    [TOKEN_TO_FILE] = ">", [TOKEN_ADD_TO_FILE] = ">>", [TOKEN_FROM_FILE] = "<",
+    [TOKEN_ERRORS_TO_FILE] = "2>", [TOKEN_ADD_ERRORS_TO_FILE] = "2>>",
 };
 
 struct token {
     enum token_kind kind;
-    char *text;                     /* TOKEN_WORD: the word, without its quotes */
-    bool quoted;                    /* quoted words are not expanded            */
+    const char *source;             /* TOKEN_WORD: where the word starts in the line */
 };
 
-#define MAX_TOKENS 64
-static char token_space[LINE_MAX * 2];  /* the words, each ending in '\0' */
+/* Where a word's text is built: a buffer, its size, and how much is used. */
+struct sink {
+    char *data;
+    size_t size, used;
+};
 
-static bool is_operator(char c) {
-    return c == '|' || c == '&' || c == '>';
+/* The result of the last command, as $?: 0 if it worked, otherwise the
+   program's exit code, or 1. */
+static int last_status;
+
+/* Add one character to the word being built. */
+static bool add_char(struct sink *s, char c) {
+    if (s->used == s->size) {
+        shell_error("A word is too long once its variables are filled in\n");
+        return false;
+    }
+    s->data[s->used++] = c;
+    return true;
 }
 
-/* Every | and && needs a command on both sides: "ls |" and "a && && b"
-   are mistakes. Check the whole line before running any of it. */
+static bool add_string(struct sink *s, const char *text) {
+    while (*text) if (!add_char(s, *text++)) return false;
+    return true;
+}
+
+static bool is_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* *p points at a '$'. Add the value it stands for, and move *p past it:
+   $NAME, ${NAME}, or $? for the last command's result. A '$' that is not
+   followed by a name stays a '$'. A variable that does not exist is empty. */
+static bool add_variable(struct sink *s, const char **p) {
+    const char *after = *p + 1;
+    if (*after == '?') {
+        *p = after + 1;
+        char digits[12];
+        int count = 0;
+        unsigned value = last_status < 0 ? -last_status : last_status;
+        do digits[count++] = '0' + value % 10; while ((value /= 10) > 0);
+        if (last_status < 0 && !add_char(s, '-')) return false;
+        while (count > 0) if (!add_char(s, digits[--count])) return false;
+        return true;
+    }
+    const char *name = after;
+    size_t length = 0;
+    if (*after == '{') {                         /* ${NAME}: the name ends at '}' */
+        name = after + 1;
+        while (name[length] && name[length] != '}') length++;
+        if (name[length] != '}' || !var_valid_name(name, length)) {
+            shell_error("Bad ${...}: write it as ${NAME}\n");
+            return false;
+        }
+        *p = name + length + 1;
+    } else {
+        while (is_name_char(name[length])) length++;
+        if (length == 0 || (name[0] >= '0' && name[0] <= '9')) {
+            *p = after;
+            return add_char(s, '$');             /* just a dollar sign */
+        }
+        *p = name + length;
+    }
+    const char *value = var_get(name, length);
+    return value == NULL || add_string(s, value);
+}
+
+static bool is_operator(char c) {
+    return c == '|' || c == '&' || c == '>' || c == '<' || c == ';';
+}
+
+/* Operators that join two commands, rather than redirect one. */
+static bool joins_commands(enum token_kind kind) {
+    return kind == TOKEN_PIPE || kind == TOKEN_AND || kind == TOKEN_OR || kind == TOKEN_THEN;
+}
+
+/* Copy the word that starts at *p into `s`, without its quotes, filling in
+   variables everywhere but inside '...', and move *p past it. *quoted
+   says if any part was quoted (quoted words are not expanded further). */
+static bool build_word(const char **p, struct sink *s, bool *quoted) {
+    const char *q = *p;
+    *quoted = false;
+    /* "~" at the start of a word is the home directory: ~ and ~/notes. */
+    if (q[0] == '~' && (q[1] == '/' || q[1] == ' ' || q[1] == '\0' || is_operator(q[1]))) {
+        const char *home = var_get("HOME", 4);
+        if (!add_string(s, home ? home : HOME_DIR)) return false;
+        q++;
+    }
+    while (*q && *q != ' ' && !is_operator(*q)) {
+        bool ok = true;
+        if (*q == '\'') {                         /* '...': every character as it is */
+            q++;
+            *quoted = true;
+            while (ok && *q && *q != '\'') ok = add_char(s, *q++);
+            if (ok && *q != '\'') {
+                shell_error("Missing closing '\n");
+                return false;
+            }
+            q++;
+        } else if (*q == '"') {                   /* "...": spaces kept, $ filled in */
+            q++;
+            *quoted = true;
+            while (ok && *q && *q != '"') {
+                if (*q == '$') ok = add_variable(s, &q);
+                else if (*q == '\\' && (q[1] == '"' || q[1] == '$' || q[1] == '\\')) {
+                    ok = add_char(s, q[1]);       /* \" \$ and \\ inside quotes */
+                    q += 2;
+                } else ok = add_char(s, *q++);
+            }
+            if (ok && *q != '"') {
+                shell_error("Missing closing \"\n");
+                return false;
+            }
+            q++;
+        } else if (*q == '\\' && q[1]) {         /* \x: the next character as it is */
+            *quoted = true;
+            ok = add_char(s, q[1]);
+            q += 2;
+        } else if (*q == '$') {
+            ok = add_variable(s, &q);
+        } else {
+            ok = add_char(s, *q++);
+        }
+        if (!ok) return false;
+    }
+    *p = q;
+    return true;
+}
+
+/* The text of word token `t`, built now, so that variables have the value
+   they have now: in "cd x; echo $PWD", $PWD is read after cd has run. */
+static bool word_text(const struct token *t, char *out, size_t size, bool *quoted) {
+    struct sink s = { out, size - 1, 0 };
+    const char *p = t->source;
+    if (!build_word(&p, &s, quoted)) return false;
+    out[s.used] = '\0';
+    return true;
+}
+
+/* Every |, && and || needs a command on both sides: "ls |" and
+   "a && && b" are mistakes. ";" only needs one before it, so "ls;" is
+   fine. Check the whole line before running any of it. */
 static bool check_operators(const struct token *tokens, int count) {
     for (int i = 0; i < count; i++) {
-        if (tokens[i].kind != TOKEN_PIPE && tokens[i].kind != TOKEN_AND) continue;
+        if (!joins_commands(tokens[i].kind)) continue;
         bool before = i > 0 && tokens[i - 1].kind == TOKEN_WORD;
-        bool after = i + 1 < count && tokens[i + 1].kind != TOKEN_PIPE &&
-                     tokens[i + 1].kind != TOKEN_AND;
+        bool after = i + 1 < count && !joins_commands(tokens[i + 1].kind);
+        if (tokens[i].kind == TOKEN_THEN && i + 1 == count) after = true;
         if (!before || !after) {
-            shell_error("%s needs a command on both sides\n",
-                        tokens[i].kind == TOKEN_PIPE ? "|" : "&&");
+            shell_error("%s needs a command on both sides\n", operator_names[tokens[i].kind]);
             return false;
         }
     }
     return true;
 }
 
-/* Cut `line` into tokens. Returns how many, or -1 after printing an error. */
+/* Cut `line` into tokens. Returns how many, or -1 after printing an error.
+   Words are only checked here, for closing quotes; their text is built
+   when their command runs. */
+#define MAX_TOKENS 64
 static int tokenize(const char *line, struct token *tokens) {
     int count = 0;
-    size_t used = 0;
     const char *p = line;
     for (;;) {
         while (*p == ' ') p++;
@@ -277,35 +524,30 @@ static int tokenize(const char *line, struct token *tokens) {
             return -1;
         }
         struct token *t = &tokens[count++];
-        t->text = NULL;
-        t->quoted = false;
-        if (p[0] == '&' && p[1] == '&') { t->kind = TOKEN_AND;         p += 2; continue; }
-        if (p[0] == '>' && p[1] == '>') { t->kind = TOKEN_ADD_TO_FILE; p += 2; continue; }
-        if (p[0] == '>')                { t->kind = TOKEN_TO_FILE;     p += 1; continue; }
-        if (p[0] == '|' && p[1] != '|') { t->kind = TOKEN_PIPE;        p += 1; continue; }
-        if (is_operator(p[0])) {
-            shell_error("%c%c is not supported here (try && or |)\n", p[0], p[1]);
+        t->source = NULL;
+        /* Longest first: "2>>" before "2>", "||" before "|". "2>" only
+           counts at the start of a word, so "file2>x" is file2 then >. */
+        if (p[0] == '2' && p[1] == '>' && p[2] == '>') { t->kind = TOKEN_ADD_ERRORS_TO_FILE; p += 3; continue; }
+        if (p[0] == '2' && p[1] == '>')  { t->kind = TOKEN_ERRORS_TO_FILE; p += 2; continue; }
+        if (p[0] == '&' && p[1] == '&')  { t->kind = TOKEN_AND;         p += 2; continue; }
+        if (p[0] == '|' && p[1] == '|')  { t->kind = TOKEN_OR;          p += 2; continue; }
+        if (p[0] == '>' && p[1] == '>')  { t->kind = TOKEN_ADD_TO_FILE; p += 2; continue; }
+        if (p[0] == '>')                 { t->kind = TOKEN_TO_FILE;     p += 1; continue; }
+        if (p[0] == '<')                 { t->kind = TOKEN_FROM_FILE;   p += 1; continue; }
+        if (p[0] == '|')                 { t->kind = TOKEN_PIPE;        p += 1; continue; }
+        if (p[0] == ';')                 { t->kind = TOKEN_THEN;        p += 1; continue; }
+        if (p[0] == '&') {
+            shell_error("& on its own (run in the background) is not supported: use start\n");
             return -1;
         }
-        /* A word: runs until a space or an operator, outside quotes.
-           Quotes can sit inside a word: say"hello world" is one word. */
+        /* A word. Build it once into a scratch buffer, only to find where
+           it ends and to catch a missing quote now. */
+        static char scratch[1024];
+        struct sink s = { scratch, sizeof(scratch), 0 };
+        bool quoted;
         t->kind = TOKEN_WORD;
-        t->text = token_space + used;
-        while (*p && *p != ' ' && !is_operator(*p)) {
-            if (*p == '"' || *p == '\'') {
-                char quote = *p++;
-                t->quoted = true;
-                while (*p && *p != quote) token_space[used++] = *p++;
-                if (*p != quote) {
-                    shell_error("Missing closing %c\n", quote);
-                    return -1;
-                }
-                p++;
-            } else {
-                token_space[used++] = *p++;
-            }
-        }
-        token_space[used++] = '\0';
+        t->source = p;
+        if (!build_word(&p, &s, &quoted)) return -1;
     }
 }
 
@@ -443,6 +685,17 @@ static bool expand_word(struct words *w, const char *word) {
 
 static bool run_words(struct words *w) {
     if (w->argc == 0) return true;               /* only "> file": nothing to run */
+    /* A line of nothing but NAME=value words sets variables. */
+    int assignments = 0;
+    while (assignments < w->argc && is_assignment(w->argv[assignments])) assignments++;
+    if (assignments == w->argc) {
+        for (int i = 0; i < w->argc; i++) assign(w->argv[i], false);
+        return !command_failed;
+    }
+    if (assignments > 0) {
+        shell_error("NAME=value before a command is not supported: set it on its own first\n");
+        return false;
+    }
     const struct command *c = find_command(w->argv[0]);
     if (c == NULL) {
         shell_error("Unknown command: %s (type help)\n", w->argv[0]);
@@ -458,6 +711,23 @@ static bool run_words(struct words *w) {
     return !command_failed;
 }
 
+/* Where one command's input, output and errors come from and go to. */
+struct redirects {
+    const char *input;              /* "< file", or NULL           */
+    const char *output;             /* "> file" or ">> file"       */
+    bool append_output;
+    const char *errors;             /* "2> file" or "2>> file"     */
+    bool append_errors;
+};
+
+/* Write what was caught into the file a redirect named. */
+static bool save_caught(const char *file, struct captured *caught, bool append) {
+    bool ok = shell_write_file(file, caught->data ? caught->data : "", caught->length, append);
+    kfree(caught->data);
+    *caught = (struct captured){ NULL, 0, 0 };
+    return ok;
+}
+
 /* Run one command of a pipeline: the tokens up to a "|" or the end.
    `input` is what the command before it printed (NULL if there was none).
    With `to_pipe`, what this one prints is caught in *output for the next. */
@@ -466,45 +736,77 @@ static bool run_stage(struct token *tokens, int count, const struct captured *in
     static struct words w;
     w.argc = 0;
     word_used = 0;
-    const char *file = NULL;                     /* "> file" or ">> file" */
-    bool append = false;
+    struct redirects r = { NULL, NULL, false, NULL, false };
     for (int i = 0; i < count; i++) {
-        if (tokens[i].kind == TOKEN_WORD) {
-            bool ok = tokens[i].quoted ? add_word(&w, tokens[i].text, strlen(tokens[i].text))
-                                       : expand_word(&w, tokens[i].text);
+        enum token_kind kind = tokens[i].kind;
+        if (kind == TOKEN_WORD) {
+            char text[1024];
+            bool quoted;
+            if (!word_text(&tokens[i], text, sizeof(text), &quoted)) return false;
+            bool ok = quoted ? add_word(&w, text, strlen(text)) : expand_word(&w, text);
             if (!ok) return false;
             continue;
         }
-        /* > or >>: the next token is the file's name. */
+        /* A redirect: the next token is the file's name. */
         if (i + 1 == count || tokens[i + 1].kind != TOKEN_WORD) {
-            shell_error("%s needs a file name after it\n",
-                        tokens[i].kind == TOKEN_TO_FILE ? ">" : ">>");
+            shell_error("%s needs a file name after it\n", operator_names[kind]);
             return false;
         }
-        append = tokens[i].kind == TOKEN_ADD_TO_FILE;
-        file = tokens[++i].text;
+        /* Each kind of redirect keeps its file name in a buffer of its own. */
+        static char names[3][PATH_MAX];
+        char *file = names[kind == TOKEN_FROM_FILE ? 0 :
+                           kind == TOKEN_TO_FILE || kind == TOKEN_ADD_TO_FILE ? 1 : 2];
+        bool quoted;
+        if (!word_text(&tokens[++i], file, PATH_MAX, &quoted)) return false;
+        if (kind == TOKEN_FROM_FILE) {
+            r.input = file;
+        } else if (kind == TOKEN_TO_FILE || kind == TOKEN_ADD_TO_FILE) {
+            r.output = file;
+            r.append_output = kind == TOKEN_ADD_TO_FILE;
+        } else {
+            r.errors = file;
+            r.append_errors = kind == TOKEN_ADD_ERRORS_TO_FILE;
+        }
     }
-    /* Catch the output if it goes on to a pipe or into a file. */
-    struct captured caught = { NULL, 0, 0 };
-    bool catching = to_pipe || file != NULL;
-    if (catching) print_capture_start(&caught);
+
+    /* "< file": the file's text is the input, in place of any pipe. */
+    struct captured from_file = { NULL, 0, 0 };
+    if (r.input) {
+        char path[PATH_MAX];
+        struct vfs_node file;
+        if (!shell_path(r.input, path)) return false;
+        if (!vfs_find(path, &file) || file.is_directory ||
+            (from_file.data = (char *)vfs_read_file(&file)) == NULL) {
+            shell_error("%s: cannot read it\n", r.input);
+            return false;
+        }
+        from_file.length = file.size;
+        input = &from_file;
+    }
+
+    /* Catch the output if it goes on to a pipe or into a file, and the
+       errors if they go into a file. */
+    struct captured caught = { NULL, 0, 0 }, caught_errors = { NULL, 0, 0 };
+    bool catch_output = to_pipe || r.output != NULL;
+    if (catch_output || r.errors) {
+        print_capture_start(catch_output ? &caught : NULL, r.errors ? &caught_errors : NULL);
+    }
     have_piped_input = input != NULL;
     piped_data = input ? input->data : NULL;
     piped_length = input ? input->length : 0;
     command_failed = false;
+    command_status = 0;
 
     bool ok = run_words(&w);
 
-    if (catching) print_capture_stop();
+    print_capture_stop();
     have_piped_input = false;
-    if (file != NULL) {                          /* "> file": the output goes there */
-        if (!shell_write_file(file, caught.data ? caught.data : "", caught.length, append)) {
-            ok = false;
-        }
-        kfree(caught.data);
-        caught = (struct captured){ NULL, 0, 0 };   /* nothing left for a pipe */
-    }
-    if (to_pipe) *output = caught;
+    kfree(from_file.data);
+    /* Save the errors first: if writing the output fails, that error
+       message should still reach the screen. */
+    if (r.errors && !save_caught(r.errors, &caught_errors, r.append_errors)) ok = false;
+    if (r.output && !save_caught(r.output, &caught, r.append_output)) ok = false;
+    if (to_pipe) *output = caught;               /* empty after "> file" */
     else kfree(caught.data);
     return ok;
 }
@@ -530,16 +832,30 @@ static bool run_pipeline(struct token *tokens, int count) {
     }
 }
 
-/* Run a whole line: "A && B && C" runs each while the one before worked. */
+/* Run a whole line. ";" splits it into lists that always run. Inside a
+   list, "&&" runs the next pipeline only if the last one that ran worked,
+   and "||" only if it failed. So "cd x && ls || echo no" prints "no" if
+   either cd or ls failed, just as in bash. */
 static void run_line(const char *line) {
     static struct token tokens[MAX_TOKENS];
     int count = tokenize(line, tokens);
     if (count < 0 || !check_operators(tokens, count)) return;
+    bool worked = true;
+    enum token_kind before = TOKEN_THEN;         /* what joins this pipeline to the last */
     int start = 0;
     while (start < count) {
         int end = start;
-        while (end < count && tokens[end].kind != TOKEN_AND) end++;
-        if (!run_pipeline(tokens + start, end - start)) return;   /* stop at a failure */
+        while (end < count && tokens[end].kind != TOKEN_AND &&
+               tokens[end].kind != TOKEN_OR && tokens[end].kind != TOKEN_THEN) end++;
+        bool run = before == TOKEN_THEN || (before == TOKEN_AND && worked) ||
+                   (before == TOKEN_OR && !worked);
+        if (run) {
+            worked = run_pipeline(tokens + start, end - start);
+            /* For $?: 0, or the failed command's code (at least 1). */
+            last_status = worked ? 0 : command_status ? command_status : 1;
+        }
+        if (end == count) break;
+        before = tokens[end].kind;
         start = end + 1;
     }
 }
@@ -565,20 +881,42 @@ static bool expand_history(char *line) {
     return true;
 }
 
+/* Build the prompt from $PS1: \u is the user, \w the working directory.
+   The default, "\u:\w> ", gives "root:/home> ". */
+static void make_prompt(char *out, size_t size) {
+    const char *format = var_get("PS1", 3);
+    const char *user = var_get("USER", 4);
+    if (format == NULL) format = "\\u:\\w> ";
+    size_t used = 0;
+    for (const char *p = format; *p && used + 1 < size; p++) {
+        const char *insert = NULL;
+        if (p[0] == '\\' && p[1] == 'u') insert = user ? user : "";
+        if (p[0] == '\\' && p[1] == 'w') insert = cwd;
+        if (insert == NULL) {
+            out[used++] = *p;
+            continue;
+        }
+        for (; *insert && used + 1 < size; insert++) out[used++] = *insert;
+        p++;                                     /* skip the letter after '\' */
+    }
+    out[used] = '\0';
+}
+
 void shell_run(bool have_disk, bool have_files) {
     char line[LINE_MAX];
-    char prompt[PATH_MAX + 8];
+    char prompt[PATH_MAX + VAR_VALUE_MAX];
     disk_ready = have_disk;
     files_ready = have_files;
+    /* The variables every Unix shell starts with. */
+    var_set("HOME", HOME_DIR, true);
+    var_set("USER", "root", true);
+    var_set("PS1", "\\u:\\w> ", false);
+    shell_set_cwd("/");                          /* sets $PWD */
     struct vfs_node home;                        /* start at home, if there is one */
     if (files_ready && vfs_find(HOME_DIR, &home) && home.is_directory) shell_set_cwd(HOME_DIR);
     kprintf("\nType help and press Enter.\n");
     for (;;) {
-        /* The prompt shows where you are, such as "root:/home> ". */
-        size_t n = strlen(cwd);
-        memcpy(prompt, "root:", 5);
-        memcpy(prompt + 5, cwd, n);
-        memcpy(prompt + 5 + n, "> ", 3);
+        make_prompt(prompt, sizeof(prompt));
         enum line_result result = line_read(prompt, line, complete);
         if (result == LINE_END) {
             kprintf("(Ctrl+D ends a session, but this shell is all there is. Type reboot to restart.)\n");

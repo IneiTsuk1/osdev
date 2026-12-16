@@ -9,16 +9,39 @@
 #include "string.h"
 #include "print.h"
 #include "path.h"
+#include "line.h"
 
 #define WRITE_MAX 4096              /* the most one write may print      */
 #define IO_MAX    65536             /* the most one read or write may move */
 
+/* What a file descriptor stands for. */
+enum file_kind {
+    FILE_DISK,                      /* a file on a disk, from open      */
+    FILE_INPUT,                     /* standard input: a pipe or keys   */
+    FILE_OUTPUT,                    /* standard output                  */
+    FILE_ERRORS,                    /* standard error                   */
+};
+
 /* A file a program has opened. Its number is its slot in thread->files. */
 struct open_file {
-    struct vfs_node node;
+    enum file_kind kind;
+    struct vfs_node node;           /* FILE_DISK only                    */
     uint64_t offset;                /* where the next read or write goes */
     int mode;                       /* OPEN_READ, OPEN_WRITE or OPEN_APPEND */
 };
+
+bool syscall_open_standard(struct thread *t) {
+    static const enum file_kind kinds[3] = { FILE_INPUT, FILE_OUTPUT, FILE_ERRORS };
+    for (int fd = 0; fd < 3; fd++) {
+        struct open_file *f = kmalloc(sizeof(*f));
+        if (f == NULL) return false;             /* the reaper frees the others */
+        memset(f, 0, sizeof(*f));
+        f->kind = kinds[fd];
+        f->mode = fd == STDIN ? OPEN_READ : OPEN_WRITE;
+        t->files[fd] = f;
+    }
+    return true;
+}
 
 /* Is every byte from `address` to `address + length` user memory?
    Never trust a pointer from a user program: it could point into the
@@ -51,10 +74,55 @@ static struct open_file *get_file(uint64_t fd) {
     return thread_current()->files[fd];
 }
 
+/* The old print call: the same as writing to standard output. */
 static int64_t sys_write(uint64_t text, uint64_t length) {
     if (length > WRITE_MAX || !user_buffer_ok(text, length, false)) return -1;
-    const char *p = (const char *)text;
-    for (uint64_t i = 0; i < length; i++) kprintf("%c", p[i]);
+    print_bytes((const char *)text, length, false);
+    return length;
+}
+
+/* Lines typed for a program's standard input, and how far it has read. */
+static char typed[LINE_MAX + 1];
+static size_t typed_length, typed_offset;
+
+/* End the running program with `code`, telling whoever waits for it. */
+static __attribute__((noreturn)) void exit_program(int64_t code) {
+    struct thread *t = thread_current();
+    if (t->exit_code) *t->exit_code = code;
+    if (t->prints_for == NULL) {                 /* started with "start": say so */
+        kprintf("[kernel] thread %d exited with code %ld\n", t->id, code);
+    }
+    thread_exit();                               /* the idle thread frees its files */
+}
+
+/* Read standard input: from the pipe, or a line at a time from the
+   keyboard, or nothing at all for a program running in the background. */
+static int64_t read_input(char *buffer, uint64_t length) {
+    struct thread *t = thread_current();
+    if (t->input) {
+        uint64_t left = t->input_length - t->input_offset;
+        if (length > left) length = left;
+        memcpy(buffer, t->input + t->input_offset, length);
+        t->input_offset += length;
+        return length;                           /* 0 at the end: end of file */
+    }
+    if (!t->keyboard_input) return 0;
+    if (typed_offset == typed_length) {          /* nothing left: read a line */
+        char line[LINE_MAX];
+        t->reading_keyboard = true;
+        enum line_result result = line_read("", line, NULL);
+        t->reading_keyboard = false;
+        if (result == LINE_CANCELLED) exit_program(130);   /* Ctrl+C */
+        if (result == LINE_END) return 0;                   /* Ctrl+D */
+        typed_length = strlen(line);
+        memcpy(typed, line, typed_length);
+        typed[typed_length++] = '\n';
+        typed_offset = 0;
+    }
+    uint64_t left = typed_length - typed_offset;
+    if (length > left) length = left;
+    memcpy(buffer, typed + typed_offset, length);
+    typed_offset += length;
     return length;
 }
 
@@ -73,6 +141,7 @@ static int64_t sys_open(uint64_t path_address, uint64_t mode) {
 
     struct open_file *f = kmalloc(sizeof(*f));
     if (f == NULL) return -1;
+    f->kind = FILE_DISK;
     bool exists = vfs_find(path, &f->node);
     bool ok;
     if (mode == OPEN_READ) {
@@ -98,6 +167,7 @@ static int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
     if (f == NULL || f->mode != OPEN_READ) return -1;
     if (length > IO_MAX) length = IO_MAX;
     if (!user_buffer_ok(buffer, length, true)) return -1;
+    if (f->kind == FILE_INPUT) return read_input((char *)buffer, length);
     /* The program's address space is loaded, so the driver can copy
        straight into its buffer. */
     int64_t n = vfs_read(&f->node, f->offset, (void *)buffer, length);
@@ -110,6 +180,10 @@ static int64_t sys_write_file(uint64_t fd, uint64_t data, uint64_t length) {
     if (f == NULL || f->mode == OPEN_READ) return -1;
     if (length > IO_MAX) length = IO_MAX;
     if (!user_buffer_ok(data, length, false)) return -1;
+    if (f->kind == FILE_OUTPUT || f->kind == FILE_ERRORS) {
+        print_bytes((const char *)data, length, f->kind == FILE_ERRORS);
+        return length;
+    }
     int64_t n = vfs_write(&f->node, f->offset, (const void *)data, length);
     if (n > 0) f->offset += n;
     return n;
@@ -121,6 +195,35 @@ static int64_t sys_close(uint64_t fd) {
     kfree(f);
     thread_current()->files[fd] = NULL;
     return 0;
+}
+
+/* Copy the value of exported variable `name` into `buffer`, or with an
+   empty name, all of them as "NAME=value" lines. */
+static int64_t sys_getenv(uint64_t name_address, uint64_t buffer, uint64_t size) {
+    char name[64];
+    if (!copy_string_from_user(name, name_address, sizeof(name))) return -1;
+    const char *env = thread_current()->env;
+    const char *value = env;
+    size_t length = strlen(env);
+    if (name[0]) {
+        size_t n = strlen(name);
+        value = NULL;
+        for (const char *line = env; *line; ) {  /* look for "NAME=" at a line start */
+            if (strncmp(line, name, n) == 0 && line[n] == '=') {
+                value = line + n + 1;
+                break;
+            }
+            while (*line && *line != '\n') line++;
+            if (*line) line++;
+        }
+        if (value == NULL) return -1;
+        length = 0;
+        while (value[length] && value[length] != '\n') length++;
+    }
+    if (size == 0 || length + 1 > size || !user_buffer_ok(buffer, length + 1, true)) return -1;
+    memcpy((void *)buffer, value, length);
+    ((char *)buffer)[length] = '\0';
+    return length;
 }
 
 static int64_t sys_args(uint64_t buffer, uint64_t size) {
@@ -135,9 +238,7 @@ void syscall_dispatch(struct interrupt_frame *frame) {
     int64_t result = -1;            /* -1: unknown call or bad arguments */
     switch (frame->rax) {
     case SYS_EXIT:
-        kprintf("[kernel] thread %d exited with code %ld\n",
-                thread_current()->id, (int64_t)frame->rdi);
-        thread_exit();              /* the idle thread frees any files left open */
+        exit_program((int64_t)frame->rdi);
     case SYS_WRITE:
         result = sys_write(frame->rdi, frame->rsi);
         break;
@@ -165,6 +266,9 @@ void syscall_dispatch(struct interrupt_frame *frame) {
         break;
     case SYS_ARGS:
         result = sys_args(frame->rdi, frame->rsi);
+        break;
+    case SYS_GETENV:
+        result = sys_getenv(frame->rdi, frame->rsi, frame->rdx);
         break;
     }
     frame->rax = result;            /* the stub's pops put this in the user's rax */

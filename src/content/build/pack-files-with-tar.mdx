@@ -1,10 +1,10 @@
 ---
-title: "Step 37: Pack files with tar"
+title: "Step 31: Pack files with tar"
 description: "Write tar: pack files, directories and symbolic links into one ustar archive, list it, and unpack it. Learn the 512-byte header with its octal fields and checksum, and why an unpacker must refuse names like ../x. Archives made here open with tar on Linux, and the other way round."
 type: guide
 difficulty: advanced
 category: bigger-tools
-order: 37
+order: 31
 estimatedTime: 60
 architecture: x86-64
 prerequisites:
@@ -35,7 +35,7 @@ sources:
 
 `tar` (from "tape archive") joins many files into one, so they can be copied, sent or stored as a single file. It was made in 1979 for writing backups to magnetic tape, which is why everything comes in fixed blocks of 512 bytes. It does not compress: `.tar.gz` is a tar file that was then compressed with `gzip`.
 
-Unlike steps 34 to 36, `tar` needs nothing new from the kernel. It is a **file format** to read and write with the file functions we already have. That makes it a good place to see how a format is laid out byte by byte.
+Unlike steps 28 to 30, `tar` needs nothing new from the kernel. It is a **file format** to read and write with the file functions we already have. That makes it a good place to see how a format is laid out byte by byte.
 
 ## The format
 
@@ -590,7 +590,7 @@ const struct command tar_commands[] = {
 };
 ```
 
-<ExampleFile path="step-37/src/tar.c" />
+<ExampleFile path="step-31/src/tar.c" />
 
 <CodeInfo>
 <What>
@@ -772,5 +772,5 @@ lrwxrwxrwx  1        4 2026-12-15 04:25  x -> /bin
 
 **Extra 3 complete.** Your OS has a full-screen editor, symbolic and hard links, and an archiver that talks to Linux.
 
-**Next:** [Step 38: Wake the other CPUs](/build/wake-the-other-cpus) starts the **Advanced** part: running your kernel on every CPU at once.
+**Next:** [Step 32: Wake the other CPUs](/build/wake-the-other-cpus) starts the **Advanced** part: running your kernel on every CPU at once.
 </Summary>

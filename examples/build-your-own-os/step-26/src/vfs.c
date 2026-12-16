@@ -197,3 +197,29 @@ bool vfs_remove(const char *path) {
     lock_release(&fs_lock);
     return ok;
 }
+
+bool vfs_rename(const char *from, const char *to) {
+    char from_parent[256], to_parent[256];
+    const char *from_name = split_path(from, from_parent, sizeof(from_parent));
+    const char *to_name = split_path(to, to_parent, sizeof(to_parent));
+    if (from_name == NULL || to_name == NULL) return false;
+    size_t from_length = name_length(from_name), to_length = name_length(to_name);
+    if (from_length == 0 || to_length == 0 || to_length >= VFS_NAME_MAX) return false;
+
+    /* A directory cannot move inside itself: "mv /a /a/b" would cut it off. */
+    size_t n = strlen(from);
+    if (strncmp(to, from, n) == 0 && to[n] == '/') return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node source_dir, target_dir, existing;
+    bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
+              find_unlocked(from_parent, &source_dir) &&
+              find_unlocked(to_parent, &target_dir) && target_dir.is_directory &&
+              source_dir.ops->rename != NULL &&
+              source_dir.ops->lookup(&source_dir, from_name, from_length, &existing) &&
+              !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
+              source_dir.ops->rename(&source_dir, from_name, from_length,
+                                     &target_dir, to_name, to_length);
+    lock_release(&fs_lock);
+    return ok;
+}

@@ -4,6 +4,7 @@
 #include "limine.h"
 #include "print.h"
 #include "serial.h"
+#include "console.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -52,18 +53,11 @@ void kmain(void) {
     }
 
     struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
-    kprintf("Screen: %lu x %lu pixels, %u bits per pixel\n",
-            fb->width, fb->height, (unsigned)fb->bpp);
-    kprintf("Numbers: %d, %u, 0x%x, padded: %05d\n", -42, 42u, 0xBEEF, 7);
+    console_init(fb);
 
-    /* Paint every pixel dark blue. Each pixel is 4 bytes, and each row
-       is fb->pitch bytes long. */
-    for (uint64_t y = 0; y < fb->height; y++) {
-        uint32_t *row = (uint32_t *)((uint8_t *)fb->address + y * fb->pitch);
-        for (uint64_t x = 0; x < fb->width; x++) {
-            row[x] = 0x001E3A8A;
-        }
-    }
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
 
     halt();
 }

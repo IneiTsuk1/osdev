@@ -1,0 +1,36 @@
+#pragma once
+#include <stdint.h>
+
+/* Interrupt vectors that come from the local APIC, not the PIC. */
+#define LAPIC_TIMER_VECTOR 48     /* each CPU's own timer                    */
+#define IPI_VECTOR         49     /* "a message from another CPU"            */
+#define CALL_VECTOR        50     /* "run this function for me" (step 38)    */
+#define SPURIOUS_VECTOR    255    /* a cancelled interrupt: ignore it        */
+
+/* Map the local APIC and let PIC interrupts through on this CPU (the BSP). */
+void lapic_init_bsp(void);
+
+/* Switch on the local APIC of the CPU running this. */
+void lapic_enable(void);
+
+/* Stop taking PIC interrupts on LINT0 (the I/O APIC is used instead). */
+void lapic_mask_lint0(void);
+
+/* Tell this CPU's local APIC that we have handled its interrupt. */
+void lapic_eoi(void);
+
+/* Measure the local APIC timer against the PIT (BSP, interrupts on),
+   then start it on this CPU. */
+void lapic_timer_init(void);
+
+/* Start this CPU's local APIC timer at 100 Hz (after lapic_timer_init). */
+void lapic_timer_start(void);
+
+/* Called for LAPIC_TIMER_VECTOR. */
+void lapic_timer_tick(void);
+
+/* Send interrupt `vector` to the CPU whose local APIC ID is `lapic_id`. */
+void lapic_send_ipi(uint32_t lapic_id, uint8_t vector);
+
+/* Called for IPI_VECTOR. */
+void ipi_received(void);

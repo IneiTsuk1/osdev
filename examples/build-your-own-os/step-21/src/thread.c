@@ -5,6 +5,7 @@
 #include "string.h"
 #include "print.h"
 #include "gdt.h"
+#include "vmm.h"
 
 #define STACK_SIZE 16384
 #define TIME_SLICE 5            /* ticks: 50 ms at 100 Hz */
@@ -107,6 +108,12 @@ void thread_yield(void) {
            to the top of its own kernel stack. (main has no stack of ours,
            but it never runs in user mode.) */
         if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
+        /* Load the next thread's address space, unless it is already loaded
+           (writing CR3 flushes the TLB, which costs time). */
+        uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
+        uint64_t loaded;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
+        if (loaded != space) __asm__ volatile ("mov %0, %%cr3" : : "r"(space) : "memory");
         switch_context(&old->rsp, next->rsp);
         /* We get here when another thread switches back to `old`. */
     }
@@ -163,6 +170,8 @@ static void reap_dead_threads(void) {
         if (t->state == THREAD_DEAD) {
             prev->next = following;             /* unlink it from the ring */
             if (last == t) last = prev;
+            if (t->address_space) vmm_free_address_space(t->address_space);
+            for (int i = 0; i < MAX_FILES; i++) kfree(t->files[i]);   /* files left open */
             kfree(t->stack);
             kfree(t);
         } else {
@@ -190,6 +199,18 @@ void thread_exit(void) {
     current->state = THREAD_DEAD;
     thread_yield();
     for (;;) __asm__ volatile ("hlt");   /* never reached: nobody runs a dead thread */
+}
+
+bool thread_exists(int id) {
+    uint64_t flags = interrupts_off();
+    bool found = false;
+    struct thread *t = current;
+    do {
+        if (t->id == id && t->state != THREAD_DEAD) found = true;
+        t = t->next;
+    } while (t != current);
+    interrupts_restore(flags);
+    return found;
 }
 
 int threads_alive(void) {

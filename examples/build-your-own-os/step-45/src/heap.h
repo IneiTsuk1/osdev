@@ -11,5 +11,5 @@ void *kmalloc(size_t size);
 void kfree(void *pointer);
 
 /* How many bytes the heap has mapped now, and how many pages it has
-   given back to the PMM (step 45). */
+   given back to the PMM (step 38). */
 void heap_stats(uint64_t *mapped, uint64_t *returned);

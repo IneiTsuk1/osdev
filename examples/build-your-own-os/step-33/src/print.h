@@ -31,3 +31,7 @@ void kvprintf_error(const char *format, va_list args);
 
 /* Print on the screen whatever is captured: for questions to the user. */
 void kvprintf_screen(const char *format, va_list args);
+
+/* Print `length` bytes as they are, as output or as errors: what a
+   program writes to file descriptor 1 or 2. */
+void print_bytes(const char *data, size_t length, bool error);

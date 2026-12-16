@@ -11,6 +11,7 @@
 #include "console.h"
 #include "keyboard.h"
 #include "match.h"
+#include "vars.h"
 
 /* ---- Where am I? -------------------------------------------------------- */
 
@@ -22,7 +23,8 @@ static void cmd_pwd(int argc, char **argv) {
 }
 
 static void cmd_cd(int argc, char **argv) {
-    const char *target = argc > 1 ? argv[1] : "~";      /* no argument: go home */
+    const char *home = var_get("HOME", 4);
+    const char *target = argc > 1 ? argv[1] : home ? home : "~";   /* no argument: go home */
     char path[PATH_MAX];
     if (strcmp(target, "-") == 0) {
         memcpy(path, previous_dir, sizeof(path));
@@ -32,7 +34,7 @@ static void cmd_cd(int argc, char **argv) {
     }
     struct vfs_node dir;
     if (!vfs_find(path, &dir) || !dir.is_directory) {
-        kprintf("cd: no such directory: %s\n", target);
+        shell_error("cd: no such directory: %s\n", target);
         return;
     }
     memcpy(previous_dir, shell_cwd(), strlen(shell_cwd()) + 1);
@@ -73,9 +75,10 @@ static bool collect(const struct vfs_node *entry, void *context) {
     return add_entry(l, entry);
 }
 
-/* "drwxr-xr-x" from a mode. */
+/* "drwxr-xr-x" from a mode: d for a directory, l for a symbolic link. */
 static void mode_string(uint16_t mode, char *out) {
-    out[0] = (mode & 0xF000) == 0x4000 ? 'd' : '-';
+    uint16_t type = mode & VFS_MODE_TYPE;
+    out[0] = type == VFS_MODE_DIRECTORY ? 'd' : type == VFS_MODE_LINK ? 'l' : '-';
     const char *letters = "rwxrwxrwx";
     for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
     out[10] = '\0';
@@ -86,82 +89,149 @@ static void print_long(const struct vfs_node *e) {
     mode_string(e->mode, mode);
     struct date_time t;
     unix_to_date(e->mtime, &t);
-    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s\n", mode, e->links, e->size,
+    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s", mode, e->links, e->size,
             t.year, t.month, t.day, t.hour, t.minute, e->name, e->is_directory ? "/" : "");
+    /* A link also shows where it points: "docs -> /home/notes". */
+    char target[PATH_MAX];
+    if (vfs_is_link(e) && e->size < sizeof(target) &&
+        vfs_read(e, 0, target, e->size) == (int64_t)e->size) {
+        target[e->size] = '\0';
+        kprintf(" -> %s", target);
+    }
+    kprintf("\n");
 }
 
-static void cmd_ls(int argc, char **argv) {
-    bool all = false, long_format = false, reverse = false;
-    const char *target = ".";
-    for (int i = 1; i < argc; i++) {
-        if (argv[i][0] == '-' && argv[i][1] != '\0') {        /* flags, such as -la */
-            for (const char *f = argv[i] + 1; *f; f++) {
-                if (*f == 'a') all = true;
-                else if (*f == 'l') long_format = true;
-                else if (*f == 'r') reverse = true;
-                else {
-                    kprintf("ls: unknown option -%c\n", *f);
-                    shell_usage(argv[0]);
-                    return;
-                }
-            }
-        } else {
-            target = argv[i];
-        }
-    }
-    char path[PATH_MAX];
-    if (!shell_path(target, path)) return;
-    struct vfs_node node;
-    if (!vfs_find(path, &node)) {
-        kprintf("ls: no such file or directory: %s\n", target);
-        return;
-    }
+/* What ls puts after a name: / for a directory, @ for a symbolic link. */
+static const char *name_mark(const struct vfs_node *e) {
+    return e->is_directory ? "/" : vfs_is_link(e) ? "@" : "";
+}
 
-    struct listing l = { NULL, 0, 0, all };
-    if (!node.is_directory) {
-        add_entry(&l, &node);                    /* ls FILE shows just that file */
-    } else {
-        if (all) {                               /* -a also shows "." and ".." */
-            struct vfs_node dot = node, dotdot;
-            memcpy(dot.name, ".", 2);
-            add_entry(&l, &dot);
-            char parent[PATH_MAX];
-            if (path_resolve(path, "..", parent) && vfs_find(parent, &dotdot)) {
-                memcpy(dotdot.name, "..", 3);
-                add_entry(&l, &dotdot);
-            }
-        }
-        vfs_list(path, collect, &l);
-    }
+struct ls_options {
+    bool all, long_format, reverse;
+};
 
-    /* Sort by name (insertion sort: fine for a few hundred entries). */
-    for (int i = 1; i < l.count; i++) {
-        struct vfs_node e = l.entries[i];
+/* Sort a listing by name, then print it. */
+static void print_listing(struct listing *l, const struct ls_options *o) {
+    /* Insertion sort: fine for a few hundred entries. */
+    for (int i = 1; i < l->count; i++) {
+        struct vfs_node e = l->entries[i];
         int j = i - 1;
-        while (j >= 0 && (strcmp(l.entries[j].name, e.name) > 0) != reverse) {
-            l.entries[j + 1] = l.entries[j];
+        while (j >= 0 && (strcmp(l->entries[j].name, e.name) > 0) != o->reverse) {
+            l->entries[j + 1] = l->entries[j];
             j--;
         }
-        l.entries[j + 1] = e;
+        l->entries[j + 1] = e;
     }
 
-    if (long_format) {
-        for (int i = 0; i < l.count; i++) print_long(&l.entries[i]);
+    if (o->long_format) {
+        for (int i = 0; i < l->count; i++) print_long(&l->entries[i]);
+    } else if (print_capturing()) {
+        /* Going into a pipe or a file: one plain name per line, so that
+           grep, wc and head can work on whole names. */
+        for (int i = 0; i < l->count; i++) kprintf("%s\n", l->entries[i].name);
     } else {
         /* Names across the screen, as many as fit on each line. */
         size_t width = console_columns(), used = 0;
-        for (int i = 0; i < l.count; i++) {
-            size_t n = strlen(l.entries[i].name) + (l.entries[i].is_directory ? 1 : 0) + 2;
+        for (int i = 0; i < l->count; i++) {
+            size_t n = strlen(l->entries[i].name) + strlen(name_mark(&l->entries[i])) + 2;
             if (used > 0 && used + n > width) {
                 kprintf("\n");
                 used = 0;
             }
-            kprintf("%s%s  ", l.entries[i].name, l.entries[i].is_directory ? "/" : "");
+            kprintf("%s%s  ", l->entries[i].name, name_mark(&l->entries[i]));
             used += n;
         }
         if (used > 0) kprintf("\n");
     }
+}
+
+/* Print what is inside the directory `node` (found at `path`). */
+static void list_directory(const char *path, struct vfs_node *node, const struct ls_options *o) {
+    struct listing l = { NULL, 0, 0, o->all };
+    if (o->all) {                                /* -a also shows "." and ".." */
+        struct vfs_node dot = *node, dotdot;
+        memcpy(dot.name, ".", 2);
+        add_entry(&l, &dot);
+        char parent[PATH_MAX];
+        if (path_resolve(path, "..", parent) && vfs_find(parent, &dotdot)) {
+            memcpy(dotdot.name, "..", 3);
+            add_entry(&l, &dotdot);
+        }
+    }
+    vfs_list(path, collect, &l);
+    print_listing(&l, o);
     kfree(l.entries);
+}
+
+/* Does ls list what is inside `path`? Yes for a directory, and for a link
+   to one, except with -l, which shows the link itself. */
+static bool lists_as_directory(const char *path, struct vfs_node *node,
+                               const struct ls_options *o) {
+    if (node->is_directory) return true;
+    if (!vfs_is_link(node) || o->long_format) return false;
+    struct vfs_node target;
+    if (!vfs_find(path, &target) || !target.is_directory) return false;
+    *node = target;
+    return true;
+}
+
+/* Is argv[i] a flag such as -la, rather than a path? */
+static bool is_flag(const char *word) {
+    return word[0] == '-' && word[1] != '\0';
+}
+
+static void cmd_ls(int argc, char **argv) {
+    struct ls_options o = { false, false, false };
+    int paths = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!is_flag(argv[i])) {
+            paths++;
+            continue;
+        }
+        for (const char *f = argv[i] + 1; *f; f++) {
+            if (*f == 'a') o.all = true;
+            else if (*f == 'l') o.long_format = true;
+            else if (*f == 'r') o.reverse = true;
+            else {
+                shell_error("ls: unknown option -%c\n", *f);
+                shell_usage(argv[0]);
+                return;
+            }
+        }
+    }
+    char path[PATH_MAX];
+    struct vfs_node node;
+    if (paths == 0) {                            /* no path: the working directory */
+        if (shell_path(".", path) && vfs_find(path, &node)) list_directory(path, &node, &o);
+        return;
+    }
+
+    /* First the files that were named, together, as "ls *.txt" wants.
+       A link is shown as itself, unless it leads to a directory and -l
+       was not given: then, as on Linux, ls lists that directory. */
+    struct listing files = { NULL, 0, 0, true };
+    for (int i = 1; i < argc; i++) {
+        if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
+        if (!vfs_find_link(path, &node)) {
+            shell_error("ls: no such file or directory: %s\n", argv[i]);
+        } else if (!lists_as_directory(path, &node, &o)) {
+            size_t n = strlen(argv[i]);          /* show the name as it was typed */
+            if (n < sizeof(node.name)) memcpy(node.name, argv[i], n + 1);
+            add_entry(&files, &node);
+        }
+    }
+    print_listing(&files, &o);
+    kfree(files.entries);
+
+    /* Then each directory. With more than one path, say which is which. */
+    bool printed = files.count > 0;
+    for (int i = 1; i < argc; i++) {
+        if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
+        if (!vfs_find_link(path, &node) || !lists_as_directory(path, &node, &o)) continue;
+        if (paths > 1) kprintf("%s%s:\n", printed ? "\n" : "", argv[i]);
+        list_directory(path, &node, &o);
+        printed = true;
+    }
 }
 
 /* ---- Walking directories ------------------------------------------------- */
@@ -184,6 +254,30 @@ static const char *base_name(const char *path) {
 
 /* ---- Reading and writing files ------------------------------------------ */
 
+bool shell_write_file(const char *name, const char *data, size_t length, bool append) {
+    char path[PATH_MAX];
+    if (!shell_path(name, path)) return false;
+    struct vfs_node file;
+    if (!vfs_find(path, &file)) {
+        if (!vfs_create(path, false, &file)) {
+            shell_error("Could not create %s\n", name);
+            return false;
+        }
+    } else if (file.is_directory) {
+        shell_error("%s is a directory\n", name);
+        return false;
+    } else if (!append && !vfs_truncate(&file)) {
+        shell_error("Could not change %s (read-only?)\n", name);
+        return false;
+    }
+    uint64_t offset = append ? file.size : 0;
+    if (length > 0 && vfs_write(&file, offset, data, length) != (int64_t)length) {
+        shell_error("Could not write to %s\n", name);
+        return false;
+    }
+    return true;
+}
+
 /* "save FILE TEXT" and "append FILE TEXT": put a line of text in a file,
    making the file if it does not exist. */
 static void save_text(int argc, char **argv, bool append) {
@@ -191,32 +285,16 @@ static void save_text(int argc, char **argv, bool append) {
         shell_usage(argv[0]);
         return;
     }
-    char path[PATH_MAX];
-    if (!shell_path(argv[1], path)) return;
-    char text[LINE_MAX];
-    shell_join(argc, argv, 2, text, sizeof(text));
-
+    char text[LINE_MAX + 1];
+    shell_join(argc, argv, 2, text, LINE_MAX);
+    size_t length = strlen(text);
+    text[length++] = '\n';                      /* a line ends with a line break */
+    if (!shell_write_file(argv[1], text, length, append)) return;
     struct vfs_node file;
-    if (!vfs_find(path, &file)) {
-        if (!vfs_create(path, false, &file)) {
-            kprintf("Could not create %s\n", argv[1]);
-            return;
-        }
-    } else if (file.is_directory) {
-        kprintf("%s is a directory\n", argv[1]);
-        return;
-    } else if (!append && !vfs_truncate(&file)) {
-        kprintf("Could not change %s (read-only?)\n", argv[1]);
-        return;
+    char path[PATH_MAX];
+    if (shell_path(argv[1], path) && vfs_find(path, &file)) {
+        kprintf("%s is now %lu bytes\n", argv[1], file.size);
     }
-    uint64_t offset = append ? file.size : 0;
-    size_t text_length = strlen(text);
-    if (vfs_write(&file, offset, text, text_length) != (int64_t)text_length ||
-        vfs_write(&file, offset + text_length, "\n", 1) != 1) {
-        kprintf("Could not write to %s\n", argv[1]);
-        return;
-    }
-    kprintf("%s is now %lu bytes\n", argv[1], file.size);
 }
 
 static void cmd_save(int argc, char **argv) {
@@ -238,10 +316,10 @@ static void cmd_touch(int argc, char **argv) {
         struct vfs_node file;
         if (!shell_path(argv[i], path)) continue;
         if (!vfs_find(path, &file)) {
-            if (!vfs_create(path, false, &file)) kprintf("touch: could not create %s\n", argv[i]);
+            if (!vfs_create(path, false, &file)) shell_error("touch: could not create %s\n", argv[i]);
         } else if (file.is_directory || vfs_write(&file, file.size, "", 0) < 0) {
             /* Writing 0 bytes at the end changes nothing but the time. */
-            kprintf("touch: could not change %s\n", argv[i]);
+            shell_error("touch: could not change %s\n", argv[i]);
         }
     }
 }
@@ -255,26 +333,28 @@ static void cmd_mkdir(int argc, char **argv) {
         char path[PATH_MAX];
         struct vfs_node dir;
         if (shell_path(argv[i], path) && !vfs_create(path, true, &dir)) {
-            kprintf("mkdir: could not make %s\n", argv[i]);
+            shell_error("mkdir: could not make %s\n", argv[i]);
         }
     }
 }
 
 /* Ask a yes-or-no question; true for y. */
 static bool confirm(const char *question, const char *name) {
-    kprintf("%s %s? (y/n) ", question, name);
+    /* Always on the screen, even when rm's output goes to a file. */
+    shell_screen("%s %s? (y/n) ", question, name);
     int key = keyboard_getchar();
-    kprintf("%c\n", key >= ' ' && key <= '~' ? key : ' ');
+    shell_screen("%c\n", key >= ' ' && key <= '~' ? key : ' ');
     return key == 'y' || key == 'Y';
 }
 
 /* Remove `path`, and with `recursive`, everything inside it first. */
 static bool remove_path(const char *path, const char *shown, bool recursive, bool ask) {
     struct vfs_node node;
-    if (!vfs_find(path, &node)) return false;
+    /* vfs_find_link: "rm -r link" removes the link, never what it points to. */
+    if (!vfs_find_link(path, &node)) return false;
     if (node.is_directory) {
         if (!recursive) {
-            kprintf("rm: %s is a directory (use rm -r, or rmdir if it is empty)\n", shown);
+            shell_error("rm: %s is a directory (use rm -r, or rmdir if it is empty)\n", shown);
             return true;                         /* already explained */
         }
         struct listing l;
@@ -289,7 +369,7 @@ static bool remove_path(const char *path, const char *shown, bool recursive, boo
     }
     if (ask && !confirm("rm: remove", shown)) return true;
     if (!vfs_remove(path)) {
-        kprintf("rm: could not remove %s\n", shown);
+        shell_error("rm: could not remove %s\n", shown);
     }
     return true;
 }
@@ -314,11 +394,11 @@ static void cmd_rm(int argc, char **argv) {
         char path[PATH_MAX];
         if (!shell_path(argv[i], path)) continue;
         if (strcmp(path, "/") == 0) {
-            kprintf("rm: refusing to remove /\n");
+            shell_error("rm: refusing to remove /\n");
             continue;
         }
         if (!remove_path(path, argv[i], recursive, ask) && !force) {
-            kprintf("rm: no such file or directory: %s\n", argv[i]);
+            shell_error("rm: no such file or directory: %s\n", argv[i]);
         }
     }
 }
@@ -332,8 +412,8 @@ static void cmd_rmdir(int argc, char **argv) {
         char path[PATH_MAX];
         struct vfs_node dir;
         if (!shell_path(argv[i], path)) continue;
-        if (!vfs_find(path, &dir) || !dir.is_directory) kprintf("rmdir: not a directory: %s\n", argv[i]);
-        else if (!vfs_remove(path)) kprintf("rmdir: could not remove %s (not empty?)\n", argv[i]);
+        if (!vfs_find(path, &dir) || !dir.is_directory) shell_error("rmdir: not a directory: %s\n", argv[i]);
+        else if (!vfs_remove(path)) shell_error("rmdir: could not remove %s (not empty?)\n", argv[i]);
     }
 }
 
@@ -368,7 +448,7 @@ static bool copy_path(const char *from, const char *to, bool recursive) {
     if (!vfs_find(from, &source)) return false;
     if (!source.is_directory) return copy_file(&source, to);
     if (!recursive) {
-        kprintf("cp: %s is a directory (use cp -r)\n", from);
+        shell_error("cp: %s is a directory (use cp -r)\n", from);
         return true;
     }
     struct vfs_node made;
@@ -409,12 +489,12 @@ static void cmd_cp(int argc, char **argv) {
         if (!shell_path(argv[i], from) || !destination(from, dest, to)) continue;
         size_t n = strlen(from);
         if (strcmp(from, to) == 0) {
-            kprintf("cp: %s and its copy would be the same file\n", argv[i]);
+            shell_error("cp: %s and its copy would be the same file\n", argv[i]);
         } else if (strncmp(to, from, n) == 0 && to[n] == '/') {
             /* "cp -r a a/b" would copy b into itself, again and again. */
-            kprintf("cp: cannot copy %s into itself\n", argv[i]);
+            shell_error("cp: cannot copy %s into itself\n", argv[i]);
         } else if (!copy_path(from, to, recursive)) {
-            kprintf("cp: could not copy %s\n", argv[i]);
+            shell_error("cp: could not copy %s\n", argv[i]);
         }
     }
 }
@@ -447,8 +527,8 @@ static void cmd_mv(int argc, char **argv) {
             vfs_remove(to);
         }
         if (!vfs_rename(from, to)) {
-            kprintf("mv: could not move %s to %s (missing, or on another file system?)\n",
-                    argv[i], argv[last]);
+            shell_error("mv: could not move %s to %s (missing, or on another file system?)\n",
+                        argv[i], argv[last]);
         } else if (verbose) {
             kprintf("renamed '%s' -> '%s'\n", from, to);
         }
@@ -466,7 +546,8 @@ struct find_options {
 static void find_in(const char *path, const char *shown, const struct find_options *o,
                     int depth) {
     struct vfs_node node;
-    if (depth > 16 || !vfs_find(path, &node)) return;
+    /* Links are not followed, so a link back up the tree cannot loop. */
+    if (depth > 16 || !vfs_find_link(path, &node)) return;
     struct listing l = { NULL, 0, 0, true };
     if (node.is_directory) gather(path, &l);
 
@@ -490,7 +571,7 @@ static void find_in(const char *path, const char *shown, const struct find_optio
     /* Delete last, after everything inside: a directory whose contents all
        fitted is empty by now. Never the directory the search started in. */
     if (fits && o->remove && depth > 0 && !vfs_remove(path)) {
-        kprintf("find: could not delete %s\n", shown);
+        shell_error("find: could not delete %s\n", shown);
     }
 }
 
@@ -504,8 +585,15 @@ static void cmd_find(int argc, char **argv) {
             o.empty = true;
         } else if (strcmp(argv[i], "-delete") == 0) {
             o.remove = true;
+        } else if (argv[i][0] != '-' && i == 1) {
+            start = argv[i];                     /* the directory comes first */
         } else if (argv[i][0] != '-') {
-            start = argv[i];
+            /* "find . -name file-09*" without quotes: the shell turned the
+               pattern into file-090.txt file-091.txt ..., so extra names
+               arrive here. Say so, instead of quietly finding nothing. */
+            shell_error("find: unexpected %s (put the pattern in quotes: -name \"*.txt\")\n",
+                        argv[i]);
+            return;
         } else {
             shell_usage(argv[0]);
             return;
@@ -515,11 +603,69 @@ static void cmd_find(int argc, char **argv) {
     if (shell_path(start, path)) find_in(path, start, &o, 0);
 }
 
+/* ---- Links --------------------------------------------------------------- */
+
+/* ln TARGET LINK makes a hard link: a second name for the same file.
+   ln -s TARGET LINK makes a symbolic link: a small file holding the text
+   TARGET, which the VFS follows. If LINK is a directory, the new name
+   goes inside it, named after TARGET. */
+static void cmd_ln(int argc, char **argv) {
+    bool symbolic = argc == 4 && strcmp(argv[1], "-s") == 0;
+    if (argc != (symbolic ? 4 : 3)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *target = argv[symbolic ? 2 : 1], *name = argv[symbolic ? 3 : 2];
+    char path[PATH_MAX], where[PATH_MAX];
+    struct vfs_node node;
+    if (!shell_path(name, path)) return;
+    if (vfs_find(path, &node) && node.is_directory) {
+        if (!path_resolve(path, base_name(target), where)) return;
+    } else {
+        memcpy(where, path, strlen(path) + 1);
+    }
+    if (vfs_find_link(where, &node)) {
+        shell_error("ln: %s already exists\n", name);
+        return;
+    }
+    if (symbolic) {
+        /* The text is stored as typed: a relative target is followed
+           from the directory the link is in, not from here. */
+        if (!vfs_symlink(target, where)) shell_error("ln: could not make %s\n", name);
+        return;
+    }
+    char existing[PATH_MAX];
+    if (!shell_path(target, existing)) return;
+    if (!vfs_find(existing, &node)) {
+        shell_error("ln: no such file: %s\n", target);
+    } else if (node.is_directory) {
+        shell_error("ln: %s is a directory (hard links to directories are not allowed; use ln -s)\n", target);
+    } else if (!vfs_link(existing, where)) {
+        shell_error("ln: could not link %s (both names must be on the same disk)\n", name);
+    }
+}
+
+static void cmd_readlink(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX], target[PATH_MAX];
+        if (!shell_path(argv[i], path)) continue;
+        if (vfs_readlink(path, target, sizeof(target)) < 0) {
+            shell_error("readlink: %s is not a symbolic link\n", argv[i]);
+        } else {
+            kprintf("%s\n", target);
+        }
+    }
+}
+
 const struct command file_commands[] = {
     { "pwd",    "pwd",               "show the working directory",               NEEDS_FILES, cmd_pwd },
     { "cd",     "cd [DIR | ~ | .. | -]", "change the working directory",        NEEDS_FILES, cmd_cd },
     { "mounts", "mounts",            "list the mounted file systems",            NEEDS_FILES, cmd_mounts },
-    { "ls",     "ls [-alr] [PATH]",  "list a directory (-a hidden, -l long, -r reverse)", NEEDS_FILES, cmd_ls },
+    { "ls",     "ls [-alr] [PATH...]",  "list a directory (-a hidden, -l long, -r reverse)", NEEDS_FILES, cmd_ls },
     { "save",   "save FILE TEXT",    "make FILE hold one line, TEXT",            NEEDS_FILES, cmd_save },
     { "append", "append FILE TEXT",  "add a line of TEXT to the end of FILE",    NEEDS_FILES, cmd_append },
     { "touch",  "touch FILE...",     "make empty files, or update their time",   NEEDS_FILES, cmd_touch },
@@ -529,5 +675,7 @@ const struct command file_commands[] = {
     { "cp",     "cp [-r] FROM... TO", "copy files (-r directories too)",         NEEDS_FILES, cmd_cp },
     { "mv",     "mv [-v] FROM... TO", "move or rename files and directories",    NEEDS_FILES, cmd_mv },
     { "find",   "find [DIR] [-name PATTERN] [-empty] [-delete]", "search for files below DIR", NEEDS_FILES, cmd_find },
+    { "ln",     "ln [-s] TARGET LINK", "give a file another name (-s symbolic link)", NEEDS_FILES, cmd_ln },
+    { "readlink", "readlink LINK...", "show where symbolic links point",        NEEDS_FILES, cmd_readlink },
     { NULL, NULL, NULL, NEEDS_FILES, NULL },
 };

@@ -122,3 +122,104 @@ uint8_t *vfs_read_file(const struct vfs_node *file) {
     data[file->size] = '\0';                              /* handy for text files */
     return data;
 }
+
+/* Split "/docs/notes.txt" into the directory "/docs" (copied into `parent`)
+   and the name "notes.txt" (returned, pointing into `path`). */
+static const char *split_path(const char *path, char *parent, size_t parent_size) {
+    size_t length = strlen(path);
+    while (length > 1 && path[length - 1] == '/') length--;      /* "dir/" -> "dir" */
+    size_t slash = length;
+    while (slash > 0 && path[slash - 1] != '/') slash--;
+    if (slash >= parent_size) return NULL;
+    memcpy(parent, path, slash);
+    parent[slash] = '\0';
+    return path + slash;
+}
+
+/* The name part ends at a '/' or at the end. */
+static size_t name_length(const char *name) {
+    size_t n = 0;
+    while (name[n] != '\0' && name[n] != '/') n++;
+    return n;
+}
+
+bool vfs_create(const char *path, bool directory, struct vfs_node *out) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node parent, existing;
+    bool ok = find_unlocked(parent_path, &parent) && parent.is_directory &&
+              parent.ops->create != NULL &&
+              !parent.ops->lookup(&parent, name, length, &existing) &&
+              parent.ops->create(&parent, name, length, directory, out);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length) {
+    if (file->is_directory || file->ops->write == NULL) return -1;
+    lock_acquire(&fs_lock);
+    int64_t result = file->ops->write(file, offset, buffer, length);
+    lock_release(&fs_lock);
+    return result;
+}
+
+bool vfs_truncate(struct vfs_node *file) {
+    if (file->is_directory || file->ops->truncate == NULL) return false;
+    lock_acquire(&fs_lock);
+    bool ok = file->ops->truncate(file);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_remove(const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0) return false;                     /* "/" cannot be removed */
+
+    lock_acquire(&fs_lock);
+    struct vfs_node parent, target;
+    bool ok = find_unlocked(parent_path, &parent) && parent.is_directory &&
+              parent.ops->remove != NULL &&
+              parent.ops->lookup(&parent, name, length, &target);
+    /* A mount point, such as /fat, is not a file that can be deleted. */
+    for (int i = 0; ok && i < mount_count; i++) {
+        if (strncmp(mounts[i].path, path, mounts[i].length) == 0 &&
+            path[mounts[i].length] == '\0' && mounts[i].length > 1) ok = false;
+    }
+    if (ok) ok = parent.ops->remove(&parent, name, length);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_rename(const char *from, const char *to) {
+    char from_parent[256], to_parent[256];
+    const char *from_name = split_path(from, from_parent, sizeof(from_parent));
+    const char *to_name = split_path(to, to_parent, sizeof(to_parent));
+    if (from_name == NULL || to_name == NULL) return false;
+    size_t from_length = name_length(from_name), to_length = name_length(to_name);
+    if (from_length == 0 || to_length == 0 || to_length >= VFS_NAME_MAX) return false;
+
+    /* A directory cannot move inside itself: "mv /a /a/b" would cut it off. */
+    size_t n = strlen(from);
+    if (strncmp(to, from, n) == 0 && to[n] == '/') return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node source_dir, target_dir, existing;
+    bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
+              find_unlocked(from_parent, &source_dir) &&
+              find_unlocked(to_parent, &target_dir) && target_dir.is_directory &&
+              source_dir.ops->rename != NULL &&
+              source_dir.ops->lookup(&source_dir, from_name, from_length, &existing) &&
+              !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
+              source_dir.ops->rename(&source_dir, from_name, from_length,
+                                     &target_dir, to_name, to_length);
+    lock_release(&fs_lock);
+    return ok;
+}

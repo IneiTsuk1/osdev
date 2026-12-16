@@ -172,6 +172,7 @@ static void reap_dead_threads(void) {
             if (last == t) last = prev;
             if (t->address_space) vmm_free_address_space(t->address_space);
             for (int i = 0; i < MAX_FILES; i++) kfree(t->files[i]);   /* files left open */
+            kfree(t->input);                    /* piped input it did not read */
             kfree(t->stack);
             kfree(t);
         } else {
@@ -223,7 +224,11 @@ bool thread_kill(int id) {
            ready, asleep in a system call, or waiting for its turn, and
            holds no locks (spinlocks keep interrupts off), so it is safe
            to stop it where it is. */
-        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD) {
+        /* A program waiting in a keyboard read is blocked inside the
+           keyboard driver, which would wake it after it was freed. It
+           sees the Ctrl+C itself and ends (see syscall.c). */
+        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD &&
+            !t->reading_keyboard) {
             t->state = THREAD_DEAD;              /* the idle thread frees it */
             killed = true;
             break;

@@ -1,14 +1,14 @@
 ---
-title: "Step 19: Sleep, wait and lock"
+title: "Step 14: Sleep, wait and lock"
 description: Let threads sleep and wait for events without wasting CPU time, add an idle thread that cleans up, and use locks to stop threads corrupting shared data.
 type: guide
 difficulty: advanced
 category: tasks
-order: 19
+order: 14
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
-  - schedule-threads-with-the-timer
+  - create-and-schedule-kernel-threads
   - scheduling
 related:
   - processes-and-threads
@@ -32,7 +32,7 @@ sources:
 
 ## Waiting without working
 
-At the end of step 18, `ps` showed the shell using as much CPU as the busy threads, even though it was only waiting for a key. Its wait loop kept the CPU until the timer took it away. A good scheduler never gives the CPU to a thread that has nothing to do.
+At the end of step 13, `ps` showed the shell using as much CPU as the busy threads, even though it was only waiting for a key. Its wait loop kept the CPU until the timer took it away. A good scheduler never gives the CPU to a thread that has nothing to do.
 
 So threads get two new states:
 
@@ -435,7 +435,7 @@ static void timer_tick(void) {
 
 ## Block on the keyboard: src/keyboard.c
 
-Replace `keyboard.c` with this version. Compared with step 13, it adds `#include <stddef.h>`, `#include "thread.h"` and `#include "lock.h"`, a `waiting` variable for the blocked thread, a wake-up at the end of `keyboard_irq`, and a new `keyboard_getchar` that blocks instead of looping:
+Replace `keyboard.c` with this version. Compared with step 9, it adds `#include <stddef.h>`, `#include "thread.h"` and `#include "lock.h"`, a `waiting` variable for the blocked thread, a wake-up at the end of `keyboard_irq`, and a new `keyboard_getchar` that blocks instead of looping:
 
 ```c title="src/keyboard.c"
 #include <stdint.h>
@@ -891,5 +891,5 @@ Without the lock, millions of updates are lost; the exact number changes every r
 
 **Part 6 complete.** Your kernel runs many threads, shares the CPU fairly, waits without wasting time and protects its shared data.
 
-**Next:** [Step 20: Run code in user mode](/build/run-code-in-user-mode).
+**Next:** [Step 15: Enter user mode and add system calls](/build/enter-user-mode-and-add-system-calls).
 </Summary>

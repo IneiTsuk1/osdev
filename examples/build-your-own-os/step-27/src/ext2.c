@@ -4,6 +4,7 @@
 #include "heap.h"
 #include "print.h"
 #include "string.h"
+#include "rtc.h"
 
 /* ---- What is on the disk ------------------------------------------------ */
 
@@ -232,6 +233,9 @@ static bool make_node(uint32_t number, const char *name, size_t length, struct v
     out->name[length] = '\0';
     out->is_directory = (in.mode & MODE_TYPE) == MODE_DIRECTORY;
     out->size = out->is_directory ? 0 : in.size;
+    out->mode = in.mode;
+    out->links = in.links_count;
+    out->mtime = in.mtime;
     out->id = number;
     out->ops = &ext2_ops;
     return true;
@@ -684,6 +688,7 @@ static bool ext2_create(const struct vfs_node *dir, const char *name, size_t len
 
     struct inode in;
     memset(&in, 0, sizeof(in));
+    in.atime = in.ctime = in.mtime = rtc_now();  /* made just now */
     if (directory) {
         in.mode = MODE_DIRECTORY | 0755;            /* rwxr-xr-x */
         in.links_count = 2;                         /* its entry, and its own "." */
@@ -759,8 +764,10 @@ static int64_t ext2_write(struct vfs_node *file, uint64_t offset,
     kfree(block_data);
 
     if (offset + done > in.size) in.size = offset + done;
+    in.mtime = in.ctime = rtc_now();             /* even a 0-byte write (touch) */
     if (!write_inode(file->id, &in, false)) return -1;
     file->size = in.size;
+    file->mtime = in.mtime;
     return done;
 }
 
@@ -768,6 +775,7 @@ static bool ext2_truncate(struct vfs_node *file) {
     struct inode in;
     if (read_only || !read_inode(file->id, &in)) return false;
     free_all_blocks(&in);
+    in.mtime = in.ctime = rtc_now();
     file->size = 0;
     return write_inode(file->id, &in, false);
 }
@@ -809,6 +817,58 @@ static bool ext2_remove(const struct vfs_node *dir, const char *name, size_t len
     return write_inode(l.found, &in, false);
 }
 
+/* Point a directory's ".." at a new parent. ".." is always the second
+   entry of the first block. */
+static bool set_parent(uint32_t dir, uint32_t parent) {
+    struct inode in;
+    if (!read_inode(dir, &in)) return false;
+    uint8_t *buffer = kmalloc(block_size);
+    if (buffer == NULL) return false;
+    bool ok = read_block(in.block[0], buffer);
+    if (ok) {
+        struct dir_entry *dot = (struct dir_entry *)buffer;
+        struct dir_entry *dotdot = (struct dir_entry *)(buffer + dot->rec_len);
+        dotdot->inode = parent;
+        ok = write_block(in.block[0], buffer);
+    }
+    kfree(buffer);
+    return ok;
+}
+
+/* Add `change` to the link count of inode `number`. */
+static void adjust_links(uint32_t number, int change) {
+    struct inode in;
+    if (read_inode(number, &in)) {
+        in.links_count += change;
+        write_inode(number, &in, false);
+    }
+}
+
+static bool ext2_rename(const struct vfs_node *from, const char *name, size_t length,
+                        const struct vfs_node *to, const char *new_name, size_t new_length) {
+    if (read_only || new_length > 255) return false;
+    struct lookup l = { name, length, 0 };
+    walk_directory(from->id, match, &l);
+    struct inode in;
+    if (l.found == 0 || !read_inode(l.found, &in)) return false;
+    bool directory = (in.mode & MODE_TYPE) == MODE_DIRECTORY;
+
+    /* The new name first, then the old one goes: if the power failed in
+       between, the file would have two names, which e2fsck can fix,
+       rather than none, which would lose it. */
+    if (!add_entry(to->id, new_name, new_length, l.found, directory)) return false;
+    if (remove_entry(from->id, name, length) == 0) return false;
+
+    if (directory && from->id != to->id) {
+        /* Its ".." now names the new parent: one link moves across. */
+        set_parent(l.found, to->id);
+        adjust_links(from->id, -1);
+        adjust_links(to->id, +1);
+    }
+    in.ctime = rtc_now();
+    return write_inode(l.found, &in, false);
+}
+
 const struct vfs_ops ext2_ops = {
     .type     = "ext2",
     .root     = ext2_root,
@@ -819,4 +879,5 @@ const struct vfs_ops ext2_ops = {
     .write    = ext2_write,
     .truncate = ext2_truncate,
     .remove   = ext2_remove,
+    .rename   = ext2_rename,
 };

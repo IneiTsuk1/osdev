@@ -16,12 +16,22 @@ struct captured {
     size_t length, capacity;
 };
 
-/* From now on, what the calling thread prints goes into `into` instead of
-   the screen. Other threads still print to the screen. */
-void print_capture_start(struct captured *into);
+/* From now on, what the calling thread prints goes into `output` instead
+   of the screen, and what it prints as errors (with kvprintf_screen) goes
+   into `errors`. Either can be NULL: that kind then stays on the screen.
+   Other threads still print to the screen. */
+void print_capture_start(struct captured *output, struct captured *errors);
 void print_capture_stop(void);
 bool print_capturing(void);
 
-/* Print to the screen even while capturing: for error messages, which
-   should be seen rather than end up in a file. */
+/* Print an error. Errors go to the screen even while output is captured,
+   so they are seen rather than lost in a file. Only "2> file" catches them. */
+void kprintf_error(const char *format, ...);
+void kvprintf_error(const char *format, va_list args);
+
+/* Print on the screen whatever is captured: for questions to the user. */
 void kvprintf_screen(const char *format, va_list args);
+
+/* Print `length` bytes as they are, as output or as errors: what a
+   program writes to file descriptor 1 or 2. */
+void print_bytes(const char *data, size_t length, bool error);

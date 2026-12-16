@@ -1,279 +1,219 @@
 #include <stdint.h>
 #include "shell.h"
-#include "keyboard.h"
+#include "line.h"
 #include "console.h"
 #include "print.h"
 #include "string.h"
-#include "timer.h"
-#include "pmm.h"
-#include "io.h"
-#include "pci.h"
-#include "ata.h"
 #include "vfs.h"
-#include "heap.h"
-#include "thread.h"
-#include "lock.h"
-#include "user.h"
-
-#define LINE_MAX 80
+#include "path.h"
 
 static bool disk_ready;
 static bool files_ready;
+static char cwd[PATH_MAX] = "/";
 
-/* Read a decimal number from the start of `text`. Moves `text` past it. */
-static bool parse_number(const char **text, uint32_t *out) {
-    const char *p = *text;
-    if (*p < '0' || *p > '9') return false;
-    uint32_t value = 0;
-    while (*p >= '0' && *p <= '9') value = value * 10 + (*p++ - '0');
-    *out = value;
-    *text = p;
-    return true;
+const char *shell_cwd(void) {
+    return cwd;
 }
 
-/* Show one sector: 16 bytes per line in hex, then the same bytes as text. */
-static void show_sector(uint32_t lba) {
-    uint8_t data[SECTOR_SIZE];
-    if (!ata_read(lba, 1, data)) {
-        kprintf("Could not read sector %u\n", lba);
-        return;
-    }
-    for (int row = 0; row < SECTOR_SIZE; row += 16) {
-        kprintf("%03x: ", row);
-        for (int i = 0; i < 16; i++) kprintf("%02x ", data[row + i]);
-        for (int i = 0; i < 16; i++) {
-            char c = data[row + i];
-            kprintf("%c", (c >= ' ' && c <= '~') ? c : '.');
+void shell_set_cwd(const char *path) {
+    memcpy(cwd, path, strlen(path) + 1);         /* already a full path */
+}
+
+bool shell_path(const char *input, char *out) {
+    if (path_resolve(cwd, input, out)) return true;
+    kprintf("Path too long: %s\n", input);
+    return false;
+}
+
+/* ---- The commands the shell itself provides ----------------------------- */
+
+static void cmd_help(int argc, char **argv);
+static void cmd_history(int argc, char **argv);
+
+static void cmd_clear(int argc, char **argv) {
+    (void)argc; (void)argv;
+    console_clear();
+}
+
+static const struct command shell_commands[] = {
+    { "help",    "help [COMMAND]", "list the commands, or explain one", NEEDS_NOTHING, cmd_help },
+    { "history", "history",        "list the commands you typed, numbered for !N", NEEDS_NOTHING, cmd_history },
+    { "clear",   "clear",          "clear the screen (or press Ctrl+L)", NEEDS_NOTHING, cmd_clear },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+
+/* Every table of commands, searched in this order. */
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands,
+};
+#define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
+
+static const struct command *find_command(const char *name) {
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            if (strcmp(c->name, name) == 0) return c;
         }
-        kprintf("\n");
+    }
+    return NULL;
+}
+
+static void cmd_help(int argc, char **argv) {
+    if (argc > 1) {
+        const struct command *c = find_command(argv[1]);
+        if (c == NULL) kprintf("help: no command called %s\n", argv[1]);
+        else kprintf("%s\n  %s\n", c->usage, c->about);
+        return;
+    }
+    for (size_t t = 0; t < TABLE_COUNT; t++) {
+        for (const struct command *c = tables[t]; c->name; c++) {
+            kprintf("  %s", c->usage);
+            for (size_t i = strlen(c->usage); i < 22; i++) kprintf(" ");   /* line up */
+            kprintf("%s\n", c->about);
+        }
+    }
+    kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+}
+
+static void cmd_history(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int n = line_history_first(); n <= line_history_last(); n++) {
+        kprintf("%5d  %s\n", n, line_history_get(n));
     }
 }
 
-/* Print a text file. */
-static void cat_file(const char *path) {
-    struct vfs_node file;
-    if (!vfs_find(path, &file) || file.is_directory) {
-        kprintf("No such file: %s\n", path);
-        return;
-    }
-    uint8_t *data = vfs_read_file(&file);
-    if (data == NULL) {
-        kprintf("Could not read %s\n", path);
-        return;
-    }
-    kprintf("%s", (char *)data);
-    if (file.size > 0 && data[file.size - 1] != '\n') kprintf("\n");
-    kfree(data);
+void shell_usage(const char *name) {
+    const struct command *c = find_command(name);
+    if (c) kprintf("Usage: %s\n", c->usage);
 }
 
-/* Print one directory entry: called by vfs_list for each one. */
-static bool print_entry(const struct vfs_node *entry, void *context) {
+void shell_join(int argc, char **argv, int from, char *out, size_t size) {
+    size_t used = 0;
+    for (int i = from; i < argc; i++) {
+        for (const char *p = argv[i]; *p && used + 1 < size; p++) out[used++] = *p;
+        if (i + 1 < argc && used + 1 < size) out[used++] = ' ';
+    }
+    out[used] = '\0';
+}
+
+/* ---- Tab completion ----------------------------------------------------- */
+
+static line_add_fn adding;          /* where completions go */
+static char completion_dir[LINE_MAX];   /* the "docs/" part of "docs/A-L" */
+
+static bool add_file(const struct vfs_node *entry, void *context) {
     (void)context;
-    if (entry->is_directory) kprintf("  %s/\n", entry->name);
-    else kprintf("  %s  (%lu bytes)\n", entry->name, entry->size);
+    char candidate[MATCH_MAX];
+    size_t dir_length = strlen(completion_dir);
+    size_t name_length = strlen(entry->name);
+    if (dir_length + name_length + 2 > sizeof(candidate)) return true;
+    memcpy(candidate, completion_dir, dir_length);
+    memcpy(candidate + dir_length, entry->name, name_length);
+    size_t n = dir_length + name_length;
+    if (entry->is_directory) candidate[n++] = '/';
+    candidate[n] = '\0';
+    adding(candidate);
     return true;
 }
 
-static void list_directory(const char *path) {
-    if (!vfs_list(path, print_entry, NULL)) kprintf("No such directory: %s\n", path);
-}
-
-/* A slow job for a background thread: count the primes below 3000000. */
-static void count_primes(void *arg) {
-    (void)arg;
-    uint64_t start = timer_ticks();
-    uint32_t count = 0;
-    for (uint32_t n = 2; n < 3000000; n++) {
-        bool prime = true;
-        for (uint32_t d = 2; d * d <= n; d++) {
-            if (n % d == 0) { prime = false; break; }
+static void complete(const char *word, size_t length, int word_number, line_add_fn add) {
+    if (word_number == 0) {                      /* the first word: a command */
+        for (size_t t = 0; t < TABLE_COUNT; t++) {
+            for (const struct command *c = tables[t]; c->name; c++) add(c->name);
         }
-        if (prime) count++;
-    }
-    uint64_t took = timer_ticks() - start;
-    kprintf("\n[primes] %u primes below 3000000, took %lu.%02lu s\n", count, took / 100, took % 100);
-}
-
-/* The race demo: two threads add 1 to the same counter many times. */
-#define RACE_ROUNDS 20000000
-static volatile uint64_t race_counter;
-static int race_finished;
-static bool race_use_lock;
-static struct lock race_lock;      /* protects race_counter      */
-static struct lock finish_lock;    /* protects race_finished     */
-
-static void race_worker(void *arg) {
-    (void)arg;
-    for (int i = 0; i < RACE_ROUNDS; i++) {
-        if (race_use_lock) lock_acquire(&race_lock);
-        uint64_t value = race_counter;   /* 1. read   */
-        value = value + 1;               /* 2. change */
-        for (volatile int j = 0; j < 5; j++) { }   /* pretend the change takes some work */
-        race_counter = value;            /* 3. write  */
-        if (race_use_lock) lock_release(&race_lock);
-    }
-    lock_acquire(&finish_lock);
-    bool last_one = ++race_finished == 2;
-    lock_release(&finish_lock);
-    if (last_one) {
-        kprintf("\n[race] counter = %lu, expected %u%s\n", race_counter, 2 * RACE_ROUNDS,
-                race_counter == 2 * RACE_ROUNDS ? " (correct)" : " (updates were lost!)");
-    }
-}
-
-static void start_race(bool use_lock) {
-    race_counter = 0;
-    race_finished = 0;
-    race_use_lock = use_lock;
-    thread_create("race", race_worker, NULL);
-    thread_create("race", race_worker, NULL);
-    kprintf("Two threads are each adding 1 to a counter %u times%s.\n",
-            RACE_ROUNDS, use_lock ? ", with a lock" : "");
-}
-
-/* Load a program from the disk and run it in user mode. If `wait` is
-   true, wait until it ends; otherwise it runs in the background. */
-static void run_program(const char *path, bool wait) {
-    struct vfs_node file;
-    if (!vfs_find(path, &file) || file.is_directory) {
-        kprintf("No such program: %s\n", path);
         return;
     }
-    uint8_t *data = vfs_read_file(&file);
-    if (data == NULL) {
-        kprintf("Could not read %s\n", path);
-        return;
-    }
-    int id = user_run_program(file.name, data, file.size);
-    kfree(data);                    /* the program has been copied into place */
-    if (id < 0) {
-        kprintf("Could not start %s\n", path);
-        return;
-    }
-    if (!wait) {
-        kprintf("Started %s as thread %d\n", file.name, id);
-        return;
-    }
-    while (thread_exists(id)) {     /* wait for it, without using the CPU */
-        thread_sleep(20);
-    }
+    if (!files_ready) return;
+    /* Any later word: a path. List the directory part, offer the names in it. */
+    size_t slash = length;
+    while (slash > 0 && word[slash - 1] != '/') slash--;
+    memcpy(completion_dir, word, slash);
+    completion_dir[slash] = '\0';
+    adding = add;
+    char dir[PATH_MAX];                          /* relative to the working directory */
+    if (path_resolve(cwd, slash ? completion_dir : ".", dir)) vfs_list(dir, add_file, NULL);
 }
 
-/* Put `text` at the start of sector `lba`, and zeros after it. */
-static void write_sector(uint32_t lba, const char *text) {
-    uint8_t data[SECTOR_SIZE] = {0};
-    for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
-    if (ata_write(lba, 1, data)) kprintf("Wrote sector %u\n", lba);
-    else kprintf("Could not write sector %u\n", lba);
-}
+/* ---- Running a line ----------------------------------------------------- */
 
-/* Read one line, showing each key as it is typed. Backspace removes a character. */
-static void read_line(char *line) {
-    size_t length = 0;
-    for (;;) {
-        char c = keyboard_getchar();
-        if (c == '\n') {
-            kprintf("\n");
-            line[length] = '\0';
-            return;
+/* Split `line` into words at spaces, in place. Returns how many. */
+static int split_words(char *line, char **argv) {
+    int argc = 0;
+    char *p = line;
+    while (*p) {
+        while (*p == ' ') *p++ = '\0';
+        if (*p == '\0') break;
+        if (argc == MAX_ARGS) {
+            kprintf("Too many words: at most %d\n", MAX_ARGS);
+            return 0;
         }
-        if (c == '\b') {
-            if (length > 0) {
-                length--;
-                kprintf("\b \b");   /* back, overwrite with a space, back again */
-            }
-            continue;
-        }
-        if (c >= ' ' && length < LINE_MAX - 1) {
-            line[length++] = c;
-            kprintf("%c", c);
-        }
+        argv[argc++] = p;
+        while (*p && *p != ' ') p++;
     }
+    return argc;
 }
 
-static void reboot(void) {
-    /* Ask the keyboard controller to pulse the CPU's reset line. */
-    while (inb(0x64) & 2) { }
-    outb(0x64, 0xFE);
-    for (;;) __asm__ volatile ("hlt");
-}
-
-static void run(const char *line) {
-    if (strcmp(line, "") == 0) {
-        return;
-    } else if (strcmp(line, "help") == 0) {
-        kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, mounts, ls [DIR], cat FILE,\n          ps, spawn, sleep N, race, race lock,\n          run FILE, start FILE, reboot\n");
-    } else if (strcmp(line, "clear") == 0) {
-        console_clear();
-    } else if (strncmp(line, "echo ", 5) == 0) {
-        kprintf("%s\n", line + 5);
-    } else if (strcmp(line, "uptime") == 0) {
-        uint64_t t = timer_ticks();
-        kprintf("Up for %lu.%02lu seconds\n", t / 100, t % 100);
-    } else if (strcmp(line, "mem") == 0) {
-        kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
-    } else if (strcmp(line, "lspci") == 0) {
-        pci_list();
-    } else if (strcmp(line, "disk") == 0) {
-        if (disk_ready) kprintf("%s, %lu sectors (%lu MiB)\n", ata_model(),
-                                ata_sector_count(), ata_sector_count() / 2048);
-        else kprintf("No disk.\n");
-    } else if (strncmp(line, "sector ", 7) == 0) {
-        const char *p = line + 7;
-        uint32_t lba;
-        if (!disk_ready) kprintf("No disk.\n");
-        else if (!parse_number(&p, &lba)) kprintf("Usage: sector N\n");
-        else show_sector(lba);
-    } else if (strncmp(line, "write ", 6) == 0) {
-        const char *p = line + 6;
-        uint32_t lba;
-        if (!disk_ready) kprintf("No disk.\n");
-        else if (!parse_number(&p, &lba) || *p != ' ') kprintf("Usage: write N TEXT\n");
-        else write_sector(lba, p + 1);
-    } else if (strcmp(line, "ls") == 0 || strncmp(line, "ls ", 3) == 0) {
-        if (!files_ready) kprintf("No file system.\n");
-        else list_directory(line[2] ? line + 3 : "/");
-    } else if (strcmp(line, "mounts") == 0) {
-        vfs_list_mounts();
-    } else if (strncmp(line, "cat ", 4) == 0) {
-        if (!files_ready) kprintf("No file system.\n");
-        else cat_file(line + 4);
-    } else if (strcmp(line, "ps") == 0) {
-        thread_list();
-    } else if (strcmp(line, "spawn") == 0) {
-        struct thread *t = thread_create("primes", count_primes, NULL);
-        if (t) kprintf("Started thread %d\n", t->id);
-        else kprintf("Out of memory\n");
-    } else if (strncmp(line, "sleep ", 6) == 0) {
-        const char *p = line + 6;
-        uint32_t seconds;
-        if (!parse_number(&p, &seconds)) kprintf("Usage: sleep N\n");
-        else thread_sleep(seconds * 1000);
-    } else if (strcmp(line, "race") == 0) {
-        start_race(false);
-    } else if (strcmp(line, "race lock") == 0) {
-        start_race(true);
-    } else if (strncmp(line, "run ", 4) == 0) {
-        if (!files_ready) kprintf("No file system.\n");
-        else run_program(line + 4, true);
-    } else if (strncmp(line, "start ", 6) == 0) {
-        if (!files_ready) kprintf("No file system.\n");
-        else run_program(line + 6, false);
-    } else if (strcmp(line, "reboot") == 0) {
-        reboot();
+/* "!!" is the last command, "!N" is command number N from `history`.
+   Returns false if there is no such command. */
+static bool expand_history(char *line) {
+    if (line[0] != '!') return true;
+    const char *found;
+    if (strcmp(line, "!!") == 0) {
+        found = line_history_get(line_history_last());
     } else {
-        kprintf("Unknown command: %s (type help)\n", line);
+        int n = 0;
+        for (const char *p = line + 1; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0');
+        found = line_history_get(n);
+    }
+    if (found == NULL) {
+        kprintf("%s: no such command in the history\n", line);
+        return false;
+    }
+    memcpy(line, found, strlen(found) + 1);
+    kprintf("%s\n", line);                       /* show what is being run */
+    return true;
+}
+
+static void run_line(char *line) {
+    char *argv[MAX_ARGS];
+    int argc = split_words(line, argv);
+    if (argc == 0) return;
+    const struct command *c = find_command(argv[0]);
+    if (c == NULL) {
+        kprintf("Unknown command: %s (type help)\n", argv[0]);
+    } else if (c->needs == NEEDS_DISK && !disk_ready) {
+        kprintf("No disk.\n");
+    } else if (c->needs == NEEDS_FILES && !files_ready) {
+        kprintf("No file system.\n");
+    } else {
+        c->run(argc, argv);
     }
 }
 
 void shell_run(bool have_disk, bool have_files) {
     char line[LINE_MAX];
+    char copy[LINE_MAX];
+    char prompt[PATH_MAX + 8];
     disk_ready = have_disk;
     files_ready = have_files;
+    struct vfs_node home;                        /* start at home, if there is one */
+    if (files_ready && vfs_find(HOME_DIR, &home) && home.is_directory) shell_set_cwd(HOME_DIR);
     kprintf("\nType help and press Enter.\n");
     for (;;) {
-        kprintf("> ");
-        read_line(line);
-        run(line);
+        /* The prompt shows where you are, such as "root:/home> ". */
+        size_t n = strlen(cwd);
+        memcpy(prompt, "root:", 5);
+        memcpy(prompt + 5, cwd, n);
+        memcpy(prompt + 5 + n, "> ", 3);
+        enum line_result result = line_read(prompt, line, complete);
+        if (result == LINE_END) {
+            kprintf("(Ctrl+D ends a session, but this shell is all there is. Type reboot to restart.)\n");
+            continue;
+        }
+        size_t length = strlen(line);            /* Tab can leave a space at the end */
+        while (length > 0 && line[length - 1] == ' ') line[--length] = '\0';
+        if (result == LINE_CANCELLED || !expand_history(line)) continue;
+        line_history_add(line);
+        memcpy(copy, line, sizeof(copy));        /* split_words changes its line */
+        run_line(copy);
     }
 }

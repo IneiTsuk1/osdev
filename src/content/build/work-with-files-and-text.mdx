@@ -1,10 +1,10 @@
 ---
-title: "Step 30: Work with files and text"
+title: "Step 24: Work with files and text"
 description: Add rename to the VFS and ext2, then copy, move and delete whole directories with cp, mv and rm -r, search with find, and read text with cat -n, head, tail, grep and less.
 type: guide
 difficulty: intermediate
 category: better-terminal
-order: 30
+order: 24
 estimatedTime: 55
 architecture: x86-64
 prerequisites:
@@ -280,7 +280,7 @@ const struct vfs_ops ext2_ops = {
 
 <CodeInfo>
 <What>
-- `ext2_rename` finds the entry, adds the new entry pointing at the same inode, and then removes the old entry. It uses `add_entry` and `remove_entry` from step 26.
+- `ext2_rename` finds the entry, adds the new entry pointing at the same inode, and then removes the old entry. It uses `add_entry` and `remove_entry` from step 20.
 - If a directory moved to a different parent, `set_parent` changes its `..` entry to the new parent, and the link counts of the two parents go down and up by one.
 - The inode's change time is set to now.
 </What>
@@ -925,7 +925,7 @@ const struct command file_commands[] = {
 };
 ```
 
-<ExampleFile path="step-30/src/cmd_files.c" />
+<ExampleFile path="step-24/src/cmd_files.c" />
 
 <CodeInfo>
 <What>
@@ -1170,7 +1170,7 @@ const struct command text_commands[] = {
 };
 ```
 
-<ExampleFile path="step-30/src/cmd_text.c" />
+<ExampleFile path="step-24/src/cmd_text.c" />
 
 <CodeInfo>
 <What>
@@ -1291,7 +1291,7 @@ Then try `less timeline.txt`: the screen fills, and Space or Enter shows more. C
 </Checkpoint>
 
 <Callout type="note" title="Why no quotes around *.txt yet?">
-In a real shell you would type `find . -name "*.txt"`, because the shell itself expands `*.txt` before `find` sees it. Our shell does not know about quotes or wildcards yet, so the pattern reaches `find` as it is. Step 31 teaches the shell both, and then the quotes are needed, as on Linux.
+In a real shell you would type `find . -name "*.txt"`, because the shell itself expands `*.txt` before `find` sees it. Our shell does not know about quotes or wildcards yet, so the pattern reaches `find` as it is. Step 25 teaches the shell both, and then the quotes are needed, as on Linux.
 </Callout>
 
 <Callout type="danger" title="If something goes wrong">
@@ -1311,5 +1311,5 @@ In a real shell you would type `find . -name "*.txt"`, because the shell itself 
 - Deleting or copying a tree means visiting it depth first, and reading each directory before changing it.
 - `*` and `?` wildcards can be matched by remembering only the last `*` and backtracking to it.
 
-Next: [Step 31: Connect commands](/build/connect-commands) teaches the shell quotes, `&&`, redirection with `>` and `>>`, pipes, wildcards and `{001..100}`.
+Next: [Step 25: Connect commands](/build/connect-commands) teaches the shell quotes, `&&`, redirection with `>` and `>>`, pipes, wildcards and `{001..100}`.
 </Summary>

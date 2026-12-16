@@ -202,16 +202,15 @@ export const furtherReading: Record<string, Reading[]> = {
   ],
   // Build your own OS
   'boot-your-kernel': [{ book: 'osc', parts: ['2.11 System Boot'] }],
-  'print-to-serial': [{ book: 'osc', parts: ['13.2 I/O Hardware (polling)'] }],
-  'load-your-own-gdt': [{ book: 'osc', parts: ['8.7 Example: The Intel Pentium'] }],
-  'catch-cpu-exceptions': [
+  'print-to-serial-and-screen': [{ book: 'osc', parts: ['13.2 I/O Hardware (polling)'] }],
+  'set-up-the-gdt-and-catch-exceptions': [
+    { book: 'osc', parts: ['8.7 Example: The Intel Pentium'] },
     { book: 'stallings', parts: ['1.4 Interrupts'] },
     { book: 'ostep', parts: ['Mechanism: Limited Direct Execution'] },
   ],
-  'read-the-memory-map': [{ book: 'osc', parts: ['8.1 Background'] }],
-  'allocate-physical-frames': [
+  'find-and-allocate-physical-memory': [
+    { book: 'osc', parts: ['8.1 Background', '8.3 Contiguous Memory Allocation'] },
     { book: 'ostep', parts: ['Free-Space Management'] },
-    { book: 'osc', parts: ['8.3 Contiguous Memory Allocation'] },
     { book: 'stallings', parts: ['7.2 Memory Partitioning'] },
   ],
   'build-your-page-tables': [
@@ -223,14 +222,10 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'ostep', parts: ['Interlude: Memory API', 'Free-Space Management'] },
     { book: 'osc', parts: ['9.8 Allocating Kernel Memory'] },
   ],
-  'handle-hardware-interrupts': [
+  'handle-interrupts-and-count-time': [
     { book: 'stallings', parts: ['1.4 Interrupts'] },
-    { book: 'osc', parts: ['13.2 I/O Hardware'] },
-    { book: 'ostep', parts: ['I/O Devices'] },
-  ],
-  'count-time-with-a-timer': [
-    { book: 'osc', parts: ['13.3.3 Clocks and Timers'] },
-    { book: 'ostep', parts: ['Mechanism: Limited Direct Execution (the timer interrupt)'] },
+    { book: 'osc', parts: ['13.2 I/O Hardware', '13.3.3 Clocks and Timers'] },
+    { book: 'ostep', parts: ['I/O Devices', 'Mechanism: Limited Direct Execution (the timer interrupt)'] },
   ],
   'read-the-keyboard': [
     { book: 'osc', parts: ['13.2 I/O Hardware', '13.4 Kernel I/O Subsystem'] },
@@ -246,28 +241,19 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'ostep', parts: ['File System Implementation'] },
     { book: 'osc', parts: ['11.4 Allocation Methods'] },
   ],
-  'create-kernel-threads': [
-    { book: 'ostep', parts: ['The Abstraction: The Process', 'Mechanism: Limited Direct Execution', 'Concurrency: An Introduction'] },
-    { book: 'osc', parts: ['3.1 Process Concept', '4.1 Overview'] },
-    { book: 'stallings', parts: ['3.2 Process States', '4.1 Processes and Threads'] },
-  ],
-  'schedule-threads-with-the-timer': [
-    { book: 'ostep', parts: ['Scheduling: Introduction'] },
-    { book: 'osc', parts: ['5.3 Scheduling Algorithms'] },
-    { book: 'stallings', parts: ['9.2 Scheduling Algorithms'] },
+  'create-and-schedule-kernel-threads': [
+    { book: 'ostep', parts: ['The Abstraction: The Process', 'Mechanism: Limited Direct Execution', 'Concurrency: An Introduction', 'Scheduling: Introduction'] },
+    { book: 'osc', parts: ['3.1 Process Concept', '4.1 Overview', '5.3 Scheduling Algorithms'] },
+    { book: 'stallings', parts: ['3.2 Process States', '4.1 Processes and Threads', '9.2 Scheduling Algorithms'] },
   ],
   'sleep-wait-and-lock': [
     { book: 'ostep', parts: ['Concurrency: An Introduction', 'Locks', 'Condition Variables'] },
     { book: 'osc', parts: ['6.2 The Critical-Section Problem', '6.5 Semaphores'] },
     { book: 'stallings', parts: ['5.1 Principles of Concurrency', '5.2 Mutual Exclusion: Hardware Support'] },
   ],
-  'run-code-in-user-mode': [
+  'enter-user-mode-and-add-system-calls': [
     { book: 'ostep', parts: ['Mechanism: Limited Direct Execution'] },
-    { book: 'osc', parts: ['1.5 Operating-System Operations'] },
-  ],
-  'add-system-calls': [
-    { book: 'ostep', parts: ['Mechanism: Limited Direct Execution'] },
-    { book: 'osc', parts: ['2.3 System Calls', '2.4 Types of System Calls'] },
+    { book: 'osc', parts: ['1.5 Operating-System Operations', '2.3 System Calls', '2.4 Types of System Calls'] },
   ],
   'run-programs-from-the-disk': [
     { book: 'ostep', parts: ['Interlude: Process API'] },
@@ -321,9 +307,7 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'ostep', parts: ['Interlude: Process API (5.4 Why? Motivating The API)'] },
     { book: 'osc', parts: ['3.6.3 Pipes'] },
   ],
-  'use-variables': [
-    { book: 'osc', parts: ['21.4.1.2 Process Environment'] },
-  ],
+  'use-variables': [{ book: 'osc', parts: ['21.4.1.2 Process Environment'] }],
   'give-programs-standard-io': [
     { book: 'ostep', parts: ['Interlude: Process API'] },
     { book: 'osc', parts: ['21.4.1.2 Process Environment', '3.6.3 Pipes'] },
@@ -333,16 +317,11 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['10.3.6 Acyclic-Graph Directories'] },
     { book: 'stallings', parts: ['12.9 UNIX File Management'] },
   ],
-  'pack-files-with-tar': [
-    { book: 'ostep', parts: ['Interlude: Files and Directories'] },
-  ],
+  'pack-files-with-tar': [{ book: 'ostep', parts: ['Interlude: Files and Directories'] }],
   'wake-the-other-cpus': [
-    { book: 'ostep', parts: ['10.1 Background: Multiprocessor Architecture'] },
+    { book: 'ostep', parts: ['10.1 Background: Multiprocessor Architecture', '29.1 Concurrent Counters (per-CPU counters)'] },
     { book: 'osc', parts: ['1.3 Computer-System Architecture (multiprocessor systems)'] },
     { book: 'stallings', parts: ['4.3 Multicore and Multithreading'] },
-  ],
-  'give-each-cpu-its-own-data': [
-    { book: 'ostep', parts: ['29.1 Concurrent Counters (per-CPU counters)'] },
   ],
   'schedule-on-every-cpu': [
     { book: 'ostep', parts: ['10 Multiprocessor Scheduling (Advanced): 10.2 to 10.5', '28.7 Building A Working Spin Lock'] },
@@ -373,21 +352,13 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['15.2 Program Threats'] },
     { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (executable address space protection)'] },
   ],
-  'put-guard-pages-under-kernel-stacks': [
-    { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (guard pages)'] },
-  ],
-  'catch-stack-smashing-with-canaries': [
+  'guard-kernel-stacks': [
+    { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (guard pages)', '7.5 Security Issues: Buffer Overflow Attacks', '15.5 Dealing with Buffer Overflow Attacks: Compile-Time Defenses (stack protection)'] },
     { book: 'osc', parts: ['15.2.4 Stack and Buffer Overflow'] },
-    { book: 'stallings', parts: ['7.5 Security Issues: Buffer Overflow Attacks', '15.5 Dealing with Buffer Overflow Attacks: Compile-Time Defenses (stack protection)'] },
   ],
-  'randomise-the-user-stack': [
-    { book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (address space randomization)'] },
-  ],
-  'send-interrupts-as-messages-with-msi': [
+  'randomise-the-user-stack': [{ book: 'stallings', parts: ['15.5 Dealing with Buffer Overflow Attacks: Run-Time Defenses (address space randomization)'] }],
+  'send-interrupts-as-messages': [
     { book: 'ostep', parts: ['36.4 Lowering CPU Overhead With Interrupts'] },
-    { book: 'osc', parts: ['13.2.2 Interrupts'] },
-  ],
-  'give-each-queue-its-own-interrupt': [
     { book: 'osc', parts: ['13.2.2 Interrupts'] },
   ],
   'balance-interrupts-across-cpus': [

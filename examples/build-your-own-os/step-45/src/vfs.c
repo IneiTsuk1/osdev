@@ -19,7 +19,7 @@ static int mount_count;
 
 /* One file system operation at a time: the drivers keep shared buffers,
    and the shell and user programs can both use files. A disk read can
-   take milliseconds, so this is a mutex (step 43): threads that wait for
+   take milliseconds, so this is a mutex (step 36): threads that wait for
    it sleep, and interrupts stay on while it is held. */
 static struct mutex fs_lock;
 

@@ -119,11 +119,13 @@ STUB_NO_ERROR i
 %assign i i+1
 %endrep
 
-; Vectors 48, 49 and 255 come from the local APIC (lapic.h): its timer,
-; IPIs from other CPUs, and spurious interrupts.
-global stub_48, stub_49, stub_255
+; Vectors 48, 49, 50 and 255 come from the local APIC (lapic.h): its timer,
+; IPIs from other CPUs (49 "wake up", 50 "run a function"), and spurious
+; interrupts.
+global stub_48, stub_49, stub_50, stub_255
 STUB_NO_ERROR 48
 STUB_NO_ERROR 49
+STUB_NO_ERROR 50
 STUB_NO_ERROR 255
 
 ; Vector 128 (0x80): system calls from user programs.

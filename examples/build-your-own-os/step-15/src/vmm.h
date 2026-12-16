@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 #include "limine.h"
 
 /* Bits in a page table entry. */
@@ -14,6 +15,12 @@ void vmm_init(struct limine_memmap_response *memmap,
 
 /* Map one 4 KiB page: virtual address virt -> physical address phys. */
 void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags);
+
+/* The physical address that `virt` is mapped to, or 0 if it is not mapped. */
+uint64_t vmm_translate(uint64_t virt);
+
+/* Is `virt` on a page that user mode may access? */
+bool vmm_is_user_page(uint64_t virt);
 
 /* Remove the mapping for one page. */
 void vmm_unmap(uint64_t virt);

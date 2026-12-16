@@ -5,6 +5,7 @@
 
 #define MAX_FILES 8              /* open files per thread         */
 #define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+#define ENV_MAX   512            /* bytes of exported variables    */
 
 struct open_file;                /* defined in syscall.c          */
 
@@ -30,6 +31,14 @@ struct thread {
     struct open_file *files[MAX_FILES];   /* a user program's open files */
     char args[ARGS_MAX];        /* the text after the program's name */
     char cwd[PATH_MAX];         /* its working directory, for relative paths */
+    /* Standard input and output, for a program the shell runs (step 28). */
+    struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
+    char *input;                /* what came down a pipe, from kmalloc, or NULL */
+    uint64_t input_length, input_offset;
+    bool keyboard_input;        /* no pipe: read standard input from the keyboard */
+    bool reading_keyboard;      /* inside a keyboard read now: let it end itself */
+    int *exit_code;             /* where exit() puts its code, or NULL */
+    char env[ENV_MAX];          /* exported variables: "NAME=value\n" lines */
     struct thread *next;        /* all threads form a ring */
 };
 

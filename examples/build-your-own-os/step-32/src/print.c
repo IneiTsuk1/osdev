@@ -39,7 +39,11 @@ static void capture_char(struct captured *into, char c) {
 
 /* Every character the kernel prints goes through here. */
 static void put_char(char c) {
-    if (capture_thread && thread_current() == capture_thread && printing_to != TO_SCREEN) {
+    /* A program the shell is running prints as if it were the shell, so
+       "run cat x | wc" catches the program's output too. */
+    struct thread *t = thread_current();
+    if (t && t->prints_for) t = t->prints_for;
+    if (capture_thread && t == capture_thread && printing_to != TO_SCREEN) {
         struct captured *into = printing_to == TO_ERRORS ? error_capture : capture;
         if (into) {
             capture_char(into, c);
@@ -111,6 +115,14 @@ void kvprintf_error(const char *format, va_list args) {
 
 void kvprintf_screen(const char *format, va_list args) {
     kvprint(TO_SCREEN, format, args);
+}
+
+void print_bytes(const char *data, size_t length, bool error) {
+    lock_acquire(&print_lock);
+    printing_to = error ? TO_ERRORS : TO_OUTPUT;
+    for (size_t i = 0; i < length; i++) put_char(data[i]);
+    printing_to = TO_OUTPUT;
+    lock_release(&print_lock);
 }
 
 static void kvprint(enum stream stream, const char *format, va_list args) {

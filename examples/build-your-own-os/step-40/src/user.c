@@ -57,10 +57,9 @@ int user_run_program(const char *name, const uint8_t *elf, size_t size, const ch
         return -1;
     }
 
-    /* Interrupts off, so the new thread cannot run before it knows its
-       address space. */
-    uint64_t flags = interrupts_off();
-    struct thread *t = thread_create(name, user_thread_entry, (void *)entry);
+    /* Paused, so it cannot start on another CPU before it knows its
+       address space. (Turning interrupts off here would only stop this CPU.) */
+    struct thread *t = thread_create_paused(name, user_thread_entry, (void *)entry);
     if (t) {
         t->address_space = space;
         size_t length = strlen(args);
@@ -77,13 +76,14 @@ int user_run_program(const char *name, const uint8_t *elf, size_t size, const ch
         t->input_length = io->input_length;
         t->keyboard_input = io->keyboard && input == NULL;
         t->exit_code = io->exit_code;
-        if (!syscall_open_standard(t)) t->state = THREAD_DEAD;   /* out of memory */
     }
-    interrupts_restore(flags);
     if (t == NULL) {
         kfree(input);
         vmm_free_address_space(space);
         return -1;
     }
-    return t->id;
+    int id = t->id;             /* once it runs, it may end and be freed at any time */
+    if (syscall_open_standard(t)) thread_resume(t);
+    else thread_discard(t);     /* out of memory: the idle thread frees it all */
+    return id;
 }

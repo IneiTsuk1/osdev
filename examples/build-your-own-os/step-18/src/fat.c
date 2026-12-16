@@ -98,8 +98,7 @@ static void format_name(const struct dir_entry *e, char *out) {
 
 /* Call `visit` for every file and directory in the directory starting at `cluster`.
    Stops early if `visit` returns false. */
-static void for_each_entry(uint32_t cluster,
-                           bool (*visit)(const struct fat_entry *, void *), void *context) {
+static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
     uint8_t *buffer = kmalloc(cluster_bytes);
     if (buffer == NULL) return;
 
@@ -112,11 +111,13 @@ static void for_each_entry(uint32_t cluster,
             if ((uint8_t)e->name[0] == 0xE5) continue;              /* deleted          */
             if (e->attributes == ATTR_LONG_NAME) continue;          /* long-name piece  */
             if (e->attributes & ATTR_VOLUME_ID) continue;           /* the disk's label */
+            if (e->name[0] == '.') continue;                        /* "." and ".."     */
 
-            struct fat_entry entry = {
-                .is_directory  = e->attributes & ATTR_DIRECTORY,
-                .first_cluster = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
-                .size          = e->size,
+            struct vfs_node entry = {
+                .is_directory = e->attributes & ATTR_DIRECTORY,
+                .id           = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
+                .size         = e->size,
+                .ops          = &fat_ops,
             };
             format_name(e, entry.name);
             if (!visit(&entry, context)) { kfree(buffer); return; }
@@ -124,6 +125,11 @@ static void for_each_entry(uint32_t cluster,
         cluster = next_cluster(cluster);
     }
     kfree(buffer);
+}
+
+/* A directory's first cluster. In ".." entries, 0 means the root. */
+static uint32_t dir_cluster(const struct vfs_node *dir) {
+    return dir->id ? dir->id : root_cluster;
 }
 
 /* Compare two names without caring about upper or lower case. */
@@ -137,9 +143,9 @@ static bool same_name(const char *a, const char *b, size_t length) {
     return b[length] == '\0';
 }
 
-struct search { const char *name; size_t length; struct fat_entry *result; bool found; };
+struct search { const char *name; size_t length; struct vfs_node *result; bool found; };
 
-static bool match(const struct fat_entry *entry, void *context) {
+static bool match(const struct vfs_node *entry, void *context) {
     struct search *s = context;
     if (same_name(s->name, entry->name, s->length)) {
         *s->result = *entry;
@@ -149,56 +155,58 @@ static bool match(const struct fat_entry *entry, void *context) {
     return true;
 }
 
-bool fat_find(const char *path, struct fat_entry *out) {
-    /* Start at the root directory, then follow the path one name at a time. */
-    *out = (struct fat_entry){ .name = "/", .is_directory = true, .first_cluster = root_cluster };
-    while (*path != '\0') {
-        while (*path == '/') path++;
-        if (*path == '\0') break;
-        size_t length = 0;
-        while (path[length] != '\0' && path[length] != '/') length++;
+/* ---- The VFS operations ------------------------------------------------- */
 
-        if (!out->is_directory) return false;      /* "HELLO.TXT/x" makes no sense */
-        uint32_t directory = out->first_cluster ? out->first_cluster : root_cluster;
-        struct search s = { path, length, out, false };
-        for_each_entry(directory, match, &s);
-        if (!s.found) return false;
-        path += length;
-    }
-    return true;
+static void fat_root(struct vfs_node *out) {
+    *out = (struct vfs_node){ .name = "/", .is_directory = true,
+                              .id = root_cluster, .ops = &fat_ops };
 }
 
-static bool print_entry(const struct fat_entry *entry, void *context) {
-    (void)context;
-    if (entry->is_directory) kprintf("  %s/\n", entry->name);
-    else kprintf("  %s  (%u bytes)\n", entry->name, entry->size);
-    return true;
+static bool fat_lookup(const struct vfs_node *dir, const char *name, size_t length,
+                       struct vfs_node *out) {
+    struct search s = { name, length, out, false };
+    for_each_entry(dir_cluster(dir), match, &s);
+    return s.found;
 }
 
-void fat_list(const char *path) {
-    struct fat_entry dir;
-    if (!fat_find(path, &dir) || !dir.is_directory) {
-        kprintf("No such directory: %s\n", path);
-        return;
-    }
-    for_each_entry(dir.first_cluster ? dir.first_cluster : root_cluster, print_entry, NULL);
+static void fat_list(const struct vfs_node *dir, vfs_visit visit, void *context) {
+    for_each_entry(dir_cluster(dir), visit, context);
 }
 
-uint8_t *fat_read_file(const struct fat_entry *file) {
-    /* Round up to whole clusters: we always read a whole cluster at a time. */
-    uint32_t clusters = (file->size + cluster_bytes - 1) / cluster_bytes;
-    uint8_t *data = kmalloc(clusters * cluster_bytes + 1);
-    if (data == NULL) return NULL;
+static int64_t fat_read(const struct vfs_node *file, uint64_t offset,
+                        void *buffer, uint64_t length) {
+    uint8_t *cluster_data = kmalloc(cluster_bytes);
+    if (cluster_data == NULL) return -1;
 
-    uint32_t cluster = file->first_cluster;
-    for (uint32_t i = 0; i < clusters; i++) {
-        if (cluster < 2 || cluster >= END_OF_CHAIN ||
-            !ata_read(cluster_to_sector(cluster), sectors_per_cluster, data + i * cluster_bytes)) {
-            kfree(data);
-            return NULL;
-        }
+    /* Skip the clusters before `offset`: the chain is the only way to find them. */
+    uint32_t cluster = file->id;
+    for (uint64_t skip = offset / cluster_bytes; skip > 0; skip--) {
         cluster = next_cluster(cluster);
     }
-    data[file->size] = '\0';        /* handy for text files */
-    return data;
+
+    uint8_t *out = buffer;
+    uint64_t done = 0;
+    while (done < length) {
+        if (cluster < 2 || cluster >= END_OF_CHAIN ||
+            !ata_read(cluster_to_sector(cluster), sectors_per_cluster, cluster_data)) {
+            kfree(cluster_data);
+            return -1;
+        }
+        uint64_t start = (offset + done) % cluster_bytes;   /* only the first cluster */
+        uint64_t chunk = cluster_bytes - start;
+        if (chunk > length - done) chunk = length - done;
+        memcpy(out + done, cluster_data + start, chunk);
+        done += chunk;
+        cluster = next_cluster(cluster);
+    }
+    kfree(cluster_data);
+    return done;
 }
+
+const struct vfs_ops fat_ops = {
+    .type   = "fat32",
+    .root   = fat_root,
+    .lookup = fat_lookup,
+    .list   = fat_list,
+    .read   = fat_read,
+};

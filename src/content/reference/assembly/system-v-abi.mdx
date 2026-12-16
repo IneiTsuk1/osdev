@@ -12,9 +12,9 @@ prerequisites:
   - c-and-assembly-for-kernels
 related:
   - c-and-assembly-for-kernels
-  - create-kernel-threads
-  - catch-cpu-exceptions
-  - add-system-calls
+  - create-and-schedule-kernel-threads
+  - set-up-the-gdt-and-catch-exceptions
+  - enter-user-mode-and-add-system-calls
   - inline-assembly
 sources:
   - title: System V Application Binary Interface, AMD64 Architecture Processor Supplement (x86-64 psABI)
@@ -50,7 +50,7 @@ The **System V AMD64 ABI** is the calling convention used by GCC and Clang on Li
 | --- | --- |
 | `rbx`, `rbp`, `rsp`, `r12`, `r13`, `r14`, `r15` | `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`–`r11`, all `xmm` registers |
 
-A function may change any caller-saved register freely. If it uses a callee-saved register it must restore the old value before returning. This is why a [context switch](/build/create-kernel-threads) only needs to save `rbx`, `rbp`, `r12`–`r15` and `rsp`: the compiler already treats every other register as destroyed by the call into the switch function.
+A function may change any caller-saved register freely. If it uses a callee-saved register it must restore the old value before returning. This is why a [context switch](/build/create-and-schedule-kernel-threads) only needs to save `rbx`, `rbp`, `r12`–`r15` and `rsp`: the compiler already treats every other register as destroyed by the call into the switch function.
 
 Other rules at every call and return:
 
@@ -108,4 +108,4 @@ The psABI's kernel interface appendix describes the convention Linux uses with t
 | Return value | `rax` (Linux returns `-4095` to `-1` as negative error numbers) |
 | Destroyed by the instruction | `rcx` (return `rip`), `r11` (saved `RFLAGS`) |
 
-`r10` replaces `rcx` because `syscall` overwrites `rcx`. The [build guide](/build/add-system-calls) uses `int 0x80` with its own simpler register choice; either works as long as user programs and the kernel agree.
+`r10` replaces `rcx` because `syscall` overwrites `rcx`. The [build guide](/build/enter-user-mode-and-add-system-calls#add-system-calls) uses `int 0x80` with its own simpler register choice; either works as long as user programs and the kernel agree.

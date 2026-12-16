@@ -16,6 +16,9 @@ struct vfs_node {
     char name[VFS_NAME_MAX];
     bool is_directory;
     uint64_t size;                  /* in bytes; 0 for directories         */
+    uint16_t mode;                  /* type and permissions, as in ext2    */
+    uint16_t links;                 /* how many names it has               */
+    uint32_t mtime;                 /* last changed, in Unix time          */
     uint64_t id;                    /* the driver's own number for it      */
     const struct vfs_ops *ops;      /* the driver that knows how to use it */
 };
@@ -52,6 +55,10 @@ struct vfs_ops {
     bool (*truncate)(struct vfs_node *file);
     /* Delete `name` from `dir`. Directories must be empty. */
     bool (*remove)(const struct vfs_node *dir, const char *name, size_t length);
+    /* Move `name` in `from` to `new_name` in `to` (both on this file system).
+       The new name must not exist yet. */
+    bool (*rename)(const struct vfs_node *from, const char *name, size_t length,
+                   const struct vfs_node *to, const char *new_name, size_t new_length);
 };
 
 /* Make a file system appear at `path`. Returns false if the table is full. */
@@ -86,3 +93,7 @@ bool vfs_truncate(struct vfs_node *file);
 
 /* Delete the file or empty directory at `path`. */
 bool vfs_remove(const char *path);
+
+/* Move or rename `from` to `to`. Both must be full paths on the same file
+   system, and `to` must not exist yet. */
+bool vfs_rename(const char *from, const char *to);

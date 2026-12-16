@@ -16,8 +16,11 @@
 #define SYS_CLOSE       8
 #define SYS_ARGS        9
 #define SYS_GETENV     10
+#define SYS_BUGGY_PEEK 11              /* demo only (step 39) */
+#define SYS_BUGGY_CALL 12              /* demo only (step 39) */
+#define SYS_MEMORY     13              /* step 44 */
 
-/* Every program starts with these three open (step 34). */
+/* Every program starts with these three open (step 28). */
 #define STDIN  0                    /* standard input: a pipe, or the keyboard */
 #define STDOUT 1                    /* standard output: the screen, or a pipe  */
 #define STDERR 2                    /* standard error: for error messages      */
@@ -95,6 +98,12 @@ static inline int64_t getenv(const char *name, char *buffer, uint64_t size) {
 }
 
 /* An error message: to standard error, so it is not lost in a pipe. */
+/* Make the program's heap `pages` pages long; 0 gives it all back.
+   Returns the heap's address, or -1 (step 44). */
+static inline void *memory(uint64_t pages) {
+    return (void *)syscall2(SYS_MEMORY, pages, 0);
+}
+
 static inline void print_error(const char *text) {
     uint64_t length = 0;
     while (text[length]) length++;

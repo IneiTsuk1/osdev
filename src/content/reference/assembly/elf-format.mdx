@@ -26,7 +26,7 @@ sources:
     url: https://wiki.osdev.org/ELF
 ---
 
-**ELF** (Executable and Linkable Format) is the file format your compiler, linker and bootloader all use on x86-64. The same format holds object files (`.o`), executables and shared libraries. A loader only needs the **program headers**; linkers and debuggers use the **section headers**. The [loading programs lesson](/learn/loading-programs) explains the idea, and [build step 22](/build/run-programs-from-the-disk) writes a loader.
+**ELF** (Executable and Linkable Format) is the file format your compiler, linker and bootloader all use on x86-64. The same format holds object files (`.o`), executables and shared libraries. A loader only needs the **program headers**; linkers and debuggers use the **section headers**. The [loading programs lesson](/learn/loading-programs) explains the idea, and [build step 16](/build/run-programs-from-the-disk) writes a loader.
 
 All fields are little-endian on x86-64. Types: `Half` = 2 bytes, `Word` = 4, `Addr`/`Off`/`Xword` = 8.
 

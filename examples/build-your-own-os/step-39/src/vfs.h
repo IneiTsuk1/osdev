@@ -135,3 +135,7 @@ int64_t vfs_readlink(const char *path, char *buffer, size_t size);
 /* Move or rename `from` to `to`. Both must be full paths on the same file
    system, and `to` must not exist yet. */
 bool vfs_rename(const char *from, const char *to);
+
+/* How often the file system mutex was taken, and how often a thread had
+   to sleep waiting for it (step 36). */
+void vfs_lock_stats(uint64_t *taken, uint64_t *waited);

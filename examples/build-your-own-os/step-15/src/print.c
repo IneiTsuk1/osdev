@@ -4,6 +4,10 @@
 #include "print.h"
 #include "serial.h"
 #include "console.h"
+#include "lock.h"
+
+/* One kprintf at a time, so lines from different threads do not mix. */
+static struct lock print_lock;
 
 /* Every character the kernel prints goes through here. */
 static void put_char(char c) {
@@ -34,6 +38,7 @@ static void put_number(uint64_t value, int base, bool negative, int width, char 
 void kprintf(const char *format, ...) {
     va_list args;
     va_start(args, format);
+    lock_acquire(&print_lock);
 
     for (const char *p = format; *p != '\0'; p++) {
         if (*p != '%') {
@@ -87,5 +92,6 @@ void kprintf(const char *format, ...) {
         }
     }
 
+    lock_release(&print_lock);
     va_end(args);
 }

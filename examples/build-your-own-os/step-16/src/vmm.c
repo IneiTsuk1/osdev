@@ -48,6 +48,52 @@ void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags) {
     __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
 }
 
+uint64_t vmm_translate(uint64_t virt) {
+    uint64_t *table = pml4;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT)) return 0;
+        if (shift == 12) return (entry & PTE_ADDRESS_MASK) | (virt & 0xFFF);
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return 0;
+}
+
+bool vmm_is_user_page(uint64_t virt) {
+    uint64_t *table = pml4;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT) || !(entry & PTE_USER)) return false;
+        if (shift == 12) return true;
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return false;
+}
+
+/* Free a page table and, below it, every table and page it points to.
+   `level` is 3 for a PDPT, 2 for a page directory, 1 for a page table. */
+static void free_table(uint64_t table_phys, int level) {
+    uint64_t *table = phys_to_virt(table_phys);
+    for (int i = 0; i < 512; i++) {
+        if (!(table[i] & PTE_PRESENT)) continue;
+        uint64_t next = table[i] & PTE_ADDRESS_MASK;
+        if (level > 1) free_table(next, level - 1);
+        else pmm_free(next);                        /* a user page */
+    }
+    pmm_free(table_phys);
+}
+
+void vmm_clear_user_space(void) {
+    for (int i = 0; i < 256; i++) {                 /* entries 0-255: the lower half */
+        if (pml4[i] & PTE_PRESENT) {
+            free_table(pml4[i] & PTE_ADDRESS_MASK, 3);
+            pml4[i] = 0;
+        }
+    }
+    /* Reloading CR3 makes the CPU forget every cached translation. */
+    __asm__ volatile ("mov %0, %%cr3" : : "r"(pml4_phys) : "memory");
+}
+
 void vmm_unmap(uint64_t virt) {
     uint64_t *pdpt = next_table(pml4, (virt >> 39) & 511);
     uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);

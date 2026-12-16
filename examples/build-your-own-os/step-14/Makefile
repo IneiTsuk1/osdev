@@ -44,12 +44,25 @@ myos.iso: build/kernel limine.conf
 	./limine-binary/limine bios-install $@
 	rm -rf iso_root
 
-QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot
+# The disk: a 64 MiB FAT32 image holding everything in the disk/ folder,
+# attached to an IDE controller.
+DISKFLAGS := -device piix3-ide,id=piix \
+             -drive id=disk,file=disk.img,format=raw,if=none \
+             -device ide-hd,drive=disk,bus=piix.0
+QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
 
-run: myos.iso
+DISK_FILES := $(shell find disk -type f)
+
+disk.img: $(DISK_FILES)
+	rm -f disk.img
+	dd if=/dev/zero of=disk.img bs=1M count=64
+	mkfs.fat -F 32 -s 1 -n MYOS disk.img
+	mcopy -s -i disk.img disk/* ::/
+
+run: myos.iso disk.img
 	qemu-system-x86_64 $(QEMUFLAGS)
 
-debug: myos.iso
+debug: myos.iso disk.img
 	qemu-system-x86_64 $(QEMUFLAGS) -d int,cpu_reset -no-shutdown
 
 clean:

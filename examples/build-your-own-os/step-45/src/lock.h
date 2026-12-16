@@ -22,7 +22,7 @@ struct lock {
     uint64_t flags;             /* the interrupt flag from before acquiring */
 };
 
-/* In smpcall.c (step 45). */
+/* In smpcall.c (step 38). */
 void smp_call_poll(void);
 
 /* Just the waiting part, for code that switches interrupts off itself. */
@@ -33,7 +33,7 @@ static inline void spin_lock(struct lock *lock) {
         __asm__ volatile ("pause");   /* tell the CPU we are spinning */
         /* Interrupts are off while we spin, so an IPI cannot reach us.
            If the lock's holder is waiting for us to answer one (a TLB
-           shootdown, step 45), we must answer here, or both CPUs wait
+           shootdown, step 38), we must answer here, or both CPUs wait
            for each other forever. */
         smp_call_poll();
     }

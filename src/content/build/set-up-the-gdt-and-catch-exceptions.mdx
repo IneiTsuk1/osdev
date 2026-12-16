@@ -1,0 +1,643 @@
+---
+title: "Step 4: Set up the GDT and catch exceptions"
+description: "Build your own GDT and TSS and load them, then fill in the IDT so the kernel catches CPU exceptions and explains its own crashes instead of rebooting."
+type: guide
+difficulty: intermediate
+category: cpu-setup
+order: 4
+estimatedTime: 75
+architecture: x86-64
+prerequisites:
+  - print-to-serial-and-screen
+  - gdt-and-tss
+related:
+  - gdt-and-tss
+  - cpu-fundamentals
+  - user-mode-and-system-calls
+  - interrupts-and-exceptions
+  - emulators-and-debugging
+sources:
+  - title: OSDev Wiki – Global Descriptor Table
+    url: https://wiki.osdev.org/Global_Descriptor_Table
+  - title: OSDev Wiki – Task State Segment
+    url: https://wiki.osdev.org/Task_State_Segment
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A, chapter 3
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – Interrupt Descriptor Table
+    url: https://wiki.osdev.org/Interrupt_Descriptor_Table
+  - title: OSDev Wiki – Exceptions
+    url: https://wiki.osdev.org/Exceptions
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A, chapter 6
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+---
+
+<LearningObjectives title="In this step you will">
+- Understand what the GDT is for in 64-bit mode, and why you need your own.
+- Write the five segment descriptors and the TSS descriptor.
+- Load the table with `lgdt`, reload the segment registers, and load the TSS with `ltr`.
+- Check from your kernel that the CPU is using your table.
+- Learn what happens inside the CPU when an exception occurs.
+- Write an assembly stub for each of the 32 exceptions that saves every register.
+- Build and load the Interrupt Descriptor Table.
+- Write a C handler that prints what went wrong, and test it with a breakpoint and a page fault.
+</LearningObjectives>
+
+## What is the GDT, and why replace it?
+
+The **Global Descriptor Table** is a list of **segment descriptors** that the CPU keeps in memory. Long ago, segments divided memory into regions. In 64-bit mode almost all of that is switched off, but the GDT still decides two things the CPU needs:
+
+- **Which privilege level code runs at.** Every running piece of code has a **code segment** selected in the `CS` register. The descriptor it points to says "ring 0" (the kernel, allowed to do anything) or "ring 3" (user programs, restricted).
+- **Where the TSS is.** The **Task State Segment** holds the stacks the CPU switches to when an interrupt arrives. The second half of this step uses it to give the "double fault" error its own safe stack.
+
+Limine already loaded a GDT before starting your kernel, but it lives in bootloader memory that you will eventually reuse, and it has no TSS and no user-mode segments. Every kernel builds its own.
+
+<LearnMore slugs={['gdt-and-tss', 'cpu-fundamentals']} />
+
+## The table this step builds
+
+| Selector | Entry | Used for |
+| --- | --- | --- |
+| `0x00` | Null | Required by the CPU: the first entry must be empty |
+| `0x08` | Kernel code | `CS` while the kernel runs (ring 0, 64-bit) |
+| `0x10` | Kernel data | `DS`, `ES` and `SS` in the kernel |
+| `0x18` | User data | Later: user programs' data (ring 3) |
+| `0x20` | User code | Later: user programs' code (ring 3, 64-bit) |
+| `0x28` | TSS (2 entries) | Found by the CPU with `ltr`; holds interrupt stacks |
+
+A **selector** is just the entry's byte offset in the table. Each entry is 8 bytes, so entry 1 is `0x08`, entry 2 is `0x10`, and so on.
+
+## The header: src/gdt.h
+
+```c title="src/gdt.h"
+#pragma once
+#include <stdint.h>
+
+/* Selectors: the byte offset of each entry in the GDT. */
+#define KERNEL_CODE 0x08
+#define KERNEL_DATA 0x10
+#define USER_DATA   0x18
+#define USER_CODE   0x20
+#define TSS_SELECTOR 0x28
+
+void gdt_init(void);
+
+/* Give the TSS a stack for interrupt stack table slot `index` (1 to 7). */
+void tss_set_ist(int index, uint64_t stack_top);
+```
+
+<CodeInfo>
+<What>
+Names for the selectors, so other files can write `KERNEL_CODE` instead of `0x08`, and the two functions the rest of the kernel uses: `gdt_init` builds and loads the table, and `tss_set_ist` gives the TSS an extra stack (you use it later in this step).
+</What>
+<Why>
+The user data entry comes *before* user code. That looks backwards, but the `sysret` instruction, which a later step uses to jump into user programs, requires exactly this order. Choosing it now means the table never has to change.
+</Why>
+</CodeInfo>
+
+## The table: src/gdt.c
+
+```c title="src/gdt.c"
+#include <stdint.h>
+#include "gdt.h"
+
+/* The task state segment. In 64-bit mode it only holds stack pointers. */
+struct __attribute__((packed)) tss {
+    uint32_t reserved0;
+    uint64_t rsp[3];        /* stacks for entering ring 0, 1, 2 from user mode */
+    uint64_t reserved1;
+    uint64_t ist[7];        /* interrupt stack table: known-good stacks       */
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iopb_offset;   /* no I/O permission map: point past the end     */
+};
+_Static_assert(sizeof(struct tss) == 104, "the TSS must be 104 bytes");
+
+/* What lgdt needs: the table's size minus one, and its address. */
+struct __attribute__((packed)) gdt_pointer {
+    uint16_t limit;
+    uint64_t base;
+};
+
+static uint64_t gdt[7];
+static struct tss tss;
+
+void gdt_init(void) {
+    gdt[0] = 0;                        /* the CPU requires an empty first entry */
+    gdt[1] = 0x00AF9A000000FFFF;       /* 0x08 kernel code: ring 0, 64-bit      */
+    gdt[2] = 0x00CF92000000FFFF;       /* 0x10 kernel data: ring 0, writable    */
+    gdt[3] = 0x00CFF2000000FFFF;       /* 0x18 user data:   ring 3, writable    */
+    gdt[4] = 0x00AFFA000000FFFF;       /* 0x20 user code:   ring 3, 64-bit      */
+
+    /* The TSS descriptor is 16 bytes, so it fills entries 5 and 6. */
+    uint64_t base = (uint64_t)&tss;
+    uint64_t limit = sizeof(tss) - 1;
+    tss.iopb_offset = sizeof(tss);
+    gdt[5] = (limit & 0xFFFF)
+           | ((base & 0xFFFFFF) << 16)
+           | (0x89ull << 40)                    /* present, type 9: 64-bit TSS */
+           | (((limit >> 16) & 0xF) << 48)
+           | (((base >> 24) & 0xFF) << 56);
+    gdt[6] = base >> 32;
+
+    struct gdt_pointer pointer = { sizeof(gdt) - 1, (uint64_t)gdt };
+
+    __asm__ volatile (
+        "lgdt %0\n\t"
+        /* Point the data segment registers at the kernel data entry. */
+        "mov $0x10, %%ax\n\t"
+        "mov %%ax, %%ds\n\t"
+        "mov %%ax, %%es\n\t"
+        "mov %%ax, %%ss\n\t"
+        "xor %%ax, %%ax\n\t"
+        "mov %%ax, %%fs\n\t"
+        "mov %%ax, %%gs\n\t"
+        /* CS can't be set with mov: push the new CS and a return
+           address, then "return" to the very next line. */
+        "pushq $0x08\n\t"
+        "lea 1f(%%rip), %%rax\n\t"
+        "pushq %%rax\n\t"
+        "lretq\n"
+        "1:\n\t"
+        /* Tell the CPU where the TSS is. */
+        "mov $0x28, %%ax\n\t"
+        "ltr %%ax\n\t"
+        : : "m"(pointer) : "rax", "memory");
+}
+
+void tss_set_ist(int index, uint64_t stack_top) {
+    tss.ist[index - 1] = stack_top;
+}
+```
+
+<CodeInfo>
+<What>
+1. **The TSS structure.** In 64-bit mode it is only a set of stack pointers: `rsp[0]` (the stack to use when an interrupt arrives while a user program is running) and `ist[0]` to `ist[6]` (stacks you can assign to particular interrupts). `_Static_assert` makes the build fail if the structure is not exactly 104 bytes, the size the CPU expects.
+2. **The five 8-byte descriptors** are written as numbers. Each packs a base address, a limit and flags into 64 bits.
+3. **The TSS descriptor** is built from the TSS's real address, which is only known when the kernel runs, so it is assembled with shifts. It is 16 bytes long and takes two table entries.
+4. **Loading.** The inline assembly runs `lgdt` to tell the CPU where the new table is, loads `0x10` into the data segment registers, switches `CS` to `0x08`, and finally runs `ltr 0x28` to load the TSS.
+</What>
+<Why>
+- **Reading a descriptor.** Take kernel code, `0x00AF9A000000FFFF`. The byte `9A` is the **access byte**: present (`8`), ring 0 (`0`), code that can be run and read (`A`). For user code it is `FA`: the `F` instead of `9` means ring 3. The `A` in `AF` contains the **L flag**, which marks a 64-bit code segment. The base and limit (the zeros and `FFFF`) are ignored in 64-bit mode.
+- **Why `lretq` for CS?** `mov` cannot change `CS`. A far return pops both a new instruction address and a new `CS` from the stack. Pushing `0x08` and the address of the label `1:`, then running `lretq`, "returns" to the very next line, now running with the new code segment.
+- **Why set the data registers at all?** They still hold Limine's selectors, which point into Limine's table. If anything reloads them later, it must find a valid entry in *your* table. `FS` and `GS` are set to 0: in 64-bit mode they are used differently, through special registers, and a null selector is fine.
+- **`iopb_offset = sizeof(tss)`** means "there is no I/O permission map", so user programs will not be allowed to use I/O ports.
+- **The `"memory"` clobber** tells the compiler that the assembly depends on memory (the table) being written first, so it does not move the stores after it.
+</Why>
+</CodeInfo>
+
+<Callout type="note" title="Load it once">
+`ltr` marks the TSS descriptor as "busy" (its type changes from 9 to B). Loading the same TSS a second time causes a fault, so call `gdt_init` exactly once.
+</Callout>
+
+## Use it: src/main.c
+
+Add `#include "gdt.h"` with the other includes, then add these lines at the end of `kmain`, just before `halt()`:
+
+```c title="src/main.c (end of kmain)"
+    gdt_init();
+    uint16_t cs, tr;
+    __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
+    __asm__ volatile ("str %0" : "=r"(tr));
+    kprintf("GDT loaded: CS = 0x%02x, TSS = 0x%02x\n", cs, tr);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+After loading the GDT, it reads back two registers: `CS`, the current code segment, and `TR` (read with the `str` instruction), the current TSS selector, and prints them.
+</What>
+<Why>
+This is a check that proves the CPU switched to your table: Limine's code segment is `0x28`, yours is `0x08`, so seeing `0x08` means the far return worked. Printing values the hardware reports, not values you assume, is a habit that saves hours.
+</Why>
+</CodeInfo>
+
+## Build and run so far
+
+```bash
+make run
+```
+
+<Checkpoint>
+Below the welcome message, you should see:
+
+```text
+GDT loaded: CS = 0x08, TSS = 0x28
+```
+
+If QEMU reboots instead, the CPU met a bad descriptor: see below.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **QEMU restarts straight after the GDT is loaded**: a descriptor is wrong. Run `make debug` and look for the line before `CPU Reset`. `v=0d` is a General Protection fault, usually a typo in one of the five numbers. Then, in the QEMU window, press Ctrl+Alt+2 and type `info registers` to see the segment registers and where the CPU thinks the GDT is (Ctrl+Alt+1 returns to the screen).
+- **Fault on `ltr`**: the TSS descriptor's type must be `0x89`, and `gdt_init` must only run once.
+- **Build error on `_Static_assert`**: a field in `struct tss` is the wrong size, or `__attribute__((packed))` is missing.
+</Callout>
+
+## Catch CPU exceptions
+
+With your own GDT and TSS in place, build an Interrupt Descriptor Table, write assembly entry stubs for the 32 CPU exceptions, and turn crashes into a clear panic screen instead of a silent reboot.
+
+## Why your kernel needs this
+
+Right now, if your kernel makes a mistake, such as dividing by zero or reading memory that does not exist, the CPU raises an **exception**. It looks in the **Interrupt Descriptor Table** (IDT) for a handler. There is no IDT yet, so that fails too, which raises a second error, a **double fault**. That has no handler either, and the CPU gives up with a **triple fault**, which resets the machine. In QEMU the window just restarts, and you learn nothing.
+
+After this step, the same mistake shows a panic screen that names the error, the instruction that caused it and the contents of the registers.
+
+<Diagram
+  caption="What happens when an exception occurs, once the IDT is loaded."
+  chart={`flowchart TB
+  E["An instruction fails<br/>e.g. reads address 0"] --> CPU["CPU pushes SS, RSP, RFLAGS, CS, RIP<br/>(and an error code for some exceptions)"]
+  CPU --> IDT["CPU looks up the vector in the IDT<br/>14 = page fault"]
+  IDT --> STUB["Assembly stub pushes the vector<br/>and saves every register"]
+  STUB --> C["C function interrupt_dispatch<br/>prints the details"]
+  C -->|"breakpoint: return"| BACK["iretq resumes the code"]
+  C -->|"real error"| HALT["Panic: halt"]`}
+/>
+
+<LearnMore slugs={['interrupts-and-exceptions', 'cpu-fundamentals']} />
+
+The CPU reserves **vectors** 0 to 31 for exceptions. A few you will meet often:
+
+| Vector | Name | Typical cause |
+| --- | --- | --- |
+| 0 | Divide error | Dividing by zero |
+| 3 | Breakpoint | The `int3` instruction, used by debuggers |
+| 6 | Invalid opcode | Jumping into data, or a corrupted function pointer |
+| 8 | Double fault | An exception happened while starting another handler |
+| 13 | General protection fault | A bad segment, or a privileged instruction from the wrong place |
+| 14 | Page fault | Touching an address that is not mapped |
+
+## The entry stubs: src/interrupts.asm
+
+A handler cannot be an ordinary C function. It can interrupt *any* code at *any* moment, so it must save and restore every register, and it must return with `iretq` instead of `ret`. That part has to be written in assembly.
+
+```nasm title="src/interrupts.asm"
+; Entry points for the first 32 interrupt vectors: the CPU exceptions.
+; Every stub makes the stack look the same, then jumps to one shared routine.
+
+bits 64
+section .text
+
+extern interrupt_dispatch          ; the C function in idt.c
+
+; For exceptions where the CPU does NOT push an error code,
+; push a 0 so every stack frame has the same shape.
+%macro STUB_NO_ERROR 1
+stub_%1:
+    push 0                         ; fake error code
+    push %1                        ; vector number
+    jmp common_stub
+%endmacro
+
+; For exceptions where the CPU DOES push an error code.
+%macro STUB_ERROR 1
+stub_%1:
+    push %1                        ; vector number (error code is already there)
+    jmp common_stub
+%endmacro
+
+common_stub:
+    ; Save every general-purpose register: the interrupted code expects
+    ; to find them unchanged when it continues.
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp                   ; argument 1: pointer to everything we saved
+    cld                            ; C code expects the direction flag clear
+    call interrupt_dispatch
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16                    ; remove the vector number and error code
+    iretq                          ; return to the interrupted code
+
+; Vectors 8, 10-14, 17, 21, 29 and 30 come with an error code.
+STUB_NO_ERROR 0
+STUB_NO_ERROR 1
+STUB_NO_ERROR 2
+STUB_NO_ERROR 3
+STUB_NO_ERROR 4
+STUB_NO_ERROR 5
+STUB_NO_ERROR 6
+STUB_NO_ERROR 7
+STUB_ERROR    8
+STUB_NO_ERROR 9
+STUB_ERROR    10
+STUB_ERROR    11
+STUB_ERROR    12
+STUB_ERROR    13
+STUB_ERROR    14
+STUB_NO_ERROR 15
+STUB_NO_ERROR 16
+STUB_ERROR    17
+STUB_NO_ERROR 18
+STUB_NO_ERROR 19
+STUB_NO_ERROR 20
+STUB_ERROR    21
+STUB_NO_ERROR 22
+STUB_NO_ERROR 23
+STUB_NO_ERROR 24
+STUB_NO_ERROR 25
+STUB_NO_ERROR 26
+STUB_NO_ERROR 27
+STUB_NO_ERROR 28
+STUB_ERROR    29
+STUB_ERROR    30
+STUB_NO_ERROR 31
+
+; A table of the 32 stub addresses, so C can loop over them.
+section .rodata
+global interrupt_stubs
+interrupt_stubs:
+%assign i 0
+%rep 32
+    dq stub_%+i
+%assign i i+1
+%endrep
+```
+
+<CodeInfo>
+<What>
+- There is one small **stub** per exception, `stub_0` to `stub_31`. Each one pushes the vector number (and a fake error code when needed) and jumps to `common_stub`.
+- `common_stub` pushes all 15 general-purpose registers, passes the stack pointer to the C function `interrupt_dispatch`, then pops everything back in reverse order, removes the two extra values and runs `iretq` to return to the interrupted code.
+- `interrupt_stubs` at the end is a table of the 32 stub addresses, which C uses to fill in the IDT.
+</What>
+<Why>
+- **Why a fake error code?** For some exceptions (8, 10 to 14, 17, 21, 29 and 30) the CPU pushes an error code; for the rest it does not. Pushing a 0 for the others gives every exception the same stack layout, so one C structure can describe them all.
+- **Macros.** `%macro` writes the stub once and stamps out 32 copies. `%rep` with `%assign` builds the address table in a loop; `stub_%+i` glues the number onto the name.
+- **`mov rdi, rsp`.** In the x86-64 calling convention, a function's first argument goes in `rdi`. The stack pointer now points at the last register pushed, so C receives a pointer to all the saved values.
+- **`cld`.** C code assumes the CPU's direction flag is clear (string instructions count upwards). The interrupted code may have set it, so the stub clears it before calling C. `iretq` restores the original flags afterwards.
+- **No `sti`.** The IDT entries are interrupt gates, which switch interrupts off on entry, so handlers cannot be interrupted halfway through.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['c-and-assembly-for-kernels']} />
+
+## The saved state: src/idt.h
+
+```c title="src/idt.h"
+#pragma once
+#include <stdint.h>
+
+/* Everything the stubs in interrupts.asm saved, in memory order.
+   The last thing pushed (r15) is at the lowest address, so it comes first. */
+struct interrupt_frame {
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vector, error_code;          /* pushed by our stub         */
+    uint64_t rip, cs, rflags, rsp, ss;    /* pushed by the CPU itself   */
+};
+
+void idt_init(void);
+```
+
+<CodeInfo>
+<What>
+`struct interrupt_frame` describes exactly what is on the stack when `interrupt_dispatch` runs: the 15 registers the stub saved, the vector number and error code, then the five values the CPU pushed itself.
+</What>
+<Why>
+The stack grows **downwards**, so the last value pushed (`r15`) is at the lowest address, and a structure's first field is at its lowest address. That is why the fields are in the reverse of the push order. If this order does not match the assembly exactly, every value prints in the wrong place.
+</Why>
+</CodeInfo>
+
+## The table and the handler: src/idt.c
+
+```c title="src/idt.c"
+#include <stdint.h>
+#include "idt.h"
+#include "gdt.h"
+#include "print.h"
+
+/* One IDT entry: where a handler is and how to call it. 16 bytes. */
+struct __attribute__((packed)) idt_entry {
+    uint16_t offset_low;     /* handler address, bits 0-15                    */
+    uint16_t selector;       /* code segment to run it in                     */
+    uint8_t  ist;            /* interrupt stack table slot, 0 = don't switch  */
+    uint8_t  type_attr;      /* present, privilege level and gate type        */
+    uint16_t offset_mid;     /* bits 16-31                                    */
+    uint32_t offset_high;    /* bits 32-63                                    */
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct idt_entry) == 16, "IDT entries are 16 bytes");
+
+struct __attribute__((packed)) idt_pointer {
+    uint16_t limit;
+    uint64_t base;
+};
+
+#define INTERRUPT_GATE 0x8E  /* present, ring 0, interrupts off in the handler */
+
+static struct idt_entry idt[256];
+
+/* The 32 stub addresses from interrupts.asm. */
+extern uint64_t interrupt_stubs[32];
+
+/* A separate stack for double faults, in case the normal stack is broken. */
+static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
+
+static const char *exception_names[32] = {
+    "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
+    "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
+    "Double fault", "Coprocessor segment overrun", "Invalid TSS", "Segment not present",
+    "Stack-segment fault", "General protection fault", "Page fault", "Reserved",
+    "x87 floating-point error", "Alignment check", "Machine check", "SIMD floating-point error",
+    "Virtualization exception", "Control protection exception", "Reserved", "Reserved",
+    "Reserved", "Reserved", "Reserved", "Reserved",
+    "Hypervisor injection exception", "VMM communication exception", "Security exception", "Reserved",
+};
+
+static void idt_set(int vector, uint64_t handler, uint8_t ist) {
+    idt[vector] = (struct idt_entry){
+        .offset_low  = handler & 0xFFFF,
+        .selector    = KERNEL_CODE,
+        .ist         = ist,
+        .type_attr   = INTERRUPT_GATE,
+        .offset_mid  = (handler >> 16) & 0xFFFF,
+        .offset_high = handler >> 32,
+        .reserved    = 0,
+    };
+}
+
+void idt_init(void) {
+    tss_set_ist(1, (uint64_t)double_fault_stack + sizeof(double_fault_stack));
+
+    for (int vector = 0; vector < 32; vector++) {
+        uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
+        idt_set(vector, interrupt_stubs[vector], ist);
+    }
+
+    struct idt_pointer pointer = { sizeof(idt) - 1, (uint64_t)idt };
+    __asm__ volatile ("lidt %0" : : "m"(pointer));
+}
+
+static void halt_forever(void) {
+    for (;;) {
+        __asm__ volatile ("cli; hlt");
+    }
+}
+
+/* Called by common_stub in interrupts.asm for every exception. */
+void interrupt_dispatch(struct interrupt_frame *frame) {
+    /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */
+    if (frame->vector == 3) {
+        kprintf("Breakpoint at %p, continuing.\n", (void *)frame->rip);
+        return;
+    }
+
+    kprintf("\n*** KERNEL PANIC: %s (vector %lu) ***\n",
+            exception_names[frame->vector], frame->vector);
+    kprintf("Error code: 0x%lx\n", frame->error_code);
+    if (frame->vector == 14) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        kprintf("Bad address (CR2): %p\n", (void *)cr2);
+    }
+    kprintf("RIP=%p  RSP=%p  RFLAGS=0x%lx\n", (void *)frame->rip, (void *)frame->rsp, frame->rflags);
+    kprintf("RAX=%016lx RBX=%016lx RCX=%016lx RDX=%016lx\n", frame->rax, frame->rbx, frame->rcx, frame->rdx);
+    kprintf("RSI=%016lx RDI=%016lx RBP=%016lx\n", frame->rsi, frame->rdi, frame->rbp);
+    kprintf("System halted.\n");
+    halt_forever();
+}
+```
+
+<CodeInfo>
+<What>
+- `struct idt_entry` is the 16-byte format the CPU expects. The handler's 64-bit address is split into three parts, because this layout grew out of older 16- and 32-bit formats.
+- `idt_init` fills in entries 0 to 31 with the stub addresses, gives the double fault its own stack, and loads the table with `lidt`.
+- `interrupt_dispatch` is called for every exception. For a breakpoint it prints a message and returns, so the code carries on. For anything else it prints a panic report and halts.
+</What>
+<Why>
+- **`selector = KERNEL_CODE`**: the handler runs in your kernel code segment from the first half of this step.
+- **`0x8E`** means present (`8`), ring 0, 64-bit **interrupt gate** (`E`). An interrupt gate switches interrupts off while the handler runs.
+- **A separate double-fault stack.** A common cause of a double fault is a broken stack, such as a stack overflow. If the handler used that same stack, it would fault again and the machine would reset. Setting `ist = 1` for vector 8 makes the CPU switch to `double_fault_stack` (through the TSS from the first half of this step) before running the handler. The stack grows downwards, so the TSS gets the address of its *end*.
+- **CR2.** For a page fault, the CPU stores the address that could not be accessed in the `CR2` register. It is the most useful number in the report.
+- **`cli; hlt`** in a loop stops the CPU for good. There is nothing sensible to return to after a real error.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['interrupts-and-exceptions', 'gdt-and-tss', 'virtual-memory-manager']} />
+
+## Test it: src/main.c
+
+Add `#include "idt.h"` with the other includes, and these lines after the GDT lines at the end of `kmain`:
+
+```c title="src/main.c (end of kmain)"
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    /* Test 1: a breakpoint. The handler should print a message and return. */
+    __asm__ volatile ("int3");
+    kprintf("Back in kmain after the breakpoint.\n");
+
+    /* Test 2: read from address 0, which is not mapped. This page faults. */
+    volatile uint64_t *bad = (volatile uint64_t *)0;
+    kprintf("Reading %p...\n", (void *)bad);
+    uint64_t value = *bad;
+    kprintf("This line never prints (value %lu)\n", value);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+Two tests. `int3` raises a breakpoint, which your handler should report and then return from, so the next line prints. Reading through a pointer to address 0 raises a page fault, which should produce the panic report.
+</What>
+<Why>
+- The breakpoint proves the whole round trip works: stub, C handler, restoring registers and `iretq`. If any register were restored wrongly, `kmain` would crash after it.
+- `volatile` on the pointer stops the compiler deciding the read is pointless (or that reading address 0 is impossible) and removing it.
+- Address 0 is not mapped by Limine's page tables, which is exactly why null pointer bugs crash rather than quietly reading garbage.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+```bash
+make run
+```
+
+<Checkpoint>
+The screen should end like this (your addresses will differ):
+
+```text
+GDT loaded: CS = 0x08, TSS = 0x28
+IDT loaded.
+Breakpoint at 0xffffffff80001a57, continuing.
+Back in kmain after the breakpoint.
+Reading 0x0000000000000000...
+
+*** KERNEL PANIC: Page fault (vector 14) ***
+Error code: 0x0
+Bad address (CR2): 0x0000000000000000
+RIP=0xffffffff80001a75  RSP=0xffff80000ff94fe0  RFLAGS=0x82
+RAX=0000000000000000 RBX=ffff80000ffa1000 RCX=ffff80000ffa1000 RDX=0000000000000032
+RSI=ffffffff80004170 RDI=cccccccccccccccd RBP=ffff80000ff94ff0
+System halted.
+```
+
+QEMU does **not** restart: your kernel caught its own crash.
+</Checkpoint>
+
+<Callout type="tip" title="Find the line that crashed">
+`RIP` is the address of the instruction that faulted. Ask the toolchain which line of C that is:
+
+```bash
+llvm-addr2line -e build/kernel 0xffffffff80001a75
+```
+
+It prints the file and line number, here the line `uint64_t value = *bad;`. This works because the Makefile builds with `-g` (debug information). If `llvm-addr2line` is missing, install your system's `llvm` package, or use `addr2line` from binutils, which works the same way.
+</Callout>
+
+**Try it:** replace the page fault test with a divide by zero (`volatile int zero = 0; kprintf("%d", 1 / zero);`) and check the report says "Divide error". When you are done experimenting, delete the test code so your kernel boots cleanly to "IDT loaded."
+
+<Callout type="danger" title="If something goes wrong">
+- **QEMU still restarts**: the IDT is not loaded, or an entry is wrong. Run `make debug` and look for `v=0e` (the page fault) followed by `v=08` (double fault): that means the CPU could not use your page fault entry. Check the selector and `0x8E`.
+- **The report shows nonsense values**: the order of fields in `struct interrupt_frame` does not match the pushes in `common_stub`.
+- **The breakpoint test crashes after "Breakpoint at"**: the stub's pops do not match its pushes, or `add rsp, 16` is missing.
+- **"undefined symbol: interrupt_stubs"**: `interrupts.asm` is not in `src`, or nasm is not installed (`nasm -v`).
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- In 64-bit mode the GDT mostly sets privilege levels and points to the TSS.
+- A selector is a descriptor's offset in the table: `0x08` kernel code, `0x10` kernel data.
+- `lgdt` loads the table, a far return reloads `CS`, and `ltr` loads the TSS.
+- Reading registers back is how you check the CPU did what you asked.
+- When an instruction fails, the CPU pushes the interrupted state and jumps to the handler listed in the IDT.
+- Assembly stubs give every exception the same stack layout and save every register; C does the rest.
+- An interrupt gate (`0x8E`) runs the handler with interrupts off; IST 1 gives the double fault a known-good stack.
+- A panic report with the vector, error code, `RIP` and `CR2` turns a silent reboot into a bug you can find.
+
+**Part 2 complete.** Your kernel boots, prints, owns its CPU tables and explains its own crashes.
+
+**Next:** [Step 5: Find and allocate physical memory](/build/find-and-allocate-physical-memory).
+</Summary>

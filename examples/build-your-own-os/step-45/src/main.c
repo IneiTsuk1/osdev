@@ -23,7 +23,14 @@
 #include "vfs.h"
 #include "thread.h"
 #include "cpu.h"
+#include "protect.h"
+#include "canary.h"
+#include "edu.h"
+#include "msix.h"
+#include "balance.h"
 #include "lapic.h"
+#include "tlb.h"
+#include "nmi.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -113,8 +120,10 @@ void kmain(void) {
         halt();
     }
 
+    const char *canary_source = canary_init();   /* a random stack canary (step 40) */
     serial_init();
     kprintf("Hello from my kernel!\n");
+    kprintf("Stack canary: picked at random by %s.\n", canary_source);
     kprintf("kmain is at %p\n", (void *)kmain);
 
     if (framebuffer_request.response == NULL ||
@@ -136,6 +145,12 @@ void kmain(void) {
     idt_init();
     kprintf("IDT loaded.\n");
 
+    protect_init_cpu();                     /* SMEP and SMAP (step 39) */
+    kprintf("SMEP %s, SMAP %s.\n", smep_supported ? "on" : "not supported",
+            smap_supported ? "on" : "not supported");
+    fsgsbase_init_cpu(true);                /* rdgsbase and friends, if the CPU has them (step 45) */
+    kprintf("FSGSBASE %s.\n", fsgsbase_on ? "on" : "not supported");
+
     if (memmap_request.response == NULL || hhdm_request.response == NULL) {
         kprintf("Limine did not give us a memory map.\n");
         halt();
@@ -154,6 +169,9 @@ void kmain(void) {
     uint64_t before = pmm_free_frames();
     vmm_init(memmap_request.response, kernel_address_request.response);
     kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+    tlb_init_cpu();                         /* global kernel pages, and PCIDs (step 44) */
+    kprintf("TLB: kernel pages are global; PCIDs %s\n",
+            tlb_have_pcid() ? "on" : "not supported by this CPU");
 
     heap_init();
 
@@ -169,6 +187,9 @@ void kmain(void) {
     smp_init();                             /* wake the other CPUs: they run threads too */
 
     kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+    if (!edu_init()) kprintf("edu: no card (add -device edu to QEMU for the MSI demo)\n");
+    if (!msix_init()) kprintf("e1000e: no card with MSI-X\n");
+    balance_init();                         /* after every interrupt source (step 43) */
 
     bool have_disk = ata_init() > 0;
     for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {

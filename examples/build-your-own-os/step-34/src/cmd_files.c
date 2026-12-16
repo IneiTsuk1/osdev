@@ -75,9 +75,10 @@ static bool collect(const struct vfs_node *entry, void *context) {
     return add_entry(l, entry);
 }
 
-/* "drwxr-xr-x" from a mode. */
+/* "drwxr-xr-x" from a mode: d for a directory, l for a symbolic link. */
 static void mode_string(uint16_t mode, char *out) {
-    out[0] = (mode & 0xF000) == 0x4000 ? 'd' : '-';
+    uint16_t type = mode & VFS_MODE_TYPE;
+    out[0] = type == VFS_MODE_DIRECTORY ? 'd' : type == VFS_MODE_LINK ? 'l' : '-';
     const char *letters = "rwxrwxrwx";
     for (int i = 0; i < 9; i++) out[1 + i] = (mode & (0400 >> i)) ? letters[i] : '-';
     out[10] = '\0';
@@ -88,8 +89,21 @@ static void print_long(const struct vfs_node *e) {
     mode_string(e->mode, mode);
     struct date_time t;
     unix_to_date(e->mtime, &t);
-    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s\n", mode, e->links, e->size,
+    kprintf("%s %2u %8lu %d-%02d-%02d %02d:%02d  %s%s", mode, e->links, e->size,
             t.year, t.month, t.day, t.hour, t.minute, e->name, e->is_directory ? "/" : "");
+    /* A link also shows where it points: "docs -> /home/notes". */
+    char target[PATH_MAX];
+    if (vfs_is_link(e) && e->size < sizeof(target) &&
+        vfs_read(e, 0, target, e->size) == (int64_t)e->size) {
+        target[e->size] = '\0';
+        kprintf(" -> %s", target);
+    }
+    kprintf("\n");
+}
+
+/* What ls puts after a name: / for a directory, @ for a symbolic link. */
+static const char *name_mark(const struct vfs_node *e) {
+    return e->is_directory ? "/" : vfs_is_link(e) ? "@" : "";
 }
 
 struct ls_options {
@@ -119,12 +133,12 @@ static void print_listing(struct listing *l, const struct ls_options *o) {
         /* Names across the screen, as many as fit on each line. */
         size_t width = console_columns(), used = 0;
         for (int i = 0; i < l->count; i++) {
-            size_t n = strlen(l->entries[i].name) + (l->entries[i].is_directory ? 1 : 0) + 2;
+            size_t n = strlen(l->entries[i].name) + strlen(name_mark(&l->entries[i])) + 2;
             if (used > 0 && used + n > width) {
                 kprintf("\n");
                 used = 0;
             }
-            kprintf("%s%s  ", l->entries[i].name, l->entries[i].is_directory ? "/" : "");
+            kprintf("%s%s  ", l->entries[i].name, name_mark(&l->entries[i]));
             used += n;
         }
         if (used > 0) kprintf("\n");
@@ -147,6 +161,18 @@ static void list_directory(const char *path, struct vfs_node *node, const struct
     vfs_list(path, collect, &l);
     print_listing(&l, o);
     kfree(l.entries);
+}
+
+/* Does ls list what is inside `path`? Yes for a directory, and for a link
+   to one, except with -l, which shows the link itself. */
+static bool lists_as_directory(const char *path, struct vfs_node *node,
+                               const struct ls_options *o) {
+    if (node->is_directory) return true;
+    if (!vfs_is_link(node) || o->long_format) return false;
+    struct vfs_node target;
+    if (!vfs_find(path, &target) || !target.is_directory) return false;
+    *node = target;
+    return true;
 }
 
 /* Is argv[i] a flag such as -la, rather than a path? */
@@ -180,13 +206,15 @@ static void cmd_ls(int argc, char **argv) {
         return;
     }
 
-    /* First the files that were named, together, as "ls *.txt" wants. */
+    /* First the files that were named, together, as "ls *.txt" wants.
+       A link is shown as itself, unless it leads to a directory and -l
+       was not given: then, as on Linux, ls lists that directory. */
     struct listing files = { NULL, 0, 0, true };
     for (int i = 1; i < argc; i++) {
         if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
-        if (!vfs_find(path, &node)) {
+        if (!vfs_find_link(path, &node)) {
             shell_error("ls: no such file or directory: %s\n", argv[i]);
-        } else if (!node.is_directory) {
+        } else if (!lists_as_directory(path, &node, &o)) {
             size_t n = strlen(argv[i]);          /* show the name as it was typed */
             if (n < sizeof(node.name)) memcpy(node.name, argv[i], n + 1);
             add_entry(&files, &node);
@@ -199,7 +227,7 @@ static void cmd_ls(int argc, char **argv) {
     bool printed = files.count > 0;
     for (int i = 1; i < argc; i++) {
         if (is_flag(argv[i]) || !shell_path(argv[i], path)) continue;
-        if (!vfs_find(path, &node) || !node.is_directory) continue;
+        if (!vfs_find_link(path, &node) || !lists_as_directory(path, &node, &o)) continue;
         if (paths > 1) kprintf("%s%s:\n", printed ? "\n" : "", argv[i]);
         list_directory(path, &node, &o);
         printed = true;
@@ -322,7 +350,8 @@ static bool confirm(const char *question, const char *name) {
 /* Remove `path`, and with `recursive`, everything inside it first. */
 static bool remove_path(const char *path, const char *shown, bool recursive, bool ask) {
     struct vfs_node node;
-    if (!vfs_find(path, &node)) return false;
+    /* vfs_find_link: "rm -r link" removes the link, never what it points to. */
+    if (!vfs_find_link(path, &node)) return false;
     if (node.is_directory) {
         if (!recursive) {
             shell_error("rm: %s is a directory (use rm -r, or rmdir if it is empty)\n", shown);
@@ -517,7 +546,8 @@ struct find_options {
 static void find_in(const char *path, const char *shown, const struct find_options *o,
                     int depth) {
     struct vfs_node node;
-    if (depth > 16 || !vfs_find(path, &node)) return;
+    /* Links are not followed, so a link back up the tree cannot loop. */
+    if (depth > 16 || !vfs_find_link(path, &node)) return;
     struct listing l = { NULL, 0, 0, true };
     if (node.is_directory) gather(path, &l);
 
@@ -573,6 +603,64 @@ static void cmd_find(int argc, char **argv) {
     if (shell_path(start, path)) find_in(path, start, &o, 0);
 }
 
+/* ---- Links --------------------------------------------------------------- */
+
+/* ln TARGET LINK makes a hard link: a second name for the same file.
+   ln -s TARGET LINK makes a symbolic link: a small file holding the text
+   TARGET, which the VFS follows. If LINK is a directory, the new name
+   goes inside it, named after TARGET. */
+static void cmd_ln(int argc, char **argv) {
+    bool symbolic = argc == 4 && strcmp(argv[1], "-s") == 0;
+    if (argc != (symbolic ? 4 : 3)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    const char *target = argv[symbolic ? 2 : 1], *name = argv[symbolic ? 3 : 2];
+    char path[PATH_MAX], where[PATH_MAX];
+    struct vfs_node node;
+    if (!shell_path(name, path)) return;
+    if (vfs_find(path, &node) && node.is_directory) {
+        if (!path_resolve(path, base_name(target), where)) return;
+    } else {
+        memcpy(where, path, strlen(path) + 1);
+    }
+    if (vfs_find_link(where, &node)) {
+        shell_error("ln: %s already exists\n", name);
+        return;
+    }
+    if (symbolic) {
+        /* The text is stored as typed: a relative target is followed
+           from the directory the link is in, not from here. */
+        if (!vfs_symlink(target, where)) shell_error("ln: could not make %s\n", name);
+        return;
+    }
+    char existing[PATH_MAX];
+    if (!shell_path(target, existing)) return;
+    if (!vfs_find(existing, &node)) {
+        shell_error("ln: no such file: %s\n", target);
+    } else if (node.is_directory) {
+        shell_error("ln: %s is a directory (hard links to directories are not allowed; use ln -s)\n", target);
+    } else if (!vfs_link(existing, where)) {
+        shell_error("ln: could not link %s (both names must be on the same disk)\n", name);
+    }
+}
+
+static void cmd_readlink(int argc, char **argv) {
+    if (argc < 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        char path[PATH_MAX], target[PATH_MAX];
+        if (!shell_path(argv[i], path)) continue;
+        if (vfs_readlink(path, target, sizeof(target)) < 0) {
+            shell_error("readlink: %s is not a symbolic link\n", argv[i]);
+        } else {
+            kprintf("%s\n", target);
+        }
+    }
+}
+
 const struct command file_commands[] = {
     { "pwd",    "pwd",               "show the working directory",               NEEDS_FILES, cmd_pwd },
     { "cd",     "cd [DIR | ~ | .. | -]", "change the working directory",        NEEDS_FILES, cmd_cd },
@@ -587,5 +675,7 @@ const struct command file_commands[] = {
     { "cp",     "cp [-r] FROM... TO", "copy files (-r directories too)",         NEEDS_FILES, cmd_cp },
     { "mv",     "mv [-v] FROM... TO", "move or rename files and directories",    NEEDS_FILES, cmd_mv },
     { "find",   "find [DIR] [-name PATTERN] [-empty] [-delete]", "search for files below DIR", NEEDS_FILES, cmd_find },
+    { "ln",     "ln [-s] TARGET LINK", "give a file another name (-s symbolic link)", NEEDS_FILES, cmd_ln },
+    { "readlink", "readlink LINK...", "show where symbolic links point",        NEEDS_FILES, cmd_readlink },
     { NULL, NULL, NULL, NEEDS_FILES, NULL },
 };

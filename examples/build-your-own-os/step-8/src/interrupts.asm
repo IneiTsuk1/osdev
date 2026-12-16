@@ -1,4 +1,5 @@
-; Entry points for the first 32 interrupt vectors: the CPU exceptions.
+; Entry points for interrupt vectors 0-47: the 32 CPU exceptions,
+; then the 16 hardware interrupts from the PIC.
 ; Every stub makes the stack look the same, then jumps to one shared routine.
 
 bits 64
@@ -97,12 +98,19 @@ STUB_ERROR    29
 STUB_ERROR    30
 STUB_NO_ERROR 31
 
-; A table of the 32 stub addresses, so C can loop over them.
+; Vectors 32-47: hardware interrupts (IRQ 0-15) from the PIC. No error codes.
+%assign i 32
+%rep 16
+STUB_NO_ERROR i
+%assign i i+1
+%endrep
+
+; A table of the 48 stub addresses, so C can loop over them.
 section .rodata
 global interrupt_stubs
 interrupt_stubs:
 %assign i 0
-%rep 32
+%rep 48
     dq stub_%+i
 %assign i i+1
 %endrep

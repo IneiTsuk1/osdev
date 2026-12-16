@@ -12,7 +12,7 @@ prerequisites:
   - basic-output
 related:
   - basic-output
-  - print-to-serial
+  - print-to-serial-and-screen
   - emulators-and-debugging
 sources:
   - title: National Semiconductor PC16550D UART with FIFOs datasheet (copy hosted by MIT 6.828)
@@ -23,7 +23,7 @@ sources:
     url: https://wiki.osdev.org/Serial_Ports
 ---
 
-A **serial port** is the first output device most kernels use: it needs no graphics, and QEMU can send it straight to your terminal with `-serial stdio`. PCs implement it with a UART compatible with the National Semiconductor **16550**. The [basic output lesson](/learn/basic-output) explains why serial output is so useful, and [build step 3](/build/print-to-serial) writes this driver.
+A **serial port** is the first output device most kernels use: it needs no graphics, and QEMU can send it straight to your terminal with `-serial stdio`. PCs implement it with a UART compatible with the National Semiconductor **16550**. The [basic output lesson](/learn/basic-output) explains why serial output is so useful, and [build step 3](/build/print-to-serial-and-screen) writes this driver.
 
 ## Port addresses
 

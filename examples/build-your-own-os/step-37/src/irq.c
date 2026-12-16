@@ -1,8 +1,9 @@
 #include "irq.h"
 #include "io.h"
-#include "memory.h"
-#include "vmm.h"
+#include "lapic.h"
 #include "print.h"
+#include "ioapic.h"
+#include "cpu.h"
 
 /* The two 8259 PICs: a "master" for IRQ 0-7 and a "slave" for IRQ 8-15,
    chained to the master's IRQ 2. Each has a command and a data port. */
@@ -16,6 +17,12 @@
 #define IRQ_BASE_VECTOR 32   /* IRQ 0 becomes vector 32, IRQ 15 vector 47 */
 
 static irq_handler handlers[16];
+
+/* Step 37: once the I/O APIC is working, the PICs are switched off and
+   each IRQ can go to any CPU. */
+static bool using_ioapic;
+static int target_cpu[16];          /* which CPU each IRQ is sent to */
+static uint64_t counts[16];         /* how many times each IRQ came  */
 
 /* Old hardware needs a moment between PIC commands; writing to port 0x80
    (an unused port) is the traditional way to wait a little. */
@@ -41,30 +48,28 @@ static void pic_remap(void) {
     outb(PIC2_DATA, 0xFF);
 }
 
-static uint64_t read_msr(uint32_t msr) {
-    uint32_t low, high;
-    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
-    return ((uint64_t)high << 32) | low;
-}
-
-/* Limine switches on the CPU's local APIC and masks its LINT0 input, which is
-   where the PIC is wired on PCs. Set LINT0 to "ExtINT" so PIC interrupts get through. */
-static void lapic_pass_through_pic(void) {
-    uint64_t lapic_phys = read_msr(0x1B) & 0xFFFFF000;   /* IA32_APIC_BASE */
-    uint64_t lapic_virt = lapic_phys + hhdm_offset;
-    vmm_map(lapic_virt, lapic_phys, PTE_WRITABLE | PTE_NO_CACHE | PTE_NO_EXECUTE);
-
-    volatile uint32_t *lint0 = (volatile uint32_t *)(lapic_virt + 0x350);
-    *lint0 = 0x700;   /* delivery mode ExtINT (bits 8-10 = 111), not masked */
-}
-
 void irq_init(void) {
     pic_remap();
-    lapic_pass_through_pic();
+    lapic_init_bsp();          /* lapic.c: lets PIC interrupts through */
+    if (ioapic_init()) {
+        /* Switch the PICs off for good: mask all 16 lines, and stop
+           listening to them on LINT0. Even masked, a PIC can send a
+           spurious IRQ 7, so it must be remapped (above) first. */
+        outb(PIC1_DATA, 0xFF);
+        outb(PIC2_DATA, 0xFF);
+        lapic_mask_lint0();
+        using_ioapic = true;
+        kprintf("I/O APIC: in use; the 8259 PICs are off\n");
+    }
 }
 
 void irq_register(uint8_t irq, irq_handler handler) {
     handlers[irq] = handler;
+    if (using_ioapic) {
+        target_cpu[irq] = 0;                       /* start on the BSP */
+        ioapic_route(irq, IRQ_BASE_VECTOR + irq, cpus[0].lapic_id);
+        return;
+    }
     if (irq < 8) {
         outb(PIC1_DATA, inb(PIC1_DATA) & ~(1 << irq));
     } else {
@@ -79,6 +84,13 @@ static int in_service(uint16_t command_port, uint8_t line) {
 }
 
 void irq_dispatch(uint8_t irq) {
+    if (using_ioapic) {
+        __atomic_fetch_add(&counts[irq], 1, __ATOMIC_RELAXED);
+        if (handlers[irq]) handlers[irq]();
+        lapic_eoi();                /* the local APIC took this interrupt, not a PIC */
+        return;
+    }
+
     /* IRQ 7 and 15 can be "spurious": electrical noise that the PIC reports
        but did not really raise. Ignore them, and don't send an EOI for them
        (except to the master for a spurious 15, which it did see on line 2). */
@@ -93,4 +105,26 @@ void irq_dispatch(uint8_t irq) {
     /* Tell the PIC(s) we are done, so they can send the next interrupt. */
     if (irq >= 8) outb(PIC2_COMMAND, PIC_EOI);
     outb(PIC1_COMMAND, PIC_EOI);
+}
+
+bool irq_route(uint8_t irq, int cpu) {
+    if (!using_ioapic || irq >= 16 || handlers[irq] == NULL) return false;
+    if (cpu < 0 || cpu >= cpu_count || !cpus[cpu].online) return false;
+    target_cpu[irq] = cpu;
+    ioapic_route(irq, IRQ_BASE_VECTOR + irq, cpus[cpu].lapic_id);
+    return true;
+}
+
+void irq_list(void) {
+    static const char *names[16] = { "timer (PIT)", "keyboard", 0, 0, "serial port", 0, 0, 0,
+                                     "CMOS clock", 0, 0, 0, "mouse", 0, "disk", "disk" };
+    if (!using_ioapic) {
+        kprintf("  The 8259 PICs are in use: every IRQ goes to CPU 0.\n");
+        return;
+    }
+    for (int irq = 0; irq < 16; irq++) {
+        if (handlers[irq] == NULL) continue;
+        kprintf("  IRQ %2d  input %2u  CPU %d  %6lu times  %s\n", irq, ioapic_gsi_for(irq),
+                target_cpu[irq], counts[irq], names[irq] ? names[irq] : "");
+    }
 }

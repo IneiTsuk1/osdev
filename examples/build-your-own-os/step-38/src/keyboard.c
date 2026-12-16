@@ -82,6 +82,9 @@ static int extended_key(uint8_t key) {
 static uint8_t buffer[BUFFER_SIZE];
 static volatile uint32_t head, tail;
 static struct thread *waiting;     /* a thread blocked in keyboard_getchar */
+/* The interrupt runs on the BSP; keyboard_getchar may run on any CPU.
+   Turning interrupts off only stops this CPU, so the buffer needs a lock. */
+static struct lock keyboard_lock;
 
 static void buffer_put(uint8_t c) {
     uint32_t next = (head + 1) % BUFFER_SIZE;
@@ -92,11 +95,13 @@ static void buffer_put(uint8_t c) {
 
 /* Put a key in the buffer, and wake the thread waiting for one. */
 static void key_typed(uint8_t c) {
+    lock_acquire(&keyboard_lock);
     buffer_put(c);
     if (waiting) {
         thread_unblock(waiting);
         waiting = NULL;
     }
+    lock_release(&keyboard_lock);
 }
 
 static void keyboard_irq(void) {
@@ -126,16 +131,14 @@ static void keyboard_irq(void) {
     else if (caps_lock && c >= 'A' && c <= 'Z') c += 32;
     /* Ctrl + letter: the letter's control code. */
     if (ctrl_held && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = CTRL(c);
-    if (c == CTRL('c')) interrupted = true;
+    if (c == CTRL('c')) interrupted = true;     /* one store: no lock needed */
     if (c) key_typed(c);
 }
 
 bool keyboard_interrupted(void) {
-    uint64_t flags = interrupts_off();
-    bool was = interrupted;
-    interrupted = false;
-    interrupts_restore(flags);
-    return was;
+    /* Read and clear in one atomic step, so a Ctrl+C typed in between is
+       not lost. */
+    return __atomic_exchange_n(&interrupted, false, __ATOMIC_ACQ_REL);
 }
 
 void keyboard_init(void) {
@@ -144,26 +147,30 @@ void keyboard_init(void) {
 }
 
 int keyboard_getchar(void) {
-    /* Interrupts off, so a key cannot arrive between checking the buffer
-       and blocking: it would wake nobody and we would wait forever. */
-    uint64_t flags = interrupts_off();
+    lock_acquire(&keyboard_lock);
     while (head == tail) {
         waiting = thread_current();
+        /* We cannot block while holding the lock (the interrupt needs it to
+           wake us). A key that arrives between this release and the block
+           is not lost: thread_unblock leaves a note, and thread_block
+           returns at once. */
+        lock_release(&keyboard_lock);
         thread_block();             /* the keyboard interrupt will wake us */
+        lock_acquire(&keyboard_lock);
     }
     int c = buffer[tail];
     tail = (tail + 1) % BUFFER_SIZE;
-    interrupts_restore(flags);
+    lock_release(&keyboard_lock);
     return c;
 }
 
 int keyboard_poll(void) {
-    uint64_t flags = interrupts_off();
+    lock_acquire(&keyboard_lock);
     int c = -1;
     if (head != tail) {
         c = buffer[tail];
         tail = (tail + 1) % BUFFER_SIZE;
     }
-    interrupts_restore(flags);
+    lock_release(&keyboard_lock);
     return c;
 }

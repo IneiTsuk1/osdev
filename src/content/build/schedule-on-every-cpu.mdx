@@ -1,10 +1,10 @@
 ---
-title: "Step 41: Schedule threads on every CPU"
+title: "Step 34: Schedule threads on every CPU"
 description: "Turn four sleeping CPUs into four workers. Share one ready list under a scheduler lock that is handed across the context switch, give each CPU its own running and idle thread, wake idle CPUs with IPIs, and replace every \"interrupts off\" that only protected one CPU with a real lock."
 type: guide
 difficulty: advanced
 category: smp
-order: 41
+order: 34
 estimatedTime: 90
 architecture: x86-64
 prerequisites:
@@ -37,9 +37,9 @@ sources:
 
 ## Why "interrupts off" is not enough any more
 
-Look for `interrupts_off()` in your kernel. Since step 17 it has protected the thread ring, the keyboard buffer and more, on one idea: if the timer cannot interrupt us, no other thread can run until we are done. With one CPU that was true.
+Look for `interrupts_off()` in your kernel. Since step 13 it has protected the thread ring, the keyboard buffer and more, on one idea: if the timer cannot interrupt us, no other thread can run until we are done. With one CPU that was true.
 
-With four CPUs it is false. `cli` stops interrupts on **the CPU that runs it** and nowhere else. While CPU 0 walks the thread ring with interrupts off, CPU 2 can be changing that ring at the same moment. Every piece of data that two CPUs can touch now needs a **lock**, and our `struct lock` from step 19 is ready for it: it uses an atomic exchange, which works between CPUs.
+With four CPUs it is false. `cli` stops interrupts on **the CPU that runs it** and nowhere else. While CPU 0 walks the thread ring with interrupts off, CPU 2 can be changing that ring at the same moment. Every piece of data that two CPUs can touch now needs a **lock**, and our `struct lock` from step 14 is ready for it: it uses an atomic exchange, which works between CPUs.
 
 Here is what in the kernel is shared, and how this step protects it:
 
@@ -48,9 +48,9 @@ Here is what in the kernel is shared, and how this step protects it:
 | The thread ring, every thread's `state`, `next_id` | every CPU | new `sched_lock` |
 | The keyboard buffer | the keyboard IRQ (BSP) and any reader | new `keyboard_lock` |
 | The PMM bitmap | any CPU allocating frames | new `pmm_lock` |
-| The heap | any CPU | `heap_lock` (step 19, already a real lock) |
-| The screen and serial port | any CPU | `print_lock` (step 19) |
-| Files and disks | any CPU | `fs_lock` (step 24) |
+| The heap | any CPU | `heap_lock` (step 14, already a real lock) |
+| The screen and serial port | any CPU | `print_lock` (step 14) |
+| Files and disks | any CPU | `fs_lock` (step 18) |
 | Each CPU's running thread and time slice | its own CPU only | nothing: only that CPU writes them |
 
 The kernel's page tables need no new lock: only the heap adds kernel mappings after boot, and it does so while holding `heap_lock`. A program's page tables are only changed while it is being loaded, before it runs.
@@ -73,7 +73,7 @@ int slice_left;             /* ticks left in current's time slice */
 volatile bool need_switch;  /* switch at the end of this interrupt */
 ```
 
-Each CPU also has its own **idle thread**. It is not in the ring, so no other CPU can ever pick it. The BSP's is created by `threads_init`. Each AP's is the code it was already running: `ap_main` turns itself into the idle thread, like `kmain` became `main` in step 17.
+Each CPU also has its own **idle thread**. It is not in the ring, so no other CPU can ever pick it. The BSP's is created by `threads_init`. Each AP's is the code it was already running: `ap_main` turns itself into the idle thread, like `kmain` became `main` in step 13.
 
 ## The lock that crosses a context switch
 
@@ -118,7 +118,7 @@ The interrupt flag cannot travel in the lock either. `lock_acquire` stores the o
 
 ## Waking idle CPUs
 
-When a thread becomes ready (a key arrives, a sleep ends, a thread is created), an idle CPU should run it **now**, not at its next timer tick. `wake_a_cpu()` does this: if the CPU running it is idle, it sets its own `need_switch`; otherwise it sends an IPI to the first idle CPU it finds. The IPI handler from step 40 now sets `need_switch`, and `interrupt_dispatch` calls `thread_preempt()`, which switches to the ready thread.
+When a thread becomes ready (a key arrives, a sleep ends, a thread is created), an idle CPU should run it **now**, not at its next timer tick. `wake_a_cpu()` does this: if the CPU running it is idle, it sets its own `need_switch`; otherwise it sends an IPI to the first idle CPU it finds. The IPI handler from step 33 now sets `need_switch`, and `interrupt_dispatch` calls `thread_preempt()`, which switches to the ready thread.
 
 ## Spinlock parts: src/lock.h
 
@@ -208,7 +208,7 @@ enum thread_state {
     THREAD_SLEEPING,    /* waiting for a time to pass      */
     THREAD_BLOCKED,     /* waiting for an event, such as a key press */
     THREAD_DEAD,        /* finished, waiting to be cleaned up */
-    THREAD_NEW,         /* created, but not allowed to run yet (step 41) */
+    THREAD_NEW,         /* created, but not allowed to run yet (step 34) */
 };
 
 struct thread {
@@ -217,9 +217,9 @@ struct thread {
     char name[16];
     enum thread_state state;
     uint64_t cpu_ticks;         /* timer ticks spent running */
-    int cpu;                    /* the CPU it runs (or last ran) on (step 41) */
-    bool wakeup_pending;        /* unblocked before it got to block (step 41) */
-    bool kill_pending;          /* killed while running on another CPU (step 41) */
+    int cpu;                    /* the CPU it runs (or last ran) on (step 34) */
+    bool wakeup_pending;        /* unblocked before it got to block (step 34) */
+    bool kill_pending;          /* killed while running on another CPU (step 34) */
     uint64_t wake_tick;         /* when a sleeping thread wakes up */
     uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
     void (*entry)(void *);      /* the function the thread runs */
@@ -228,7 +228,7 @@ struct thread {
     struct open_file *files[MAX_FILES];   /* a user program's open files */
     char args[ARGS_MAX];        /* the text after the program's name */
     char cwd[PATH_MAX];         /* its working directory, for relative paths */
-    /* Standard input and output, for a program the shell runs (step 34). */
+    /* Standard input and output, for a program the shell runs (step 28). */
     struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
     char *input;                /* what came down a pipe, from kmalloc, or NULL */
     uint64_t input_length, input_offset;
@@ -760,7 +760,7 @@ void thread_running_on(int cpu, char *name) {
 }
 ```
 
-<ExampleFile path="step-41/src/thread.c" />
+<ExampleFile path="step-34/src/thread.c" />
 
 <CodeInfo>
 <What>
@@ -794,7 +794,7 @@ struct thread;
 And the scheduler's fields at the end of the first group in `struct cpu`, after `ipis`:
 
 ```c title="src/cpu.h (in struct cpu)"
-    /* The scheduler's per-CPU part (step 41). Only this CPU changes them,
+    /* The scheduler's per-CPU part (step 34). Only this CPU changes them,
        except current, which changes under sched_lock. */
     struct thread *current;     /* the thread running on this CPU              */
     struct thread *idle;        /* runs when there is nothing else to run      */
@@ -899,7 +899,7 @@ In `idt.c`, both handlers are followed by `thread_preempt()`:
 </What>
 </CodeInfo>
 
-The `ipi` command from step 40 no longer prints anything on the other CPU, so remove it from `cmd_system.c`: delete `cmd_ipi`, its row in the command table, and the `#include "lapic.h"` line.
+The `ipi` command from step 33 no longer prints anything on the other CPU, so remove it from `cmd_system.c`: delete `cmd_ipi`, its row in the command table, and the `#include "lapic.h"` line.
 
 ## A lock for the keyboard: src/keyboard.c
 
@@ -1150,7 +1150,7 @@ static bool ready = false;
 static bool cursor_wanted;          /* console_show_cursor(true) was called */
 static bool cursor_drawn;           /* the cursor's cell is inverted now    */
 
-/* Scrollback (step 41): every character on the screen is also kept as
+/* Scrollback (step 34): every character on the screen is also kept as
    text, in a ring of SCROLLBACK lines, so earlier output can be drawn
    again. Lines are numbered from the start; line n is kept in
    text[n % SCROLLBACK]. The screen shows lines top .. top + rows - 1. */
@@ -1401,7 +1401,7 @@ void console_putc(char c) {
 }
 ```
 
-<ExampleFile path="step-41/src/console.c" />
+<ExampleFile path="step-34/src/console.c" />
 
 <CodeInfo>
 <What>
@@ -1522,10 +1522,10 @@ Run `start spin` four times: all four CPUs show `running spin` and the shell sti
 
 <Callout type="note" title="What real kernels add">
 The next four steps add what real SMP kernels have and ours still lacks:
-- **Per-CPU run queues** with load balancing and cache affinity ([step 42](/build/share-work-between-cpus)).
-- **Sleeping locks** (mutexes) for things held a long time, such as a disk read ([step 43](/build/sleep-while-waiting-for-a-lock)).
-- **Interrupt routing** through the I/O APIC, so devices can interrupt any CPU ([step 44](/build/route-interrupts-with-the-io-apic)).
-- **TLB shootdowns**, so memory can be unmapped safely while other CPUs may still cache it ([step 45](/build/shoot-down-stale-tlb-entries)).
+- **Per-CPU run queues** with load balancing and cache affinity ([step 35](/build/share-work-between-cpus)).
+- **Sleeping locks** (mutexes) for things held a long time, such as a disk read ([step 36](/build/sleep-while-waiting-for-a-lock)).
+- **Interrupt routing** through the I/O APIC, so devices can interrupt any CPU ([step 37](/build/route-interrupts-with-the-io-apic)).
+- **TLB shootdowns**, so memory can be unmapped safely while other CPUs may still cache it ([step 38](/build/shoot-down-stale-tlb-entries)).
 </Callout>
 
 ## What have we learned?
@@ -1540,4 +1540,4 @@ The next four steps add what real SMP kernels have and ours still lacks:
 
 </Summary>
 
-**Next:** [Step 42: Give each CPU its own run queue](/build/share-work-between-cpus) removes the one scheduler lock that every CPU waits for.
+**Next:** [Step 35: Give each CPU its own run queue](/build/share-work-between-cpus) removes the one scheduler lock that every CPU waits for.

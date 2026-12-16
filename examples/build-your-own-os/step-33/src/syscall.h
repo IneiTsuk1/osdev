@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include "idt.h"
 
 /* System call numbers: a user program puts one in rax before int 0x80.
@@ -14,11 +15,23 @@
 #define SYS_WRITE_FILE  7   /* write_file(file, data, length) -> bytes   */
 #define SYS_CLOSE       8   /* close(file)                               */
 #define SYS_ARGS        9   /* args(buffer, size) -> length              */
+#define SYS_GETENV     10   /* getenv(name, buffer, size) -> length      */
+
+/* The standard file descriptors every program starts with. */
+#define STDIN  0
+#define STDOUT 1
+#define STDERR 2
 
 /* Modes for SYS_OPEN. */
 #define OPEN_READ   0       /* read an existing file                     */
 #define OPEN_WRITE  1       /* write from the start: make it, or empty it */
 #define OPEN_APPEND 2       /* write at the end: make it if needed       */
+
+struct thread;
+
+/* Open standard input, output and errors (file descriptors 0, 1 and 2)
+   for a new program. False if out of memory. */
+bool syscall_open_standard(struct thread *t);
 
 /* Called by interrupt_dispatch for vector 0x80. */
 void syscall_dispatch(struct interrupt_frame *frame);

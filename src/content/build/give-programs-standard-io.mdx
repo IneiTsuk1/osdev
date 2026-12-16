@@ -1,10 +1,10 @@
 ---
-title: "Step 34: Give programs standard input and output"
+title: "Step 28: Give programs standard input and output"
 description: "Open file descriptors 0, 1 and 2 for every user program, so run programs work with pipes, < and > redirects, 2> for errors, typed input ending with Ctrl+D, exit codes in $?, Ctrl+C, and exported variables through getenv."
 type: guide
 difficulty: advanced
 category: unix-shell
-order: 34
+order: 28
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -36,7 +36,7 @@ sources:
 
 ## What was missing
 
-In step 31 we noted that programs started with `run` print with their own system call, from their own thread, so the shell's pipes never saw their output. After step 33 the shell has every operator and variables, but programs still live outside all of it:
+In step 25 we noted that programs started with `run` print with their own system call, from their own thread, so the shell's pipes never saw their output. After step 27 the shell has every operator and variables, but programs still live outside all of it:
 
 ```text
 root:/home> run cat welcome.txt | wc -l
@@ -49,7 +49,7 @@ The output went straight to the screen, and `wc` got nothing. In this step a pro
 
 ## File descriptors 0, 1 and 2
 
-Since step 27, a program's open files have lived in `thread->files[]`, and a file's number is its slot. Unix makes one simple rule: when a program starts, slots 0, 1 and 2 are **already open**:
+Since step 21, a program's open files have lived in `thread->files[]`, and a file's number is its slot. Unix makes one simple rule: when a program starts, slots 0, 1 and 2 are **already open**:
 
 | fd | Name | Reads or writes | Where it goes in our kernel |
 | --- | --- | --- | --- |
@@ -73,7 +73,7 @@ A program does not know or care where they lead. `cat` with no file names just c
 
 ## How we connect them
 
-Real Unix gives each pipe its own kernel buffer and runs both programs at the same time. We keep our simpler design from step 31, where the shell catches a command's output into memory, and make programs fit into it:
+Real Unix gives each pipe its own kernel buffer and runs both programs at the same time. We keep our simpler design from step 25, where the shell catches a command's output into memory, and make programs fit into it:
 
 1. **Output.** A program's thread gets a `prints_for` pointer to the shell's thread. When it writes to fd 1, `put_char` treats the characters as if the **shell** printed them, so the shell's capture catches them, exactly like the output of a built-in command.
 2. **Input.** If something was piped in, the program gets its own copy of it, and reading fd 0 hands out that copy until it runs out. Then `read` returns 0, which is how Unix says **end of file**. Without a pipe, reading fd 0 reads a line from the keyboard; Ctrl+D on an empty line is end of file.
@@ -319,7 +319,7 @@ static void kvprint(enum stream stream, const char *format, va_list args) {
 <What>
 - In `put_char`, `t` starts as the current thread. If it has `prints_for` set, `t` becomes that thread, the shell. So a program run with `run` is caught by the shell's capture in the same way as the shell's own `kprintf`.
 - `print_bytes(data, length, error)` prints exactly `length` bytes, as output or as errors. A program's text can contain `%`, so it must not go through `kprintf`'s format handling.
-- The rest is unchanged from step 32: `printing_to` picks `TO_OUTPUT`, `TO_ERRORS` or `TO_SCREEN` while `print_lock` is held.
+- The rest is unchanged from step 26: `printing_to` picks `TO_OUTPUT`, `TO_ERRORS` or `TO_SCREEN` while `print_lock` is held.
 </What>
 <Why>
 - **Why not give programs their own capture?** The shell already decides, before every command, where output goes. Letting a program "be" the shell for printing reuses all of that: `|`, `>`, `>>` and `2>` work with programs without one more line of code in `run_stage`.
@@ -362,7 +362,7 @@ bool keyboard_interrupted(void) {
 }
 ```
 
-<ExampleFile path="step-34/src/keyboard.c" />
+<ExampleFile path="step-28/src/keyboard.c" />
 
 <CodeInfo>
 <What>
@@ -387,7 +387,7 @@ and add these fields to `struct thread`, after `cwd`:
 
 ```c title="src/thread.h (struct thread, after cwd)"
     char cwd[PATH_MAX];         /* its working directory, for relative paths */
-    /* Standard input and output, for a program the shell runs (step 34). */
+    /* Standard input and output, for a program the shell runs (step 28). */
     struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
     char *input;                /* what came down a pipe, from kmalloc, or NULL */
     uint64_t input_length, input_offset;
@@ -416,7 +416,7 @@ and `thread_kill` leaves alone a program that is waiting for a typed line:
             !t->reading_keyboard) {
 ```
 
-<ExampleFile path="step-34/src/thread.c" />
+<ExampleFile path="step-28/src/thread.c" />
 
 <CodeInfo>
 <What>
@@ -470,7 +470,7 @@ struct thread;
 #define USER_STACK_SIZE (16 * 1024)
 #define USER_SPACE_END  0x0000800000000000ull   /* the lower half ends here */
 
-/* Where a program's standard input and output go (step 34). */
+/* Where a program's standard input and output go (step 28). */
 struct program_io {
     struct thread *prints_for;      /* print as this thread; NULL: on the screen  */
     const char *input;              /* standard input from a pipe or file, or NULL */
@@ -919,7 +919,7 @@ void syscall_dispatch(struct interrupt_frame *frame) {
 }
 ```
 
-<ExampleFile path="step-34/src/syscall.c" />
+<ExampleFile path="step-28/src/syscall.c" />
 
 <CodeInfo>
 <What>
@@ -1020,7 +1020,7 @@ And in `run_line`, keep the code for `$?`:
         }
 ```
 
-<ExampleFile path="step-34/src/shell.c" />
+<ExampleFile path="step-28/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1403,7 +1403,7 @@ Programs get names for the three fds, `getenv`, and `print_error`. Replace `user
 #define SYS_ARGS        9
 #define SYS_GETENV     10
 
-/* Every program starts with these three open (step 34). */
+/* Every program starts with these three open (step 28). */
 #define STDIN  0                    /* standard input: a pipe, or the keyboard */
 #define STDOUT 1                    /* standard output: the screen, or a pipe  */
 #define STDERR 2                    /* standard error: for error messages      */
@@ -1692,5 +1692,5 @@ root:/home> run crash | wc
 
 **Extra 2 complete.** Your shell has `;`, `&&`, `||`, `|`, `<`, `>`, `>>`, `2>`, variables and the environment, and user programs take part in all of it.
 
-**Next:** [Step 35: Edit text on the screen](/build/edit-text-on-screen) starts Extra 3 with a full-screen editor.
+**Next:** [Step 29: Edit text on the screen](/build/edit-text-on-screen) starts Extra 3 with a full-screen editor.
 </Summary>

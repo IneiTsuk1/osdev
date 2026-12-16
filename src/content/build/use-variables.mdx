@@ -1,10 +1,10 @@
 ---
-title: "Step 33: Use variables"
+title: "Step 27: Use variables"
 description: "Give the shell variables: NAME=value, $NAME and ${NAME}, $? for the last command's result, $HOME, $PWD, $USER and a PS1 prompt, export, unset, set and env, and quoting rules that decide where variables are filled in."
 type: guide
 difficulty: advanced
 category: unix-shell
-order: 33
+order: 27
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
@@ -29,7 +29,7 @@ sources:
 - Fill in variables when a command **runs**, not when the line is read, so `cd /bin; echo $PWD` prints `/bin`.
 - Keep `$?`, the result of the last command.
 - Start the shell with `HOME`, `USER`, `PWD` and a `PS1` prompt you can change.
-- Add `set`, `export`, `unset` and `env`. Exported variables are the ones programs will get in step 34.
+- Add `set`, `export`, `unset` and `env`. Exported variables are the ones programs will get in step 28.
 </LearningObjectives>
 
 ## What a variable is
@@ -61,7 +61,7 @@ Unix has two kinds, and the difference matters as soon as the shell starts progr
 - A **shell variable** lives only in the shell. `NAME=world` makes one.
 - An **environment variable** is copied into every program the shell starts. `export NAME` turns a shell variable into one. On Linux, the kernel puts the environment on the new program's stack next to its arguments, and C programs read it with `getenv("NAME")`.
 
-So `PS1` is a shell variable (only the shell cares how its prompt looks), while `HOME` and `USER` are exported (any program might want them). In this step `export` only marks the variable; step 34 gives the marked ones to programs.
+So `PS1` is a shell variable (only the shell cares how its prompt looks), while `HOME` and `USER` are exported (any program might want them). In this step `export` only marks the variable; step 28 gives the marked ones to programs.
 
 <LearnMore slugs={['processes-and-threads', 'user-mode-and-system-calls']} />
 
@@ -80,7 +80,7 @@ So `PS1` is a shell variable (only the shell cares how its prompt looks), while 
 
 ## When are variables filled in?
 
-In step 31, `tokenize` copied every word into `token_space` as soon as the line was read. That is too early for variables:
+In step 25, `tokenize` copied every word into `token_space` as soon as the line was read. That is too early for variables:
 
 ```text
 cd /bin; echo $PWD
@@ -106,7 +106,7 @@ Variables live in a fixed table of 32 slots, each with a name, a value and an `e
 #include <stddef.h>
 
 /* Shell variables, such as HOME=/home. A variable that is "exported" is
-   also given to the programs the shell starts (step 34). */
+   also given to the programs the shell starts (step 28). */
 
 #define VAR_NAME_MAX  32            /* longest name, with the '\0'  */
 #define VAR_VALUE_MAX 128           /* longest value, with the '\0' */
@@ -1138,7 +1138,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-33/src/shell.c" />
+<ExampleFile path="step-27/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1184,7 +1184,7 @@ static void cmd_cd(int argc, char **argv) {
     const char *target = argc > 1 ? argv[1] : home ? home : "~";   /* no argument: go home */
 ```
 
-<ExampleFile path="step-33/src/cmd_files.c" />
+<ExampleFile path="step-27/src/cmd_files.c" />
 
 <CodeInfo>
 <What>
@@ -1274,5 +1274,5 @@ Missing closing "
 - `$?` holds the last command's result; `HOME`, `USER`, `PWD` and `PS1` are set by the shell.
 - Exported variables form the **environment**, which Unix copies into every program the shell starts.
 
-**Next:** [Step 34: Give programs standard input and output](/build/give-programs-standard-io), so `run` programs work with pipes, redirects, `$?` and the environment.
+**Next:** [Step 28: Give programs standard input and output](/build/give-programs-standard-io), so `run` programs work with pipes, redirects, `$?` and the environment.
 </Summary>

@@ -1,14 +1,14 @@
 ---
-title: "Step 13: Read the keyboard"
+title: "Step 9: Read the keyboard"
 description: Turn keyboard scancodes into characters, buffer them, and build a tiny command shell that ties together everything your kernel can do.
 type: guide
 difficulty: intermediate
 category: hardware
-order: 13
+order: 9
 estimatedTime: 40
 architecture: x86-64
 prerequisites:
-  - count-time-with-a-timer
+  - handle-interrupts-and-count-time
   - keyboard
 related:
   - keyboard
@@ -30,7 +30,7 @@ sources:
 
 ## From scancodes to letters
 
-In step 11 you saw that the keyboard sends numbers, not letters. Each physical key has a **scancode**: <kbd>A</kbd> is `0x1E` when pressed and `0x9E` (`0x1E + 0x80`) when released. The keyboard has no idea which letter is printed on the key, or whether Shift is held. Working that out is the kernel's job.
+In step 8 you saw that the keyboard sends numbers, not letters. Each physical key has a **scancode**: <kbd>A</kbd> is `0x1E` when pressed and `0x9E` (`0x1E + 0x80`) when released. The keyboard has no idea which letter is printed on the key, or whether Shift is held. Working that out is the kernel's job.
 
 The codes QEMU and PC keyboard controllers deliver by default are called **scan code set 1**. We turn them into characters with a lookup table: entry `0x1E` holds `'a'`. A second table holds the Shift versions (`'A'`). Shift and Caps Lock produce scancodes too, so the driver remembers whether they are active.
 
@@ -305,7 +305,7 @@ void shell_run(void) {
 <CodeInfo>
 <What>
 - `read_line` collects characters until Enter, echoing each one, handling backspace, and stopping at 79 characters.
-- `run` compares the line with each command and does the work: `uptime` uses the timer from step 12, `mem` uses the PMM from step 8, `clear` uses the console from step 4.
+- `run` compares the line with each command and does the work: `uptime` uses the timer from step 8, `mem` uses the PMM from step 5, `clear` uses the console from step 3.
 - `reboot` asks the keyboard controller to reset the computer.
 - `shell_run` shows a `>` prompt, reads a line and runs it, forever.
 </What>
@@ -419,9 +419,9 @@ Unknown command: foo (type help)
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
-- **Keys do nothing**: check `keyboard_init` is called, `sti` ran before `shell_run`, and IRQ 1 is unmasked. Step 11's `key_pressed` handler must be gone, or the two would fight over IRQ 1.
+- **Keys do nothing**: check `keyboard_init` is called, `sti` ran before `shell_run`, and IRQ 1 is unmasked. Step 8's `key_pressed` handler must be gone, or the two would fight over IRQ 1.
 - **Every letter appears twice**: you are adding characters on key release too. Check the `if (released) return;` line.
-- **Some symbols are on the wrong keys, or `\` and `|` do nothing**: the tables are for a US keyboard. On a UK keyboard, `"` and `@` swap places, `#` and `~` are on the key by Enter, and `\` and `|` are on an extra key (scan code `0x56`) that the table does not have. [Step 28](/build/edit-the-command-line) adds a UK layout.
+- **Some symbols are on the wrong keys, or `\` and `|` do nothing**: the tables are for a US keyboard. On a UK keyboard, `"` and `@` swap places, `#` and `~` are on the key by Enter, and `\` and `|` are on an extra key (scan code `0x56`) that the table does not have. [Step 22](/build/edit-the-command-line) adds a UK layout.
 - **Shifted letters stay capital**: the Shift release (`0xAA` or `0xB6`) is not clearing `shift_held`.
 - **Backspace leaves letters on screen**: `console_putc` is missing the `'\b'` case.
 </Callout>
@@ -436,5 +436,5 @@ Unknown command: foo (type help)
 
 **Part 4 complete.** Your kernel boots, manages memory, keeps time and talks to you.
 
-**Next:** [Step 14: Find devices on the PCI bus](/build/find-devices-on-the-pci-bus).
+**Next:** [Step 10: Find devices on the PCI bus](/build/find-devices-on-the-pci-bus).
 </Summary>

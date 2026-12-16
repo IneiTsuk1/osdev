@@ -1,10 +1,10 @@
 ---
-title: "Step 26: Write files to ext2"
+title: "Step 20: Write files to ext2"
 description: Teach the ext2 driver to allocate blocks and inodes from the bitmaps, create files and directories, grow files through indirect blocks, and delete them again, then check the result with e2fsck.
 type: guide
 difficulty: advanced
 category: file-systems
-order: 26
+order: 20
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -371,7 +371,7 @@ bool vfs_remove(const char *path) {
 
 ## Teaching ext2 to write: src/ext2.c
 
-The driver grows by about 500 lines. Parts 3 and 4 from step 25 (inodes and directories) stay exactly as they are. The rest changes like this.
+The driver grows by about 500 lines. Parts 3 and 4 from step 19 (inodes and directories) stay exactly as they are. The rest changes like this.
 
 ### Parts 1 and 2: the read-only flag
 
@@ -1181,7 +1181,7 @@ const struct vfs_ops ext2_ops = {
 };
 ```
 
-<ExampleFile path="step-26/src/ext2.c" />
+<ExampleFile path="step-20/src/ext2.c" />
 
 <CodeInfo>
 <What>
@@ -1537,7 +1537,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-26/src/shell.c" />
+<ExampleFile path="step-20/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1618,5 +1618,5 @@ The `Makefile` makes a fresh `root.img` whenever something in `root/` or `user/`
 - Directory entries are split to make room and merged to free it, so `rec_len`s always fill the block.
 - Each change is several writes, so a crash can leave a mess; ext2 relies on `e2fsck` to repair it, and ext3's journal makes recovery fast.
 
-**Next:** [Step 27: Let programs use files](/build/let-programs-use-files) gives user programs `open`, `read`, `write` and `close`.
+**Next:** [Step 21: Let programs use files](/build/let-programs-use-files) gives user programs `open`, `read`, `write` and `close`.
 </Summary>

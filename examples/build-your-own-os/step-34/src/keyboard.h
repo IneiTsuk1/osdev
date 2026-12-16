@@ -14,6 +14,8 @@
 #define KEY_HOME   0x84
 #define KEY_END    0x85
 #define KEY_DELETE 0x86
+#define KEY_PAGE_UP   0x87
+#define KEY_PAGE_DOWN 0x88
 
 /* Ctrl + a letter gives the letter's control code, as on a real terminal:
    Ctrl+A is 1, Ctrl+C is 3, and so on. */

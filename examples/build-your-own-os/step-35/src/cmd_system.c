@@ -13,6 +13,7 @@
 #include "heap.h"
 #include "thread.h"
 #include "lock.h"
+#include "cpu.h"
 #include "user.h"
 #include "line.h"
 #include "path.h"
@@ -139,8 +140,8 @@ static void count_primes(void *arg) {
 
 static void cmd_spawn(int argc, char **argv) {
     (void)argc; (void)argv;
-    struct thread *t = thread_create("primes", count_primes, NULL);
-    if (t) kprintf("Started thread %d\n", t->id);
+    int id = thread_create("primes", count_primes, NULL);
+    if (id >= 0) kprintf("Started thread %d\n", id);
     else shell_error("Out of memory\n");
 }
 
@@ -273,6 +274,10 @@ static void run_program(int argc, char **argv, bool wait) {
     while (thread_exists(id)) {
         if (keyboard_interrupted() && thread_kill(id)) {
             kprintf_error("^C\n");
+            /* On another CPU it may still be running for a moment (until
+               its next interrupt), and it could still write exit_code:
+               wait until it is gone. */
+            while (thread_exists(id)) thread_sleep(10);
             exit_code = 130;                     /* what Unix shells report for Ctrl+C */
             while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
             break;
@@ -297,6 +302,11 @@ static void cmd_kill(int argc, char **argv) {
         return;
     }
     if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_cpus(int argc, char **argv) {
+    (void)argc; (void)argv;
+    cpu_list();
 }
 
 static void cmd_reboot(int argc, char **argv) {
@@ -324,6 +334,7 @@ const struct command system_commands[] = {
     { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
     { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
     { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "cpus",   "cpus",              "list the processors",                      NEEDS_NOTHING, cmd_cpus },
     { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };

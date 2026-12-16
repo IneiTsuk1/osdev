@@ -14,6 +14,11 @@
 #include "string.h"
 #include "irq.h"
 #include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "pci.h"
+#include "ata.h"
+#include "fat.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -150,13 +155,18 @@ void kmain(void) {
     timer_init(100);                        /* 100 ticks per second */
     __asm__ volatile ("sti");               /* let interrupts in */
     kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
 
-    /* Count the seconds. "\r" goes back to the start of the line, so
-       each number is drawn over the last one. */
-    for (uint64_t seconds = 1; ; seconds++) {
-        timer_sleep(1000);
-        kprintf("\rUptime: %lu seconds (%lu ticks)", seconds, timer_ticks());
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    bool have_disk = ata_init();
+    if (have_disk) {
+        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
     }
+    bool have_files = have_disk && fat_init();
+
+    shell_run(have_disk, have_files);
 
     halt();
 }

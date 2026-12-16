@@ -21,7 +21,7 @@ static bool ready = false;
 static bool cursor_wanted;          /* console_show_cursor(true) was called */
 static bool cursor_drawn;           /* the cursor's cell is inverted now    */
 
-/* Scrollback (step 41): every character on the screen is also kept as
+/* Scrollback (step 34): every character on the screen is also kept as
    text, in a ring of SCROLLBACK lines, so earlier output can be drawn
    again. Lines are numbered from the start; line n is kept in
    text[n % SCROLLBACK]. The screen shows lines top .. top + rows - 1. */

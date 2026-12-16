@@ -5,14 +5,62 @@
 #include "serial.h"
 #include "console.h"
 #include "lock.h"
+#include "heap.h"
+#include "string.h"
+#include "thread.h"
 
 /* One kprintf at a time, so lines from different threads do not mix. */
 static struct lock print_lock;
 
+/* Where a capturing thread's output goes, and which thread that is. */
+static struct captured *capture;
+static struct thread *capture_thread;
+static bool to_screen;              /* print this one to the screen anyway */
+
+/* Add a character to the capture, growing it when it is full. */
+static void capture_char(char c) {
+    if (capture->length + 2 > capture->capacity) {
+        size_t capacity = capture->capacity ? capture->capacity * 2 : 256;
+        char *bigger = kmalloc(capacity);
+        if (bigger == NULL) return;              /* out of memory: drop it */
+        if (capture->data) memcpy(bigger, capture->data, capture->length);
+        kfree(capture->data);
+        capture->data = bigger;
+        capture->capacity = capacity;
+    }
+    capture->data[capture->length++] = c;
+    capture->data[capture->length] = '\0';
+}
+
 /* Every character the kernel prints goes through here. */
 static void put_char(char c) {
+    if (capture && !to_screen && thread_current() == capture_thread) {
+        capture_char(c);
+        return;
+    }
     serial_putc(c);
     console_putc(c);
+}
+
+void print_capture_start(struct captured *into) {
+    capture_thread = thread_current();
+    capture = into;
+}
+
+void print_capture_stop(void) {
+    capture = NULL;
+}
+
+void kvprintf_screen(const char *format, va_list args) {
+    /* Only the capturing thread reads to_screen, so no lock is needed. */
+    bool was = to_screen;
+    to_screen = true;
+    kvprintf(format, args);
+    to_screen = was;
+}
+
+bool print_capturing(void) {
+    return capture && thread_current() == capture_thread;
 }
 
 static void put_string(const char *s) {
@@ -38,6 +86,11 @@ static void put_number(uint64_t value, int base, bool negative, int width, char 
 void kprintf(const char *format, ...) {
     va_list args;
     va_start(args, format);
+    kvprintf(format, args);
+    va_end(args);
+}
+
+void kvprintf(const char *format, va_list args) {
     lock_acquire(&print_lock);
 
     for (const char *p = format; *p != '\0'; p++) {
@@ -93,5 +146,4 @@ void kprintf(const char *format, ...) {
     }
 
     lock_release(&print_lock);
-    va_end(args);
 }

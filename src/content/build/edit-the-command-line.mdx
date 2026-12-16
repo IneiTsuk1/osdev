@@ -1,10 +1,10 @@
 ---
-title: "Step 28: Edit the command line"
+title: "Step 22: Edit the command line"
 description: Teach the keyboard driver arrow keys and Ctrl, then write a line editor with history, Tab completion and reverse search, and turn the shell into a table of commands.
 type: guide
 difficulty: intermediate
 category: better-terminal
-order: 28
+order: 22
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
@@ -41,7 +41,7 @@ This is the first **extra** part of the guide. The main parts gave you a kernel 
 | 30 | `cp`, `mv`, `rm -r`, `find`, `cat -n`, `head`, `tail`, `grep` and `less` |
 | 31 | Quotes, `&&`, `>` and `>>`, pipes with `\|`, wildcards, `file-{001..100}.txt`, `man` and `--help` |
 
-Each step starts from the code of the step before, so start this one from your step 27 code.
+Each step starts from the code of the step before, so start this one from your step 21 code.
 
 ## What a line editor does
 
@@ -583,7 +583,7 @@ bool thread_kill(int id) {
 <Why>
 - **Only user programs.** A kernel thread could be stopped while it holds the heap's lock or is halfway through writing to the disk, and that lock would never be released. A user program is never in that state while it is not running: the kernel code it calls runs with interrupts off, or holds a spinlock that keeps them off, and finishes before another thread can run.
 - **Never the running thread.** The shell is the one calling `thread_kill`, so the loop starts at `current->next`.
-- **Its pages are freed too.** Reaping a user thread frees its address space (step 23) and its open files (step 27), so nothing leaks.
+- **Its pages are freed too.** Reaping a user thread frees its address space (step 17) and its open files (step 21), so nothing leaks.
 </Why>
 </CodeInfo>
 
@@ -934,7 +934,7 @@ enum line_result line_read(const char *the_prompt, char *out, line_completer com
 }
 ```
 
-<ExampleFile path="step-28/src/line.c" />
+<ExampleFile path="step-22/src/line.c" />
 
 <CodeInfo>
 <What>
@@ -1193,7 +1193,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-28/src/shell.c" />
+<ExampleFile path="step-22/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1207,7 +1207,7 @@ void shell_run(bool have_disk, bool have_files) {
 <Why>
 - **Data instead of code.** `help`, Tab completion and the "Usage:" messages all come from the table, so they can never forget a command. Adding a command is one function and one line.
 - **`needs` is checked in one place.** Without a disk, `ls` says "No file system." whichever command you typed.
-- **`argc` and `argv`.** Every command used to cut up its own part of the line. Splitting once, up front, makes the commands shorter, and step 31 can change how the line is split without touching them.
+- **`argc` and `argv`.** Every command used to cut up its own part of the line. Splitting once, up front, makes the commands shorter, and step 25 can change how the line is split without touching them.
 - **Trailing spaces are trimmed.** Tab adds a space after a finished word, so `cat /readme.txt ` and `cat /readme.txt` would otherwise be two different history lines.
 </Why>
 </CodeInfo>
@@ -1476,7 +1476,7 @@ const struct command system_commands[] = {
 };
 ```
 
-<ExampleFile path="step-28/src/cmd_system.c" />
+<ExampleFile path="step-22/src/cmd_system.c" />
 
 And `cmd_files.c`:
 
@@ -1693,5 +1693,5 @@ Thread 2: I put my id in my_number, at address 0x0000000000402000
 - History is a ring buffer with ever-growing numbers; Tab completion asks the shell which words fit and adds the letters they share.
 - A table of commands lets `help`, Tab and error messages all come from one place.
 
-Next: [Step 29: Know where you are](/build/know-where-you-are) gives the shell a working directory, so you can `cd` around instead of typing full paths.
+Next: [Step 23: Know where you are](/build/know-where-you-are) gives the shell a working directory, so you can `cd` around instead of typing full paths.
 </Summary>

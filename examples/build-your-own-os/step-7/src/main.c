@@ -7,6 +7,11 @@
 #include "console.h"
 #include "gdt.h"
 #include "idt.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
+#include "heap.h"
+#include "string.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -35,12 +40,21 @@ static volatile struct limine_hhdm_request hhdm_request = {
     .revision = 0,
 };
 
+/* Ask where in physical memory Limine loaded the kernel. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_address_request kernel_address_request = {
+    .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
+    .revision = 0,
+};
+
 /* Markers so Limine can find all our requests quickly. */
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
 __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
+
+uint64_t hhdm_offset;
 
 /* ---- Helpers ------------------------------------------------------------ */
 
@@ -114,7 +128,37 @@ void kmain(void) {
         halt();
     }
     show_memory_map(memmap_request.response);
-    kprintf("HHDM starts at %p\n", (void *)hhdm_request.response->offset);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    /* Try it: allocate, free, and allocate again. */
+    char *greeting = kmalloc(32);
+    memcpy(greeting, "Hello from the heap!", 21);
+    kprintf("%s (at %p)\n", greeting, (void *)greeting);
+
+    void *small = kmalloc(100);
+    void *big = kmalloc(10000);          /* bigger than a page: the heap grows */
+    kprintf("small at %p, big at %p\n", small, big);
+    kfree(small);
+    void *again = kmalloc(64);           /* fits in the space small left behind */
+    kprintf("After kfree(small), kmalloc(64) returned %p\n", again);
+    kfree(again);
+    kfree(big);
+    kfree(greeting);
+    kprintf("Free memory: %lu KiB\n", pmm_free_frames() * 4);
 
     halt();
 }

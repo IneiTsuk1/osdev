@@ -38,5 +38,5 @@ struct elf_program_header {
 #define PF_W    2
 
 /* Check an ELF file and load its segments into the user half of the
-   address space. Sets *entry to the program's start. False if invalid. */
-bool elf_load(const uint8_t *file, size_t size, uint64_t *entry);
+   address space `space`. Sets *entry to the program's start. False if invalid. */
+bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry);

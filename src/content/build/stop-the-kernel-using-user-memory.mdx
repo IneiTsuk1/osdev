@@ -1,10 +1,10 @@
 ---
-title: "Step 46: Stop the kernel using user memory"
+title: "Step 39: Stop the kernel using user memory"
 description: "Start protecting the kernel from its own bugs. Turn on SMEP and SMAP, copy user memory only through copy_from_user and copy_to_user, and watch two deliberately buggy system calls get caught."
 type: guide
 difficulty: advanced
 category: security
-order: 46
+order: 39
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -76,7 +76,7 @@ Create `src/protect.h`:
 #include <stdbool.h>
 #include <stdint.h>
 
-/* SMEP and SMAP (step 46): two CPU features that stop the kernel from
+/* SMEP and SMAP (step 39): two CPU features that stop the kernel from
    using user memory by mistake.
    SMEP (Supervisor Mode Execution Prevention): the CPU refuses to run
    code from a user page while in ring 0.
@@ -180,7 +180,7 @@ void protect_status(void) {
 - **`detect`** checks that CPUID has leaf 7 at all, then reads leaf 7, subleaf 0: EBX bit 7 is SMEP and bit 20 is SMAP.
 - **`set_on_this_cpu`** sets or clears CR4 bits 20 and 21. CR4 is a per-CPU register, so every CPU must do this itself.
 - **`protect_init_cpu`** runs on the BSP at boot and on each AP as it starts. It clears AC first.
-- **`protect_set`** switches both on or off on every CPU, using `smp_call_others` from step 45. It is only for the demo: a real kernel never switches them off.
+- **`protect_set`** switches both on or off on every CPU, using `smp_call_others` from step 38. It is only for the demo: a real kernel never switches them off.
 - **`user_access_begin`** and **`user_access_end`** are `stac` and `clac`. Those instructions only exist on CPUs with SMAP, so on older CPUs they do nothing.
 </What>
 <Why>
@@ -252,7 +252,7 @@ static bool user_buffer_ok(uint64_t address, uint64_t length, bool writable) {
     return true;
 }
 
-/* The only ways the kernel touches user memory (step 46). Each checks the
+/* The only ways the kernel touches user memory (step 39). Each checks the
    pointer, then opens the SMAP window just for the copy. Anywhere else, a
    kernel bug that follows a user pointer faults at once. */
 static bool copy_from_user(void *to, uint64_t from, uint64_t length) {
@@ -478,7 +478,7 @@ static int64_t sys_args(uint64_t buffer, uint64_t size) {
     return length;
 }
 
-/* Two deliberately buggy system calls, for the exploit demo (step 46).
+/* Two deliberately buggy system calls, for the exploit demo (step 39).
    Real kernels get bugs like these by accident: a pointer the kernel
    trusts, that a program has made point into its own memory. */
 static int64_t sys_buggy_peek(uint64_t address) {
@@ -537,11 +537,11 @@ void syscall_dispatch(struct interrupt_frame *frame) {
 }
 ```
 
-<ExampleFile path="step-46/src/syscall.c" />
+<ExampleFile path="step-39/src/syscall.c" />
 
 <CodeInfo>
 <What>
-- **`copy_from_user`** and **`copy_to_user`** check the pointer with `user_buffer_ok` (step 21), open the SMAP window, copy, and close it.
+- **`copy_from_user`** and **`copy_to_user`** check the pointer with `user_buffer_ok` (step 15), open the SMAP window, copy, and close it.
 - **`copy_string_from_user`** opens the window for each byte it reads.
 - **`copy_in`** returns a `kmalloc` copy of a user buffer: `sys_write` and `sys_write_file` print or write that copy.
 - **`sys_read`** reads a file into a kernel buffer and copies it out. Keyboard and pipe input goes through a 512-byte buffer on the stack, because Ctrl+C can end the program inside `read_input`, and a `kmalloc` buffer would then never be freed. A read may return fewer bytes than asked; our `cat` already loops.
@@ -556,8 +556,8 @@ void syscall_dispatch(struct interrupt_frame *frame) {
 In `syscall.h`, after `SYS_GETENV`, add the two demo calls:
 
 ```c title="src/syscall.h"
-#define SYS_BUGGY_PEEK 11   /* demo only: a kernel bug that reads a pointer (step 46) */
-#define SYS_BUGGY_CALL 12   /* demo only: a kernel bug that calls a pointer (step 46) */
+#define SYS_BUGGY_PEEK 11   /* demo only: a kernel bug that reads a pointer (step 39) */
+#define SYS_BUGGY_CALL 12   /* demo only: a kernel bug that calls a pointer (step 39) */
 ```
 
 ## Catching the bug: src/idt.c
@@ -573,7 +573,7 @@ In `idt.c`, add these includes:
 
 ```c title="src/idt.c (in interrupt_dispatch)"
 void interrupt_dispatch(struct interrupt_frame *frame) {
-    /* Close the SMAP window (step 46). An interrupt does not clear the AC
+    /* Close the SMAP window (step 39). An interrupt does not clear the AC
        flag, and a user program can set AC itself before int 0x80: without
        this, SMAP would be off for its whole system call. The interrupted
        code gets its own AC back from the frame when iretq returns. */
@@ -583,7 +583,7 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
 And before the breakpoint case (`if (frame->vector == 3)`), add:
 
 ```c title="src/idt.c (in interrupt_dispatch)"
-    /* A page fault in the kernel on a user address (step 46): SMEP or SMAP
+    /* A page fault in the kernel on a user address (step 39): SMEP or SMAP
        caught a kernel bug, in a system call made by the program running now.
        End that program instead of the whole kernel, as Linux does with an
        "oops". Not if it holds a mutex: other threads would wait for it
@@ -621,7 +621,7 @@ And before the breakpoint case (`if (frame->vector == 3)`), add:
 In `main.c`, add `#include "protect.h"`, and after `kprintf("IDT loaded.\n");`:
 
 ```c title="src/main.c (in kmain)"
-    protect_init_cpu();                     /* SMEP and SMAP (step 46) */
+    protect_init_cpu();                     /* SMEP and SMAP (step 39) */
     kprintf("SMEP %s, SMAP %s.\n", smep_supported ? "on" : "not supported",
             smap_supported ? "on" : "not supported");
 ```
@@ -629,7 +629,7 @@ In `main.c`, add `#include "protect.h"`, and after `kprintf("IDT loaded.\n");`:
 In `cpu.c`, add `#include "protect.h"`, and in `ap_main`, after `idt_load();`:
 
 ```c title="src/cpu.c (in ap_main)"
-    protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 46) */
+    protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 39) */
 ```
 
 QEMU's default CPU model, `qemu64`, does not report SMEP or SMAP. Ask for them in the `Makefile`'s `QEMUFLAGS`:
@@ -645,7 +645,7 @@ Real CPUs have had SMEP since Intel's Ivy Bridge (2012) and SMAP since Broadwell
 Add `#include "protect.h"`, this command before `cmd_reboot`:
 
 ```c title="src/cmd_system.c"
-/* protect [on|off]: show SMEP and SMAP, or switch them on every CPU (step 46). */
+/* protect [on|off]: show SMEP and SMAP, or switch them on every CPU (step 39). */
 static void cmd_protect(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
         protect_set(strcmp(argv[1], "on") == 0);
@@ -668,14 +668,14 @@ And its row, after `tlbdemo`:
 In `user/syscall.h`, after `SYS_GETENV`:
 
 ```c title="user/syscall.h"
-#define SYS_BUGGY_PEEK 11              /* demo only (step 46) */
-#define SYS_BUGGY_CALL 12              /* demo only (step 46) */
+#define SYS_BUGGY_PEEK 11              /* demo only (step 39) */
+#define SYS_BUGGY_CALL 12              /* demo only (step 39) */
 ```
 
 Create `user/exploit.c`:
 
 ```c title="user/exploit.c"
-/* exploit: try two kernel bugs, to show what SMEP and SMAP stop (step 46).
+/* exploit: try two kernel bugs, to show what SMEP and SMAP stop (step 39).
    "exploit read" asks a buggy system call to read this program's memory.
    "exploit jump" asks a buggy system call to run this program's code. */
 #include "syscall.h"
@@ -788,4 +788,4 @@ With protection on, both bugs are caught at the first bad access, and only the p
 - These features do not fix bugs: they turn exploitable bugs into page faults.
 </Summary>
 
-**Next:** [Step 47: Put guard pages under kernel stacks](/build/put-guard-pages-under-kernel-stacks) catches a kernel stack overflow.
+**Next:** [Step 40: Guard kernel stacks](/build/guard-kernel-stacks) catches a kernel stack overflow.

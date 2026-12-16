@@ -92,7 +92,7 @@ export function Checkpoint({ title = 'Checkpoint', children }: { title?: string;
   )
 }
 
-/** Link to one file of a build step's example code in the GitHub repository. `path` is relative to examples/build-your-own-os, such as "step-23/src/shell.c". */
+/** Link to one file of a build step's example code in the GitHub repository. `path` is relative to examples/build-your-own-os, such as "step-17/src/shell.c". */
 export function ExampleFile({ path, children = 'See the whole file on GitHub' }: { path: string; children?: ReactNode }) {
   const href = `${site.repository}/blob/main/examples/build-your-own-os/${path}`
   return (

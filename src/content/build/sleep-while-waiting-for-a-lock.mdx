@@ -1,10 +1,10 @@
 ---
-title: "Step 43: Sleep while waiting for a lock"
+title: "Step 36: Sleep while waiting for a lock"
 description: "Add a mutex, a lock whose waiters sleep instead of spinning, and use it for the file system. Waiting threads free their CPU, interrupts stay on during disk reads, and the lock is handed to waiters in turn."
 type: guide
 difficulty: advanced
 category: smp
-order: 43
+order: 36
 estimatedTime: 60
 architecture: x86-64
 prerequisites:
@@ -30,7 +30,7 @@ sources:
 
 ## Spinning versus sleeping
 
-Since step 24, every file operation takes `fs_lock`, a **spinlock**. While one thread reads a file, a second thread that wants the file system spins: it burns its whole CPU checking the lock, with interrupts off. A disk read through ATA PIO takes milliseconds. That is millions of wasted instructions per wait, a CPU that cannot even take its timer interrupt, and a thread holding the lock that cannot be preempted either.
+Since step 18, every file operation takes `fs_lock`, a **spinlock**. While one thread reads a file, a second thread that wants the file system spins: it burns its whole CPU checking the lock, with interrupts off. A disk read through ATA PIO takes milliseconds. That is millions of wasted instructions per wait, a CPU that cannot even take its timer interrupt, and a thread holding the lock that cannot be preempted either.
 
 A **mutex** (from "mutual exclusion") is a lock for waits like that. Only one thread at a time can hold it, like a spinlock, but:
 
@@ -75,7 +75,7 @@ Create `src/mutex.h`:
 
 struct thread;
 
-/* A sleeping lock (step 43). Like a spinlock, only one thread at a time
+/* A sleeping lock (step 36). Like a spinlock, only one thread at a time
    can hold it. Unlike a spinlock, a thread that has to wait goes to sleep
    (blocks), so its CPU runs something else, and interrupts stay on while
    the mutex is held. Use it for things held a long time, such as a disk
@@ -121,7 +121,7 @@ void mutex_lock(struct mutex *m) {
         /* Join the back of the line of waiters, and sleep until
            mutex_unlock hands the mutex to us. The guard must be let go
            while we sleep: mutex_unlock needs it. If the wake-up comes
-           before we block, thread_block returns at once (step 41), and
+           before we block, thread_block returns at once (step 34), and
            the loop checks again. */
         m->waited++;
         me->wait_next = NULL;
@@ -167,7 +167,7 @@ void mutex_unlock(struct mutex *m) {
 - **`mutexes_held`** counts the mutexes each thread holds, so `kill` knows when it is safe to end it.
 </What>
 <Why>
-**Why a loop around `thread_block`?** `thread_block` can return early: if `mutex_unlock` on another CPU called `thread_unblock` between our `lock_release(&m->guard)` and our `thread_block`, the wake-up is remembered (step 41's `wakeup_pending`) and `thread_block` returns at once. It can also return for a wake-up meant for something else. So we always check the condition we were waiting for, `owner == me`, again.
+**Why a loop around `thread_block`?** `thread_block` can return early: if `mutex_unlock` on another CPU called `thread_unblock` between our `lock_release(&m->guard)` and our `thread_block`, the wake-up is remembered (step 34's `wakeup_pending`) and `thread_block` returns at once. It can also return for a wake-up meant for something else. So we always check the condition we were waiting for, `owner == me`, again.
 </Why>
 </CodeInfo>
 
@@ -176,15 +176,15 @@ void mutex_unlock(struct mutex *m) {
 In `struct thread`, after `kill_pending`, add:
 
 ```c title="src/thread.h (in struct thread)"
-    int mutexes_held;           /* sleeping locks it holds now (step 43) */
-    bool waiting_for_mutex;     /* asleep in mutex_lock (step 43) */
-    struct thread *wait_next;   /* the next waiter for the same mutex (step 43) */
+    int mutexes_held;           /* sleeping locks it holds now (step 36) */
+    bool waiting_for_mutex;     /* asleep in mutex_lock (step 36) */
+    struct thread *wait_next;   /* the next waiter for the same mutex (step 36) */
 ```
 
 `kill` must not end a thread that holds a mutex: nobody could ever unlock it again, and every thread that touches files would wait forever. A thread that is in a mutex's line of waiters must not vanish either, or the line would point at a freed thread. So `thread_kill` marks such a thread `kill_pending`, and it ends itself at an interrupt once it holds no mutex. In `thread.c`, the end of `thread_preempt` becomes:
 
 ```c title="src/thread.c (in thread_preempt)"
-    /* Killed while it could not stop (step 43): end it now, unless it
+    /* Killed while it could not stop (step 36): end it now, unless it
        holds a mutex, which nobody could ever unlock again. */
     if (c->current->kill_pending && c->current->mutexes_held == 0) thread_exit();
     if (c->need_switch) thread_yield();
@@ -199,11 +199,11 @@ bool thread_kill(int id) {
     bool killed = false;
     struct thread *t = first;
     do {
-        /* Only user programs, and not one inside a keyboard read (step 41). */
+        /* Only user programs, and not one inside a keyboard read (step 34). */
         if (t->id == id && t->address_space != 0 && !t->reading_keyboard) {
             struct run_queue *q = lock_home(t);
             if (t->state == THREAD_RUNNING || t->mutexes_held > 0 || t->waiting_for_mutex) {
-                /* Running on another CPU, holding a mutex (step 43), or in
+                /* Running on another CPU, holding a mutex (step 36), or in
                    a mutex's line of waiters: it cannot just vanish. It
                    ends itself at an interrupt once it holds no mutex. */
                 t->kill_pending = true;
@@ -249,7 +249,7 @@ static int mount_count;
 
 /* One file system operation at a time: the drivers keep shared buffers,
    and the shell and user programs can both use files. A disk read can
-   take milliseconds, so this is a mutex (step 43): threads that wait for
+   take milliseconds, so this is a mutex (step 36): threads that wait for
    it sleep, and interrupts stay on while it is held. */
 static struct mutex fs_lock;
 
@@ -539,13 +539,13 @@ void vfs_lock_stats(uint64_t *taken, uint64_t *waited) {
 }
 ```
 
-<ExampleFile path="step-43/src/vfs.c" />
+<ExampleFile path="step-36/src/vfs.c" />
 
 In `vfs.h`, add at the end:
 
 ```c title="src/vfs.h"
 /* How often the file system mutex was taken, and how often a thread had
-   to sleep waiting for it (step 43). */
+   to sleep waiting for it (step 36). */
 void vfs_lock_stats(uint64_t *taken, uint64_t *waited);
 ```
 
@@ -558,7 +558,7 @@ With a spinlock, nothing could interrupt a disk read. Now the timer can preempt 
 Add two commands before `cmd_reboot`:
 
 ```c title="src/cmd_system.c"
-/* The mutex demo (step 43): four threads read the same file from the
+/* The mutex demo (step 36): four threads read the same file from the
    disk over and over, so they keep wanting the file system at once. */
 #define READER_ROUNDS 100
 static void reader(void *arg) {
@@ -641,4 +641,4 @@ Almost every one of the 800 reads had to wait for the mutex, yet all four reader
 - A thread that holds a mutex, or waits for one, must not simply vanish when it is killed.
 </Summary>
 
-**Next:** [Step 44: Route interrupts with the I/O APIC](/build/route-interrupts-with-the-io-apic) lets devices interrupt any CPU.
+**Next:** [Step 37: Route interrupts with the I/O APIC](/build/route-interrupts-with-the-io-apic) lets devices interrupt any CPU.

@@ -12,8 +12,8 @@ prerequisites:
   - timers
 related:
   - timers
-  - count-time-with-a-timer
-  - schedule-threads-with-the-timer
+  - handle-interrupts-and-count-time
+  - create-and-schedule-kernel-threads
   - apic
 sources:
   - title: Intel 8254 Programmable Interval Timer datasheet (copy hosted by Stanford CS140)
@@ -24,7 +24,7 @@ sources:
     url: https://github.com/torvalds/linux/blob/master/include/linux/i8253.h
 ---
 
-The **PIT** has three 16-bit down-counters driven by a fixed clock of about **1.193182 MHz**. Channel 0 is wired to IRQ 0 and is the classic system timer; channel 2 drives the PC speaker. The [timers lesson](/learn/timers) compares the PIT with the APIC timer and HPET, and [build step 12](/build/count-time-with-a-timer) runs it at 100 Hz.
+The **PIT** has three 16-bit down-counters driven by a fixed clock of about **1.193182 MHz**. Channel 0 is wired to IRQ 0 and is the classic system timer; channel 2 drives the PC speaker. The [timers lesson](/learn/timers) compares the PIT with the APIC timer and HPET, and [build step 8](/build/handle-interrupts-and-count-time#count-time-with-a-timer) runs it at 100 Hz.
 
 ## Ports
 

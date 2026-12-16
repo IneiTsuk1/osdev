@@ -1,10 +1,10 @@
 ---
-title: "Step 35: Edit text on the screen"
+title: "Step 29: Edit text on the screen"
 description: "Write edit, a full-screen text editor with keys like nano: the text as an array of lines, a cursor that moves and scrolls, insert and delete, cut and paste lines, find, and save with a question before quitting. The screen is redrawn by comparing it with a copy of what is shown."
 type: guide
 difficulty: advanced
 category: bigger-tools
-order: 35
+order: 29
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -21,7 +21,7 @@ sources:
     url: https://www.finseth.com/craft/
 ---
 
-import editScreenshot from '../../assets/build/edit-step-35.png'
+import editScreenshot from '../../assets/build/edit-step-29.png'
 
 <LearningObjectives title="In this step you will">
 - Learn how a **full-screen** program differs from a line-by-line one: it decides what is on every row.
@@ -101,7 +101,7 @@ uint64_t console_rows(void);
 /* Show or hide a block cursor where the next character will go. */
 void console_show_cursor(bool show);
 
-/* For full-screen programs such as the editor (step 35). */
+/* For full-screen programs such as the editor (step 29). */
 
 /* Draw `c` in the cell at (column, row), with the colours swapped if
    `inverted`. Never moves the cursor or scrolls. */
@@ -790,7 +790,7 @@ const struct command edit_commands[] = {
 };
 ```
 
-<ExampleFile path="step-35/src/edit.c" />
+<ExampleFile path="step-29/src/edit.c" />
 
 <CodeInfo>
 <What>
@@ -806,7 +806,7 @@ const struct command edit_commands[] = {
 </What>
 <Why>
 - **Why keep `col` past the end of nothing?** After moving up from a long line to a short one, `clamp_column` puts the cursor at the end of the short line. Editors like `vim` remember the wanted column so moving down again returns to it; that is a nice exercise.
-- **Why does `edit` read keys with `keyboard_getchar` directly?** It needs every key, including arrows and Ctrl combinations, as soon as it is pressed. That is **raw** (non-canonical) mode on Unix, the opposite of the line-at-a-time reading in step 34.
+- **Why does `edit` read keys with `keyboard_getchar` directly?** It needs every key, including arrows and Ctrl combinations, as soon as it is pressed. That is **raw** (non-canonical) mode on Unix, the opposite of the line-at-a-time reading in step 28.
 - **Why a kernel command and not a user program?** A user program would need system calls for drawing cells and reading single keys. Starting in the kernel keeps this step about the editor itself. Moving it to ring 3 is a good exercise once you add those calls.
 </Why>
 </CodeInfo>
@@ -886,5 +886,5 @@ The first `edit notes.txt` started a new file: four lines typed, then Up, Up, En
 - Redrawing only the cells that changed keeps the screen fast, the same idea terminal libraries use.
 - Editors read keys one by one, as they are pressed (raw mode), while a shell reads whole lines.
 
-**Next:** [Step 36: Link files](/build/link-files) gives files more than one name, with symbolic and hard links.
+**Next:** [Step 30: Link files](/build/link-files) gives files more than one name, with symbolic and hard links.
 </Summary>

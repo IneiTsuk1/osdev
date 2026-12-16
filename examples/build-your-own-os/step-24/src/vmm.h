@@ -19,8 +19,9 @@ void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags);
 /* The physical address that `virt` is mapped to, or 0 if it is not mapped. */
 uint64_t vmm_translate(uint64_t virt);
 
-/* Is `virt` on a page that user mode may access? */
-bool vmm_is_user_page(uint64_t virt);
+/* Is `virt` on a page that user mode may access? With `writable`, the
+   page must also be one that user mode may write to. */
+bool vmm_is_user_page(uint64_t virt, bool writable);
 
 /* ---- Address spaces ----
    An address space is named by the physical address of its top-level

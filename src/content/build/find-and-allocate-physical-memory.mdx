@@ -1,0 +1,561 @@
+---
+title: "Step 5: Find and allocate physical memory"
+description: "Ask Limine which parts of physical memory are free, learn how the higher half direct map reaches them, and build a bitmap allocator that hands out 4 KiB frames."
+type: guide
+difficulty: intermediate
+category: memory
+order: 5
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - set-up-the-gdt-and-catch-exceptions
+  - memory-fundamentals
+related:
+  - physical-memory-manager
+  - booting-with-limine
+  - memory-fundamentals
+sources:
+  - title: Limine boot protocol – Memory Map and HHDM features
+    url: https://github.com/Limine-Bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+  - title: OSDev Wiki – Detecting Memory (x86)
+    url: https://wiki.osdev.org/Detecting_Memory_(x86)
+  - title: OSDev Wiki – Page Frame Allocation
+    url: https://wiki.osdev.org/Page_Frame_Allocation
+  - title: Limine boot protocol – Memory Map feature
+    url: https://github.com/Limine-Bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+---
+
+<LearningObjectives title="In this step you will">
+- Learn why a kernel cannot just use any memory address it likes.
+- Ask Limine for the memory map and the higher half direct map (HHDM).
+- Print every region of physical memory and add up how much RAM you can use.
+- Split physical memory into 4 KiB **frames**, the unit every memory manager works in.
+- Keep a bitmap with one bit per frame: used or free.
+- Write `pmm_alloc` and `pmm_free`, and test them.
+</LearningObjectives>
+
+## Why do we need a memory map?
+
+So far every variable in your kernel lives inside the kernel file, which Limine loaded for you. To do more, such as keep a list of running programs or a buffer of key presses, the kernel needs to *hand out* memory while it runs. Before it can, it must know which memory exists and which is free.
+
+Physical memory is not one tidy block. Some addresses are RAM you can use. Some hold the firmware, ACPI tables or the framebuffer. Some are holes with nothing behind them at all. Writing to the wrong place can corrupt the firmware's data or the screen, or simply fault. The firmware knows the layout, Limine collects it, and hands it to you as the **memory map**: a list of regions, each with a start address, a length and a type.
+
+<LearnMore slugs={['memory-fundamentals', 'physical-memory-manager']} />
+
+## Two new requests
+
+Add these two requests to `src/main.c`, after the framebuffer request:
+
+```c title="src/main.c (new requests)"
+/* Ask for the memory map: which physical memory is free to use. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Ask where the higher half direct map (HHDM) starts. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0,
+};
+```
+
+<CodeInfo>
+<What>
+The first request asks Limine for the memory map. The second asks for the **HHDM offset**: a number that lets you reach any physical address from your kernel.
+</What>
+<Why>
+Your kernel runs with paging switched on, so every address it uses is a *virtual* address that the CPU translates. To touch a particular *physical* address, for example a free page from the memory map, you need a virtual address that leads to it. Limine maps all of the RAM a second time, starting at a high virtual address: physical address `p` can be reached at `p + offset`. That second mapping is the **higher half direct map**. Step 5 uses it on every allocation.
+</Why>
+</CodeInfo>
+
+## The whole file: src/main.c
+
+Here is the complete `main.c` for this step. Compared with step 4, it removes the exception tests and the GDT check, adds the two requests above, and adds `memmap_type_name` and `show_memory_map`.
+
+```c title="src/main.c"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "limine.h"
+#include "print.h"
+#include "serial.h"
+#include "console.h"
+#include "gdt.h"
+#include "idt.h"
+
+/* ---- Requests to the bootloader ---------------------------------------- */
+
+/* Which version of the Limine protocol we speak. */
+__attribute__((used, section(".limine_requests")))
+static volatile uint64_t limine_base_revision[] = LIMINE_BASE_REVISION(6);
+
+/* Ask Limine for a framebuffer: memory we can draw pixels into. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Ask for the memory map: which physical memory is free to use. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Ask where the higher half direct map (HHDM) starts. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Markers so Limine can find all our requests quickly. */
+__attribute__((used, section(".limine_requests_start")))
+static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
+
+__attribute__((used, section(".limine_requests_end")))
+static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
+
+/* ---- Helpers ------------------------------------------------------------ */
+
+/* Stop the CPU forever. "hlt" sleeps until an interrupt; the loop sends it
+   back to sleep if one ever arrives. */
+static void halt(void) {
+    for (;;) {
+        __asm__ volatile ("hlt");
+    }
+}
+
+/* A readable name for each kind of memory map entry. */
+static const char *memmap_type_name(uint64_t type) {
+    switch (type) {
+    case LIMINE_MEMMAP_USABLE:                 return "Usable";
+    case LIMINE_MEMMAP_RESERVED:               return "Reserved";
+    case LIMINE_MEMMAP_ACPI_RECLAIMABLE:       return "ACPI reclaimable";
+    case LIMINE_MEMMAP_ACPI_NVS:               return "ACPI NVS";
+    case LIMINE_MEMMAP_BAD_MEMORY:             return "Bad memory";
+    case LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE: return "Bootloader reclaimable";
+    case LIMINE_MEMMAP_EXECUTABLE_AND_MODULES: return "Kernel and modules";
+    case LIMINE_MEMMAP_FRAMEBUFFER:            return "Framebuffer";
+    case LIMINE_MEMMAP_RESERVED_MAPPED:        return "Reserved (mapped)";
+    default:                                   return "Other";
+    }
+}
+
+static void show_memory_map(struct limine_memmap_response *memmap) {
+    uint64_t usable = 0;
+    kprintf("\nMemory map (%lu entries):\n", memmap->entry_count);
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        kprintf("  %016lx - %016lx  %8lu KiB  %s\n",
+                e->base, e->base + e->length, e->length / 1024, memmap_type_name(e->type));
+        if (e->type == LIMINE_MEMMAP_USABLE) usable += e->length;
+    }
+    kprintf("Usable RAM: %lu MiB\n\n", usable / (1024 * 1024));
+}
+
+/* ---- Entry point -------------------------------------------------------- */
+
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    kprintf("HHDM starts at %p\n", (void *)hhdm_request.response->offset);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+- `memmap_type_name` turns each entry's type number into words.
+- `show_memory_map` prints one line per region: its first and last address, its size in KiB and its type. It adds up the **Usable** regions to show how much RAM is free.
+- `kmain` checks that both responses arrived, prints the map, then prints where the HHDM starts.
+</What>
+<Why>
+The types you will see, and what the kernel may do with each:
+
+- **Usable**: free RAM. Yours to use.
+- **Bootloader reclaimable**: memory Limine is still using for things you rely on right now, such as your stack, the page tables and these very responses. It becomes free later, once you no longer need them; for now, leave it alone.
+- **Kernel and modules**: your kernel file. Never hand it out.
+- **Framebuffer**: the screen.
+- **ACPI reclaimable** and **ACPI NVS**: tables from the firmware that describe the hardware. Read them before reusing the reclaimable ones; never touch NVS.
+- **Reserved (mapped)**: reserved, but Limine maps it anyway because the firmware may still use it, for example UEFI runtime services.
+- **Reserved** and **Bad memory**: not yours, ever.
+
+Limine guarantees that the entries are sorted by address, and that usable and bootloader-reclaimable regions are 4 KiB aligned and never overlap any other entry, which keeps the code simple.
+</Why>
+</CodeInfo>
+
+<LearnMore slugs={['booting-with-limine', 'virtual-memory-manager']} />
+
+## Build and run so far
+
+```bash
+make run
+```
+
+<Checkpoint>
+You should see a list like this (the exact regions depend on your machine and on QEMU's memory size, set by `-m 256M` in the Makefile):
+
+```text
+Memory map (20 entries):
+  0000000000001000 - 000000000007a000       484 KiB  Bootloader reclaimable
+  000000000007a000 - 000000000009f000       148 KiB  Usable
+  000000000009fc00 - 00000000000a0000         1 KiB  Reserved
+  00000000000f0000 - 00000000000f5000        20 KiB  Reserved
+  00000000000f5000 - 00000000000f6000         4 KiB  Reserved (mapped)
+  00000000000f6000 - 0000000000100000        40 KiB  Reserved
+  0000000000100000 - 000000000ff36000    260312 KiB  Usable
+  000000000ff36000 - 000000000ff3a000        16 KiB  Bootloader reclaimable
+  000000000ff3a000 - 000000000ff44000        40 KiB  Kernel and modules
+  000000000ff44000 - 000000000ff50000        48 KiB  Bootloader reclaimable
+  000000000ff50000 - 000000000ff6a000       104 KiB  Usable
+  000000000ff6a000 - 000000000ffdf000       468 KiB  Bootloader reclaimable
+  000000000ffdf000 - 000000000ffe0000         4 KiB  Reserved
+  000000000ffe0000 - 000000000ffe3000        12 KiB  Reserved (mapped)
+  000000000ffe3000 - 0000000010000000       116 KiB  Reserved
+  00000000b0000000 - 00000000c0000000    262144 KiB  Reserved
+  00000000fd000000 - 00000000fd3e8000      4000 KiB  Framebuffer
+  00000000fed1c000 - 00000000fed20000        16 KiB  Reserved
+  00000000fffc0000 - 0000000100000000       256 KiB  Reserved
+  000000fd00000000 - 0000010000000000  12582912 KiB  Reserved
+Usable RAM: 254 MiB
+
+HHDM starts at 0xffff800000000000
+```
+
+Notice your kernel in the list ("Kernel and modules"), and how close the usable total is to the 256 MiB you gave QEMU.
+</Checkpoint>
+
+**Try it:** change `-m 256M` in the Makefile to `-m 1G` and run again. The big usable region grows, and a second one may appear above 4 GiB.
+
+## Allocate physical frames
+
+Now that you know where the free memory is, build a physical memory manager that tracks every 4 KiB frame of RAM in a bitmap, so the kernel can take memory and give it back.
+
+## Frames and the bitmap
+
+The CPU's paging hardware works in **pages** of 4 KiB, so the kernel manages physical memory in the same size. A 4 KiB piece of physical RAM is called a **frame**. Frame 0 is the bytes `0x0000` to `0x0FFF`, frame 1 is `0x1000` to `0x1FFF`, and so on: the frame number is just the address divided by 4096.
+
+The **physical memory manager** (PMM) answers two requests: "give me a free frame" and "I've finished with this frame". The simplest way to remember which frames are free is a **bitmap**: a long row of bits, one per frame, where 1 means used and 0 means free. One byte covers 8 frames (32 KiB), so 256 MiB of RAM needs only an 8 KiB bitmap.
+
+<Diagram
+  caption="Each bit in the bitmap stands for one 4 KiB frame of RAM."
+  chart={`flowchart LR
+  subgraph B["Bitmap byte 0"]
+    b0["bit 0: 1"] --- b1["bit 1: 1"] --- b2["bit 2: 0"] --- b3["bit 3: 0"]
+  end
+  b0 -.-> f0["frame 0<br/>0x0000"]
+  b1 -.-> f1["frame 1<br/>0x1000"]
+  b2 -.-> f2["frame 2<br/>0x2000 (free)"]
+  b3 -.-> f3["frame 3<br/>0x3000 (free)"]`}
+/>
+
+<LearnMore slugs={['physical-memory-manager', 'memory-fundamentals']} />
+
+## Helpers: src/memory.h
+
+```c title="src/memory.h"
+#pragma once
+#include <stdint.h>
+
+#define PAGE_SIZE 4096
+
+/* Where the higher half direct map starts: physical address p can be
+   reached at virtual address p + hhdm_offset. Set once in kmain. */
+extern uint64_t hhdm_offset;
+
+static inline void *phys_to_virt(uint64_t phys) {
+    return (void *)(phys + hhdm_offset);
+}
+
+/* Round down / up to a whole number of pages. */
+static inline uint64_t align_down(uint64_t value) { return value & ~(uint64_t)(PAGE_SIZE - 1); }
+static inline uint64_t align_up(uint64_t value)   { return align_down(value + PAGE_SIZE - 1); }
+```
+
+<CodeInfo>
+<What>
+Things every memory file needs: the page size, the HHDM offset from the first half of this step (now stored in a global variable), `phys_to_virt` to turn a physical address into one the kernel can use, and two helpers to round addresses to page boundaries.
+</What>
+<Why>
+`extern` declares `hhdm_offset` here, but it is *defined* (given storage) in exactly one `.c` file, `main.c`, the same rule as for the font in step 3. Rounding with `& ~(PAGE_SIZE - 1)` works because 4096 is a power of two: clearing the low 12 bits rounds down to a multiple of 4096.
+</Why>
+</CodeInfo>
+
+## The allocator: src/pmm.h and src/pmm.c
+
+```c title="src/pmm.h"
+#pragma once
+#include <stdint.h>
+#include "limine.h"
+
+void pmm_init(struct limine_memmap_response *memmap);
+
+/* Returns the physical address of a free 4 KiB frame, or 0 if memory is full. */
+uint64_t pmm_alloc(void);
+
+/* Gives a frame back. */
+void pmm_free(uint64_t phys);
+
+uint64_t pmm_free_frames(void);
+```
+
+```c title="src/pmm.c"
+#include <stdbool.h>
+#include "pmm.h"
+#include "memory.h"
+#include "string.h"
+#include "print.h"
+
+/* One bit per 4 KiB frame of physical memory: 1 = in use, 0 = free. */
+static uint8_t *bitmap;
+static uint64_t total_frames;   /* how many frames the bitmap describes */
+static uint64_t free_frames;    /* how many of them are free right now  */
+static uint64_t next_hint;      /* where to start looking for a free one */
+
+static void set_used(uint64_t frame) { bitmap[frame / 8] |= (uint8_t)(1 << (frame % 8)); }
+static void set_free(uint64_t frame) { bitmap[frame / 8] &= (uint8_t)~(1 << (frame % 8)); }
+static bool is_used(uint64_t frame)  { return bitmap[frame / 8] & (1 << (frame % 8)); }
+
+void pmm_init(struct limine_memmap_response *memmap) {
+    /* 1. Find the highest address of usable RAM: that decides the bitmap's size. */
+    uint64_t highest = 0;
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        if (e->type == LIMINE_MEMMAP_USABLE && e->base + e->length > highest) {
+            highest = e->base + e->length;
+        }
+    }
+    total_frames = highest / PAGE_SIZE;
+    uint64_t bitmap_bytes = (total_frames + 7) / 8;
+
+    /* 2. Find a usable region big enough to hold the bitmap itself. */
+    uint64_t bitmap_phys = 0;
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        if (e->type == LIMINE_MEMMAP_USABLE && e->length >= bitmap_bytes) {
+            bitmap_phys = e->base;
+            break;
+        }
+    }
+    if (bitmap_phys == 0) {
+        kprintf("PMM: no room for the bitmap!\n");
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
+    bitmap = phys_to_virt(bitmap_phys);
+
+    /* 3. Start with every frame marked used... */
+    memset(bitmap, 0xFF, bitmap_bytes);
+
+    /* 4. ...then mark the frames in usable regions free. */
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        if (e->type != LIMINE_MEMMAP_USABLE) continue;
+        for (uint64_t addr = e->base; addr < e->base + e->length; addr += PAGE_SIZE) {
+            set_free(addr / PAGE_SIZE);
+            free_frames++;
+        }
+    }
+
+    /* 5. The bitmap is stored in usable RAM too: protect its own frames. */
+    for (uint64_t addr = bitmap_phys; addr < bitmap_phys + bitmap_bytes; addr += PAGE_SIZE) {
+        set_used(addr / PAGE_SIZE);
+        free_frames--;
+    }
+
+    /* 6. Never hand out frame 0, so that 0 can mean "no memory". */
+    if (!is_used(0)) {
+        set_used(0);
+        free_frames--;
+    }
+
+    kprintf("PMM: %lu frames free (%lu MiB), bitmap is %lu bytes\n",
+            free_frames, free_frames * PAGE_SIZE / (1024 * 1024), bitmap_bytes);
+}
+
+uint64_t pmm_alloc(void) {
+    for (uint64_t n = 0; n < total_frames; n++) {
+        uint64_t frame = (next_hint + n) % total_frames;
+        if (!is_used(frame)) {
+            set_used(frame);
+            free_frames--;
+            next_hint = frame + 1;
+            return frame * PAGE_SIZE;
+        }
+    }
+    return 0;   /* out of memory */
+}
+
+void pmm_free(uint64_t phys) {
+    uint64_t frame = phys / PAGE_SIZE;
+    if (phys == 0 || frame >= total_frames || !is_used(frame)) {
+        kprintf("PMM: bad free of %p\n", (void *)phys);
+        return;
+    }
+    set_free(frame);
+    free_frames++;
+    if (frame < next_hint) next_hint = frame;
+}
+
+uint64_t pmm_free_frames(void) {
+    return free_frames;
+}
+```
+
+<CodeInfo>
+<What>
+`pmm_init` builds the bitmap in six steps, each commented in the code:
+
+1. Find the end of the highest usable region. That is how many frames the bitmap must describe.
+2. Find a usable region big enough to hold the bitmap, and put it there.
+3. Mark *everything* used.
+4. Mark the frames inside usable regions free.
+5. Mark the bitmap's own frames used again, so it never hands itself out.
+6. Mark frame 0 used, so that `0` can safely mean "out of memory".
+
+`pmm_alloc` searches for a 0 bit, sets it to 1 and returns that frame's address. `pmm_free` sets the bit back to 0.
+</What>
+<Why>
+- **Used by default.** Starting with every bit set and freeing only what the memory map says is usable means a mistake can only ever *waste* memory, never hand out memory that belongs to the firmware or the screen.
+- **Where does the bitmap live?** There is no allocator yet to ask for memory, so the bitmap borrows the start of a usable region and marks those frames used. It is reached through the HHDM with `phys_to_virt`.
+- **The hint.** `next_hint` remembers where the last free frame was found, so the next search starts there instead of at frame 0. `% total_frames` wraps the search round to the beginning.
+- **Checks in `pmm_free`.** Freeing a frame twice, or one that was never allocated, is a classic bug. Printing a warning instead of silently corrupting the bitmap makes it easy to find.
+- **Only Usable memory.** Bootloader-reclaimable memory still holds the stack and Limine's data, which the kernel is using. A later improvement is to free it once you have copied what you need.
+</Why>
+</CodeInfo>
+
+## Use it: src/main.c
+
+Add `#include "memory.h"` and `#include "pmm.h"`, define the global `uint64_t hhdm_offset;` above `halt()`, and change the end of `kmain`. Here is the new `kmain`:
+
+```c title="src/main.c (kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("kmain is at %p\n", (void *)kmain);
+
+    if (framebuffer_request.response == NULL ||
+        framebuffer_request.response->framebuffer_count < 1) {
+        halt();
+    }
+
+    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];
+    console_init(fb);
+
+    kprintf("Welcome to My OS!\n\n");
+    kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
+    kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    kprintf("GDT loaded.\n");
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
+
+    pmm_init(memmap_request.response);
+
+    /* Try it: take three frames, give one back, and take one again. */
+    uint64_t a = pmm_alloc(), b = pmm_alloc(), c = pmm_alloc();
+    kprintf("Allocated frames %p, %p, %p\n", (void *)a, (void *)b, (void *)c);
+    pmm_free(b);
+    uint64_t d = pmm_alloc();
+    kprintf("Freed %p, then allocated %p\n", (void *)b, (void *)d);
+
+    /* A frame is real memory: write to it through the HHDM and read it back. */
+    uint64_t *test = phys_to_virt(a);
+    *test = 0x1234567890ABCDEF;
+    kprintf("Frame %p holds %lx\n", (void *)a, *test);
+
+    halt();
+}
+```
+
+<CodeInfo>
+<What>
+`kmain` saves the HHDM offset into the global, sets up the PMM, then tests it: allocate three frames, free the middle one, allocate again, and write a number into a frame through the HHDM and read it back.
+</What>
+<Why>
+Freeing the middle frame and allocating again should return *the same frame*, because `pmm_free` moves the hint back. Seeing that proves both functions and the hint work. Writing through `phys_to_virt` proves the frame is real memory you can use.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+<Checkpoint>
+After the memory map, you should see:
+
+```text
+PMM: 65137 frames free (254 MiB), bitmap is 8174 bytes
+Allocated frames 0x000000000007c000, 0x000000000007d000, 0x000000000007e000
+Freed 0x000000000007d000, then allocated 0x000000000007d000
+Frame 0x000000000007c000 holds 1234567890abcdef
+```
+
+The addresses may differ, but the freed frame and the newly allocated one must match.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Page fault in `pmm_init`**: `hhdm_offset` was not set before `pmm_init` ran, so `phys_to_virt` returned a raw physical address.
+- **"multiple definition of hhdm_offset"**: it is defined (without `extern`) in a header. Only `main.c` should define it.
+- **The freed frame is not reused**: check that `pmm_free` lowers `next_hint`.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Physical memory is a patchwork of RAM, firmware areas, devices and holes; the memory map says which is which.
+- Only **Usable** memory is free now. **Bootloader reclaimable** memory becomes free once you stop needing what Limine left there.
+- The HHDM lets the kernel reach physical address `p` at virtual address `p + offset`.
+- Physical memory is managed in 4 KiB frames; the frame number is the address divided by 4096.
+- A bitmap with one bit per frame is small and simple: 8 KiB covers 256 MiB.
+- Mark everything used first, then free only what is known to be usable.
+- The HHDM is how the kernel reads and writes a frame it has allocated.
+
+**Next:** [Step 6: Build your page tables](/build/build-your-page-tables).
+</Summary>

@@ -8,6 +8,11 @@
 #include "cpu.h"
 #include "lapic.h"
 #include "smpcall.h"
+#include "protect.h"
+#include "user.h"
+#include "kstack.h"
+#include "edu.h"
+#include "msix.h"
 
 /* One IDT entry: where a handler is and how to call it. 16 bytes. */
 struct __attribute__((packed)) idt_entry {
@@ -34,7 +39,9 @@ static struct idt_entry idt[256];
 /* The 48 stub addresses from interrupts.asm. */
 extern uint64_t interrupt_stubs[48];
 extern char stub_128[];          /* the system call entry */
-extern char stub_48[], stub_49[], stub_50[], stub_255[];   /* from the local APIC */
+extern char stub_48[], stub_49[], stub_50[], stub_51[], stub_255[];   /* from the local APIC */
+extern char stub_52[], stub_53[], stub_54[], stub_55[];                 /* MSI-X (step 42) */
+extern char nmi_entry[];          /* NMIs, with a paranoid entry (step 45, nmi.asm) */
 
 static const char *exception_names[32] = {
     "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
@@ -66,9 +73,17 @@ void idt_init(void) {
         uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
         idt_set(vector, interrupt_stubs[vector], ist, INTERRUPT_GATE);
     }
+    /* NMIs (vector 2) get their own entry and their own stack, IST 2:
+       one can arrive while the kernel stack is not set up yet (step 45). */
+    idt_set(2, (uint64_t)nmi_entry, 2, INTERRUPT_GATE);
     idt_set(LAPIC_TIMER_VECTOR, (uint64_t)stub_48, 0, INTERRUPT_GATE);
     idt_set(IPI_VECTOR, (uint64_t)stub_49, 0, INTERRUPT_GATE);
     idt_set(CALL_VECTOR, (uint64_t)stub_50, 0, INTERRUPT_GATE);
+    idt_set(MSI_VECTOR, (uint64_t)stub_51, 0, INTERRUPT_GATE);
+    char *msix_stubs[MSIX_QUEUES] = { stub_52, stub_53, stub_54, stub_55 };
+    for (int q = 0; q < MSIX_QUEUES; q++) {
+        idt_set(MSIX_VECTOR_FIRST + q, (uint64_t)msix_stubs[q], 0, INTERRUPT_GATE);
+    }
     idt_set(SPURIOUS_VECTOR, (uint64_t)stub_255, 0, INTERRUPT_GATE);
     idt_set(0x80, (uint64_t)stub_128, 0, SYSCALL_GATE);   /* system calls */
     idt_load();
@@ -88,6 +103,11 @@ static void halt_forever(void) {
 
 /* Called by common_stub in interrupts.asm for every interrupt. */
 void interrupt_dispatch(struct interrupt_frame *frame) {
+    /* Close the SMAP window (step 39). An interrupt does not clear the AC
+       flag, and a user program can set AC itself before int 0x80: without
+       this, SMAP would be off for its whole system call. The interrupted
+       code gets its own AC back from the frame when iretq returns. */
+    user_access_end();
     cpu_current()->interrupts++;    /* only this CPU writes its own counter */
     /* Vectors 32-47 are hardware interrupts, not errors. */
     if (frame->vector >= 32 && frame->vector < 48) {
@@ -96,7 +116,7 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
         return;
     }
 
-    /* The local APIC's own interrupts (step 40). A spurious interrupt must
+    /* The local APIC's own interrupts (step 33). A spurious interrupt must
        NOT get an EOI: the APIC did not count it as in service. */
     if (frame->vector == LAPIC_TIMER_VECTOR) {
         lapic_timer_tick();
@@ -108,8 +128,20 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
         thread_preempt();       /* run the thread we were woken for */
         return;
     }
+    if (frame->vector == MSI_VECTOR) {
+        edu_interrupt();        /* a device's MSI (step 42) */
+        lapic_eoi();            /* an MSI is ended at the local APIC too */
+        thread_preempt();
+        return;
+    }
+    if (frame->vector >= MSIX_VECTOR_FIRST && frame->vector < MSIX_VECTOR_FIRST + MSIX_QUEUES) {
+        msix_interrupt(frame->vector - MSIX_VECTOR_FIRST);  /* step 42 */
+        lapic_eoi();
+        thread_preempt();
+        return;
+    }
     if (frame->vector == CALL_VECTOR) {
-        smp_call_poll();        /* run what the other CPU asked for (step 45) */
+        smp_call_poll();        /* run what the other CPU asked for (step 38) */
         lapic_eoi();
         return;
     }
@@ -136,6 +168,46 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
         }
         kprintf_error("[user] ending the thread.\n");
         thread_exit();
+    }
+
+    /* A page fault in the kernel on a user address (step 39): SMEP or SMAP
+       caught a kernel bug, in a system call made by the program running now.
+       End that program instead of the whole kernel, as Linux does with an
+       "oops". Not if it holds a mutex: other threads would wait for it
+       forever. (Linux cannot be sure either, so after an oops it marks
+       itself "tainted": something may be left half done.) */
+    if (frame->vector == 14) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        struct thread *t = thread_current();
+        if (cr2 < USER_SPACE_END && t->address_space != 0 && t->mutexes_held == 0) {
+            const char *what =
+                (frame->error_code & 0x10) ? "SMEP stopped the kernel running user code" :
+                (frame->error_code & 0x01) ? "SMAP stopped the kernel touching user memory" :
+                                             "the kernel touched an unmapped user address";
+            kprintf_error("\n[kernel] thread %d: %s at %p\n", t->id, what, (void *)cr2);
+            kprintf_error("[kernel] the bug is at %p; ending the thread.\n", (void *)frame->rip);
+            thread_exit();
+        }
+    }
+
+    /* A double fault on a guard page (step 40): a kernel thread ran off the
+       bottom of its stack. Touching the guard page caused a page fault, but
+       the CPU could not push the page fault's frame onto the full stack, so
+       it gave up and raised a double fault instead, which runs on its own
+       known-good stack (IST 1). CR2 still holds the guard page address.
+       Linux stops the whole machine here; we end the thread, so that the
+       demo can carry on. */
+    if (frame->vector == 8) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        struct thread *t = thread_current();
+        if (kstack_is_guard(cr2) && t->stack != NULL && t->mutexes_held == 0) {
+            kprintf_error("\n[kernel] thread %d (%s): kernel stack overflow, it touched the guard page at %p\n",
+                          t->id, t->name, (void *)cr2);
+            kprintf_error("[kernel] ending the thread.\n");
+            thread_exit();
+        }
     }
 
     /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */

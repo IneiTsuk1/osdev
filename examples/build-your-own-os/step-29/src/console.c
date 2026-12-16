@@ -32,17 +32,21 @@ static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t c
     }
 }
 
-/* Draw character c in the text cell at (cx, cy). */
-static void draw_char(char c, uint64_t cx, uint64_t cy) {
+/* Draw character c in the text cell at (cx, cy), in the given colours. */
+static void draw_char_in(char c, uint64_t cx, uint64_t cy, uint32_t fg, uint32_t bg) {
     const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)c & 0x7F];
     for (int gy = 0; gy < 8; gy++) {
         for (int gx = 0; gx < 8; gx++) {
             /* Bit 0 of each byte is the leftmost pixel of that row. */
             bool on = (glyph[gy] >> gx) & 1;
             fill_rect(cx * CHAR_W + gx * SCALE, cy * CHAR_H + gy * SCALE,
-                      SCALE, SCALE, on ? FOREGROUND : BACKGROUND);
+                      SCALE, SCALE, on ? fg : bg);
         }
     }
+}
+
+static void draw_char(char c, uint64_t cx, uint64_t cy) {
+    draw_char_in(c, cx, cy, FOREGROUND, BACKGROUND);
 }
 
 /* Swap the two colours in the cell at (cx, cy). Doing it twice puts the
@@ -97,11 +101,32 @@ uint64_t console_columns(void) {
     return ready ? columns : 80;
 }
 
+uint64_t console_rows(void) {
+    return ready ? rows : 25;
+}
+
 void console_show_cursor(bool show) {
     if (!ready) return;
     cursor_wanted = show;
     if (show) draw_cursor();
     else hide_cursor();
+}
+
+void console_draw_at(uint64_t column, uint64_t row, char c, bool inverted) {
+    if (!ready || column >= columns || row >= rows) return;
+    bool on_cursor = cursor_drawn && column == cursor_x && row == cursor_y;
+    if (on_cursor) hide_cursor();
+    draw_char_in(c, column, row, inverted ? BACKGROUND : FOREGROUND,
+                 inverted ? FOREGROUND : BACKGROUND);
+    if (on_cursor) draw_cursor();
+}
+
+void console_move_cursor(uint64_t column, uint64_t row) {
+    if (!ready || column >= columns || row >= rows) return;
+    hide_cursor();
+    cursor_x = column;
+    cursor_y = row;
+    draw_cursor();
 }
 
 void console_init(struct limine_framebuffer *fb) {

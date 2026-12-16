@@ -10,4 +10,8 @@ struct interrupt_frame {
     uint64_t rip, cs, rflags, rsp, ss;    /* pushed by the CPU itself   */
 };
 
+/* Fill in the IDT and load it on this CPU. */
 void idt_init(void);
+
+/* Load the IDT that idt_init made, on another CPU (step 32). */
+void idt_load(void);

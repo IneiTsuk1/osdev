@@ -4,7 +4,9 @@
 /* Interrupt vectors that come from the local APIC, not the PIC. */
 #define LAPIC_TIMER_VECTOR 48     /* each CPU's own timer                    */
 #define IPI_VECTOR         49     /* "a message from another CPU"            */
-#define CALL_VECTOR        50     /* "run this function for me" (step 45)    */
+#define CALL_VECTOR        50     /* "run this function for me" (step 38)    */
+#define MSI_VECTOR         51     /* the edu card's MSI (step 42)            */
+#define MSIX_VECTOR_FIRST  52     /* 52-55: the e1000e's four queues (step 42) */
 #define SPURIOUS_VECTOR    255    /* a cancelled interrupt: ignore it        */
 
 /* Map the local APIC and let PIC interrupts through on this CPU (the BSP). */
@@ -31,6 +33,9 @@ void lapic_timer_tick(void);
 
 /* Send interrupt `vector` to the CPU whose local APIC ID is `lapic_id`. */
 void lapic_send_ipi(uint32_t lapic_id, uint8_t vector);
+
+/* Send a non-maskable interrupt to one CPU (step 45). */
+void lapic_send_nmi(uint32_t lapic_id);
 
 /* Called for IPI_VECTOR. */
 void ipi_received(void);

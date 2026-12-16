@@ -23,6 +23,8 @@
 #include "vfs.h"
 #include "thread.h"
 #include "cpu.h"
+#include "protect.h"
+#include "lapic.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -135,6 +137,10 @@ void kmain(void) {
     idt_init();
     kprintf("IDT loaded.\n");
 
+    protect_init_cpu();                     /* SMEP and SMAP (step 39) */
+    kprintf("SMEP %s, SMAP %s.\n", smep_supported ? "on" : "not supported",
+            smap_supported ? "on" : "not supported");
+
     if (memmap_request.response == NULL || hhdm_request.response == NULL) {
         kprintf("Limine did not give us a memory map.\n");
         halt();
@@ -160,10 +166,12 @@ void kmain(void) {
     timer_init(100);                        /* 100 ticks per second */
     __asm__ volatile ("sti");               /* let interrupts in */
     kprintf("Timer started at 100 Hz.\n");
+    lapic_timer_init();                     /* this CPU's own timer, measured against the PIT */
     keyboard_init();
     kprintf("Keyboard ready.\n");
 
-    smp_init();                             /* wake the other CPUs */
+    threads_init();                         /* kmain becomes thread 0 */
+    smp_init();                             /* wake the other CPUs: they run threads too */
 
     kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
 
@@ -185,8 +193,6 @@ void kmain(void) {
         kprintf("VFS: mounted the FAT32 disk at /fat\n");
         have_files = true;
     }
-
-    threads_init();                     /* kmain becomes thread 0 */
 
     shell_run(have_disk, have_files);
 

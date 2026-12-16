@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 
 /* Which layout the keys are printed with: 0 for a US keyboard, 1 for a
    UK keyboard. UK keyboards have an extra key next to left Shift (\ and |)
@@ -27,3 +28,7 @@ int keyboard_getchar(void);
 
 /* Like keyboard_getchar, but returns -1 at once if no key is waiting. */
 int keyboard_poll(void);
+
+/* Was Ctrl+C pressed since the last call? Clears it. The shell checks
+   this while a program runs, without taking keys the program may read. */
+bool keyboard_interrupted(void);

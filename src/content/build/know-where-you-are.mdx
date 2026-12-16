@@ -1,10 +1,10 @@
 ---
-title: "Step 29: Know where you are"
+title: "Step 23: Know where you are"
 description: Give the shell a working directory with pwd and cd, resolve relative paths, read the date from the CMOS clock, and make ls show hidden files, sizes, permissions and times.
 type: guide
 difficulty: intermediate
 category: better-terminal
-order: 29
+order: 23
 estimatedTime: 45
 architecture: x86-64
 prerequisites:
@@ -130,7 +130,7 @@ bool path_resolve(const char *cwd, const char *input, char *out) {
 - **Resolving in one place.** The shell, Tab completion, and the `open` system call all call `path_resolve`, so `..` works the same everywhere.
 - **`..` at the root stays at the root.** `/..` is `/`, as on every Unix system.
 - **No symbolic links.** Real systems resolve `..` while walking the disk, because a link can point somewhere else. We have no links, so doing it on the text is correct, and much simpler.
-- **`PATH_MAX` moves here.** Step 27 defined its own `PATH_MAX` in `syscall.c`. Now there is one, in `path.h`, used by everything.
+- **`PATH_MAX` moves here.** Step 21 defined its own `PATH_MAX` in `syscall.c`. Now there is one, in `path.h`, used by everything.
 </Why>
 </CodeInfo>
 
@@ -1081,7 +1081,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-29/src/shell.c" />
+<ExampleFile path="step-23/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1393,7 +1393,7 @@ const struct command system_commands[] = {
 };
 ```
 
-<ExampleFile path="step-29/src/cmd_system.c" />
+<ExampleFile path="step-23/src/cmd_system.c" />
 
 <CodeInfo>
 <What>
@@ -1707,7 +1707,7 @@ const struct command file_commands[] = {
 };
 ```
 
-<ExampleFile path="step-29/src/cmd_files.c" />
+<ExampleFile path="step-23/src/cmd_files.c" />
 
 <CodeInfo>
 <What>
@@ -1792,7 +1792,7 @@ Your date and times will be different. `run cat note.txt` found `cat` in `/bin`,
 </Checkpoint>
 
 <Callout type="note" title="Why do directories show size 0?">
-On the disk, an ext2 directory takes at least one block (1024 bytes here), and Linux's `ls -l` shows that. Our ext2 driver has reported directories as size 0 since step 25, because the VFS uses `size` for the bytes a file holds. Changing `make_node` to copy `in.size` for directories too is a one-line exercise.
+On the disk, an ext2 directory takes at least one block (1024 bytes here), and Linux's `ls -l` shows that. Our ext2 driver has reported directories as size 0 since step 19, because the VFS uses `size` for the bytes a file holds. Changing `make_node` to copy `in.size` for directories too is a one-line exercise.
 </Callout>
 
 <Callout type="danger" title="If something goes wrong">
@@ -1812,5 +1812,5 @@ On the disk, an ext2 directory takes at least one block (1024 bytes here), and L
 - File systems store times as seconds since 1970; converting to a date is arithmetic.
 - `ls -l`'s first column is the mode: the type, then read, write and run permission for the owner, the group and everyone else.
 
-Next: [Step 30: Work with files and text](/build/work-with-files-and-text) adds copying, moving, deleting whole directories, searching, and reading files a piece at a time.
+Next: [Step 24: Work with files and text](/build/work-with-files-and-text) adds copying, moving, deleting whole directories, searching, and reading files a piece at a time.
 </Summary>

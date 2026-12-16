@@ -24,7 +24,7 @@ sources:
     url: https://wiki.osdev.org/USTAR
 ---
 
-A **tar** archive is a series of files, each preceded by a 512-byte header. The **ustar** variant, standardised by POSIX, is simple enough that many hobby kernels use a tar file as their first file system: the bootloader loads it into memory as a module (see the [Limine module feature](/reference/limine-protocol)), and the kernel walks the headers. The [file systems lesson](/learn/file-systems) compares it with real disk formats, and [build step 37](/build/pack-files-with-tar) writes a `tar` command that creates and extracts these archives.
+A **tar** archive is a series of files, each preceded by a 512-byte header. The **ustar** variant, standardised by POSIX, is simple enough that many hobby kernels use a tar file as their first file system: the bootloader loads it into memory as a module (see the [Limine module feature](/reference/limine-protocol)), and the kernel walks the headers. The [file systems lesson](/learn/file-systems) compares it with real disk formats, and [build step 31](/build/pack-files-with-tar) writes a `tar` command that creates and extracts these archives.
 
 ## Archive layout
 

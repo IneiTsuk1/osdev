@@ -1,14 +1,14 @@
 ---
-title: "Step 22: Run programs from the disk"
+title: "Step 16: Run programs from the disk"
 description: Write user programs in C, build them as ELF files onto the disk, and teach the kernel to load and run them with a run command.
 type: guide
 difficulty: advanced
 category: user-mode
-order: 22
+order: 16
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
-  - add-system-calls
+  - enter-user-mode-and-add-system-calls
   - loading-programs
 related:
   - loading-programs
@@ -227,7 +227,7 @@ SECTIONS
 Every program is linked to start at `0x400000` (4 MiB). Code, read-only data and writable data each go in their own `PT_LOAD` segment on their own pages, with the flags 5 (read and execute), 4 (read) and 6 (read and write).
 </What>
 <Why>
-- **Separate pages, separate rights.** Exactly as for the kernel in step 9: code should not be writable and data should not be executable. The loader turns these flags into page table bits.
+- **Separate pages, separate rights.** Exactly as for the kernel in step 6: code should not be writable and data should not be executable. The loader turns these flags into page table bits.
 - **`/DISCARD/`.** Debug notes and unwinding tables are not needed to run the program, so they are left out.
 </Why>
 </CodeInfo>
@@ -418,7 +418,7 @@ bool elf_load(const uint8_t *file, size_t size, uint64_t *entry) {
 - **Check everything.** A file on the disk is just as untrusted as a pointer from a program. A bad offset could make the kernel read past the end of the buffer; a bad address could make it map pages over the kernel. Every number is checked before use, including for overflow.
 - **`memsz` can be bigger than `filesz`.** The difference is the `.bss`: variables that start at zero and take no space in the file. The pages start zeroed, so nothing needs copying.
 - **Segments can share a page.** If a segment does not start on a page boundary, its first page may already be mapped by the previous one, so `map_segment` skips pages that exist.
-- **Writes through the HHDM.** The code pages are read-only even for the kernel (step 20), and the HHDM always reaches the frame.
+- **Writes through the HHDM.** The code pages are read-only even for the kernel (step 15), and the HHDM always reaches the frame.
 </Why>
 </CodeInfo>
 
@@ -494,7 +494,7 @@ int user_run_program(const char *name, const uint8_t *elf, size_t size) {
 `user_run_program` clears the user half of the address space, loads the ELF file, maps a fresh stack and starts a thread. That thread enters user mode at the program's entry point.
 </What>
 <Why>
-- **One user half for everyone.** All threads share one set of page tables, so there is only room for one program at a time at `0x400000`. Before loading, the last program's pages are thrown away. Step 23 lifts that limit.
+- **One user half for everyone.** All threads share one set of page tables, so there is only room for one program at a time at `0x400000`. Before loading, the last program's pages are thrown away. Step 17 lifts that limit.
 - **The entry point.** It comes from the ELF header, not a fixed address. Our linker script happens to put `_start` first, but the loader should not rely on that.
 </Why>
 </CodeInfo>
@@ -582,7 +582,7 @@ static void run_program(const char *path) {
 }
 ```
 
-In `run`, delete the `user` command from step 21 (the `else if` that calls `user_run_demo`), and put the `run` command in its place:
+In `run`, delete the `user` command from step 15 (the `else if` that calls `user_run_demo`), and put the `run` command in its place:
 
 ```c title="src/shell.c (in run)"
     } else if (strncmp(line, "run ", 4) == 0) {
@@ -597,11 +597,11 @@ Change `user` to `run FILE` in the help text too:
         kprintf("Commands: help, clear, echo TEXT, uptime, mem, lspci, disk,\n          sector N, write N TEXT, ls [DIR], cat FILE,\n          ps, spawn, sleep N, race, race lock, run FILE, reboot\n");
 ```
 
-<ExampleFile path="step-22/src/shell.c" />
+<ExampleFile path="step-16/src/shell.c" />
 
 <CodeInfo>
 <What>
-`run` reads the file with the FAT driver from step 16, hands it to the loader, frees the file buffer, and sleeps in 20 ms steps until the program's thread has gone.
+`run` reads the file with the FAT driver from step 12, hands it to the loader, frees the file buffer, and sleeps in 20 ms steps until the program's thread has gone.
 </What>
 <Why>
 - **Freeing early.** Once loaded, the program lives in its own pages; the copy of the file is no longer needed.
@@ -641,7 +641,7 @@ Error code `0x7` means: the page was present, it was a write, and it came from u
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
-- **"mmd: command not found"**: `mmd` is part of `mtools`, which you installed in step 16.
+- **"mmd: command not found"**: `mmd` is part of `mtools`, which you installed in step 12.
 - **`ls bin` shows nothing**: delete `disk.img` and run `make run` again so the image is rebuilt with the programs.
 - **"ELF: segment 0 is invalid"**: the program was not linked with `user/linker.ld`, so it starts below `0x400000`.
 - **Page fault at an address in the program as soon as it starts**: a segment was mapped without `PTE_USER`, or code was mapped with `PTE_NO_EXECUTE`. Check the flags conversion in `elf_load`.
@@ -656,5 +656,5 @@ Error code `0x7` means: the page was present, it was a write, and it came from u
 - The loader maps each `PT_LOAD` segment as user pages with matching rights, copies `filesz` bytes and leaves the rest zero.
 - Files from the disk are untrusted input: every number in them must be checked.
 
-**Next:** [Step 23: Give each program its own memory](/build/give-each-program-its-own-memory).
+**Next:** [Step 17: Give each program its own memory](/build/give-each-program-its-own-memory).
 </Summary>

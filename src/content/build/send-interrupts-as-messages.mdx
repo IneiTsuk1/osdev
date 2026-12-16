@@ -1,0 +1,956 @@
+---
+title: "Step 42: Send interrupts as messages with MSI and MSI-X"
+description: "Program a PCI device's MSI capability so it writes its interrupt straight to the local APIC of the CPU you choose, then use MSI-X to give a network card's four queues four vectors on four CPUs."
+type: guide
+difficulty: advanced
+category: scale
+order: 42
+estimatedTime: 120
+architecture: x86-64
+prerequisites:
+  - randomise-the-user-stack
+  - route-interrupts-with-the-io-apic
+related:
+  - pci
+  - apic
+  - interrupt-controllers
+sources:
+  - title: OSDev Wiki – PCI (Message Signaled Interrupts)
+    url: https://wiki.osdev.org/PCI#Message_Signaled_Interrupts
+  - title: QEMU documentation – the edu device (docs/specs/edu.rst)
+    url: https://www.qemu.org/docs/master/specs/edu.html
+  - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3, "Message Signalled Interrupts"
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+  - title: OSDev Wiki – PCI (Enabling MSI-X)
+    url: https://wiki.osdev.org/PCI#Enabling_MSI-X
+  - title: Linux e1000e driver – register offsets (regs.h)
+    url: https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/intel/e1000e/regs.h
+  - title: Linux e1000e driver – register bits (defines.h)
+    url: https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/intel/e1000e/defines.h
+  - title: Linux kernel documentation – Scaling in the Linux Networking Stack
+    url: https://docs.kernel.org/networking/scaling.html
+---
+
+<LearningObjectives title="In this step you will">
+- See why modern PCI devices do not use interrupt pins at all.
+- Walk a PCI device's capability list to find its MSI capability.
+- Write an MSI address that picks a CPU and MSI data that picks a vector.
+- Raise an MSI from QEMU's `edu` device and watch it arrive on each CPU in turn.
+- See how MSI-X differs from MSI: a table of messages, one per interrupt.
+- Find the MSI-X table through a BAR, and fill in one entry per queue.
+- Tell QEMU's e1000e network card which table entry each queue uses.
+- Watch four queues interrupt four CPUs, and move one of them.
+</LearningObjectives>
+
+This step starts **Advanced 3**, which makes the kernel scale better across many CPUs: interrupts that go straight to the right CPU (steps 42 and 43), a TLB that survives switching programs (step 44), and an interrupt that even a stuck CPU must answer (step 45).
+
+## Interrupts without wires
+
+In step 37, a device raised a pin, the pin went to an I/O APIC input, and the I/O APIC's redirection entry decided which CPU got which vector. That needs wires, a shared I/O APIC, and a table that maps PCI pins to inputs (which we had to read from ACPI).
+
+A **message signalled interrupt** (MSI) needs none of it. The device makes an ordinary 32-bit **memory write** to a special address, and the local APICs treat writes to that range as interrupts:
+
+- the **address** is `0xFEE00000` with the destination's local APIC ID in bits 12 to 19, so it picks the CPU;
+- the **data** holds the vector (bits 0 to 7) and the delivery mode (0 = fixed), so it picks the handler.
+
+The kernel tells the device which address and data to use by writing them into the device's **MSI capability**, a small block in its PCI configuration space.
+
+<Diagram caption="An MSI is a memory write from the device. The address picks the CPU and the data picks the vector." chart={`
+flowchart LR
+  D["PCI device<br/>(edu card)"] -- "write data 51<br/>to 0xFEE02000" --> B["system bus"]
+  B --> L2["CPU 2's local APIC<br/>(APIC ID 2)"]
+  L2 --> H["CPU 2 runs<br/>IDT entry 51"]
+`} />
+
+There is nothing to share: no input to look up and no level to hold up. Each device, and in the second half of this step each queue of a device, can go straight to its own CPU.
+
+<LearnMore slugs={['pci', 'apic']} />
+
+## A device to test with
+
+QEMU has a teaching device, **edu** (`-device edu`, PCI ID `1234:11e8`), written for exactly this. It has an MSI capability, and writing to one of its registers makes it raise an interrupt. Add it to `QEMUFLAGS` in the `Makefile`:
+
+```make title="Makefile"
+QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand -smp 4 -device edu -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+Its registers are in the memory of BAR 0. We need four of them:
+
+| Offset | Register | What it does |
+|---|---|---|
+| `0x00` | ID | `0xRRrr00ed`: the version is RR.rr |
+| `0x24` | interrupt status | the value that raised the interrupt |
+| `0x60` | raise | write a value: the card raises an interrupt |
+| `0x64` | acknowledge | write the status back: that interrupt is handled |
+
+## Finding capabilities: src/pci.h and src/pci.c
+
+A PCI function lists its optional features as a **linked list** in configuration space. If bit 4 of the status register (bit 20 of the dword at `0x04`) is set, the byte at `0x34` is the offset of the first capability. Each capability starts with its ID byte and the offset of the next one. MSI has ID `0x05`; MSI-X, for step 42, has `0x11`.
+
+At the end of `src/pci.h`, add:
+
+```c title="src/pci.h"
+/* Find the first function with this vendor and device ID (step 42). */
+bool pci_find_id(uint16_t vendor_id, uint16_t device_id, struct pci_device *out);
+
+/* The offset of the device's capability with this ID in its configuration
+   space, or 0 if it has none (step 42). 0x05 is MSI, 0x11 is MSI-X. */
+uint8_t pci_find_capability(const struct pci_device *d, uint8_t id);
+
+/* The memory address in BAR n (0-5), or 0 if it is not a memory BAR. */
+uint64_t pci_bar_address(const struct pci_device *d, int n);
+```
+
+At the end of `src/pci.c`, add:
+
+```c title="src/pci.c"
+bool pci_find_id(uint16_t vendor_id, uint16_t device_id, struct pci_device *out) {
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i].vendor_id == vendor_id && devices[i].device_id == device_id) {
+            *out = devices[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+#define PCI_STATUS_HAS_CAPABILITIES (1u << 20)  /* bit 4 of the status register at 0x06 */
+#define PCI_CAPABILITIES_POINTER    0x34
+
+uint8_t pci_find_capability(const struct pci_device *d, uint8_t id) {
+    if (!(pci_read32(d->bus, d->device, d->function, 0x04) & PCI_STATUS_HAS_CAPABILITIES)) {
+        return 0;
+    }
+    /* A linked list in configuration space: each capability starts with
+       its ID byte and the offset of the next one (0 ends the list). */
+    uint8_t at = pci_read32(d->bus, d->device, d->function, PCI_CAPABILITIES_POINTER) & 0xFC;
+    for (int guard = 0; at != 0 && guard < 48; guard++) {
+        uint32_t header = pci_read32(d->bus, d->device, d->function, at);
+        if ((header & 0xFF) == id) return at;
+        at = (header >> 8) & 0xFC;
+    }
+    return 0;
+}
+
+uint64_t pci_bar_address(const struct pci_device *d, int n) {
+    uint8_t offset = 0x10 + 4 * n;
+    uint32_t bar = pci_read32(d->bus, d->device, d->function, offset);
+    if (bar & 1) return 0;                          /* an I/O port BAR */
+    uint64_t address = bar & ~0xFull;
+    if (((bar >> 1) & 3) == 2) {                    /* 64-bit: the next BAR is the top half */
+        address |= (uint64_t)pci_read32(d->bus, d->device, d->function, offset + 4) << 32;
+    }
+    return address;
+}
+```
+
+<CodeInfo>
+<What>
+- **`pci_find_id`** looks through the devices that `pci_scan` found (step 10) for a vendor and device ID.
+- **`pci_find_capability`** walks the capability list. The low two bits of each pointer are reserved, so they are masked off. `guard` stops a broken list that points back at itself from looping for ever: 48 is how many 4-byte capabilities fit in the 192 bytes after the header.
+- **`pci_bar_address`** reads a memory BAR. If bits 1 and 2 say "64-bit", the next BAR holds the top half of the address.
+</What>
+<Why>
+**Why a list?** A device may have many optional features (power management, MSI, MSI-X, PCI Express, ...), in any order. The list lets a driver find the ones it needs without knowing the device.
+</Why>
+</CodeInfo>
+
+## A vector for MSIs: src/lapic.h, src/interrupts.asm, src/idt.c
+
+In `src/lapic.h`, add a vector after `CALL_VECTOR`:
+
+```c title="src/lapic.h"
+#define MSI_VECTOR         51     /* the edu card's MSI (step 42)            */
+```
+
+In `src/interrupts.asm`, the local APIC stubs become:
+
+```nasm title="src/interrupts.asm"
+; Vectors 48 to 51 and 255 come from the local APIC (lapic.h): its timer,
+; IPIs from other CPUs (49 "wake up", 50 "run a function"), a device's MSI
+; (51, step 42), and spurious interrupts.
+global stub_48, stub_49, stub_50, stub_51, stub_255
+STUB_NO_ERROR 48
+STUB_NO_ERROR 49
+STUB_NO_ERROR 50
+STUB_NO_ERROR 51
+STUB_NO_ERROR 255
+```
+
+In `src/idt.c`, add `#include "edu.h"`, declare the new stub:
+
+```c title="src/idt.c"
+extern char stub_48[], stub_49[], stub_50[], stub_51[], stub_255[];   /* from the local APIC */
+```
+
+install it in `idt_init`, after the `CALL_VECTOR` line:
+
+```c title="src/idt.c (in idt_init)"
+    idt_set(MSI_VECTOR, (uint64_t)stub_51, 0, INTERRUPT_GATE);
+```
+
+and handle it in `interrupt_dispatch`, before the `CALL_VECTOR` case:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    if (frame->vector == MSI_VECTOR) {
+        edu_interrupt();        /* a device's MSI (step 42) */
+        lapic_eoi();            /* an MSI is ended at the local APIC too */
+        thread_preempt();
+        return;
+    }
+```
+
+<CodeInfo>
+<What>
+- Vector 51 gets an ordinary stub and gate, like the other local APIC vectors.
+- **`lapic_eoi`**: an MSI arrives at the local APIC like any other fixed interrupt, so it must be acknowledged there too.
+</What>
+</CodeInfo>
+
+## The driver: src/edu.h and src/edu.c
+
+Create `src/edu.h`:
+
+```c title="src/edu.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* A driver for QEMU's "edu" device (step 42): a small PCI card made for
+   teaching. We use it for one thing: it can raise an interrupt whenever we
+   ask, as an MSI, a message that goes straight to a CPU's local APIC. */
+
+/* Find the card, map its registers, and switch it to MSI on CPU 0.
+   False if there is no card (QEMU needs -device edu). */
+bool edu_init(void);
+
+/* Is the card there and using MSI? */
+bool edu_present(void);
+
+/* Send the card's MSI to CPU number `cpu` from now on. */
+bool edu_route(int cpu);
+
+/* Ask the card to raise an interrupt, and wait (up to 100 ms) until it
+   has been handled. Returns the CPU that handled it, or -1. */
+int edu_raise(void);
+
+/* Which CPU the MSI goes to, and how often it came on each CPU. */
+int edu_target(void);
+uint64_t edu_count(int cpu);
+
+/* Called by interrupt_dispatch for MSI_VECTOR. */
+void edu_interrupt(void);
+```
+
+And `src/edu.c`:
+
+```c title="src/edu.c"
+#include <stddef.h>
+#include "edu.h"
+#include "pci.h"
+#include "cpu.h"
+#include "lapic.h"
+#include "lock.h"
+#include "memory.h"
+#include "vmm.h"
+#include "timer.h"
+#include "print.h"
+
+#define EDU_VENDOR 0x1234
+#define EDU_DEVICE 0x11e8
+
+/* Its registers, in the memory of BAR 0 (QEMU's docs/specs/edu.rst). */
+#define EDU_ID             0x00     /* 0xRRrr00ed: version RR.rr          */
+#define EDU_IRQ_STATUS     0x24     /* the values that raised the interrupt */
+#define EDU_IRQ_RAISE      0x60     /* write: raise an interrupt          */
+#define EDU_IRQ_ACK        0x64     /* write: those bits are handled      */
+
+/* The MSI capability (capability ID 5) in configuration space. */
+#define PCI_CAP_MSI        0x05
+#define MSI_CONTROL_ENABLE (1u << 16)   /* bit 0 of the control word at +2 */
+#define MSI_CONTROL_64BIT  (1u << 23)   /* bit 7: the address has a high half */
+
+/* The PCI command register (offset 0x04, the low 16 bits). */
+#define PCI_COMMAND_MEMORY     (1u << 1)    /* answer to memory accesses (its BAR) */
+#define PCI_COMMAND_BUS_MASTER (1u << 2)    /* may write to memory: an MSI is a write */
+#define PCI_COMMAND_NO_INTX    (1u << 10)   /* do not use the old interrupt pin */
+
+static struct pci_device card;
+static volatile uint32_t *regs;
+static uint8_t msi;                 /* offset of the MSI capability */
+static bool is_64bit;
+static int target = -1;             /* the CPU the MSI goes to */
+static uint64_t counts[MAX_CPUS];   /* MSIs handled on each CPU */
+static volatile int last_cpu;
+static volatile bool handled;
+static struct lock edu_lock;        /* one raise or reroute at a time */
+
+static uint32_t config_read(uint8_t offset) {
+    return pci_read32(card.bus, card.device, card.function, offset);
+}
+
+static void config_write(uint8_t offset, uint32_t value) {
+    pci_write32(card.bus, card.device, card.function, offset, value);
+}
+
+/* Point the MSI at CPU `cpu`. An MSI is just a 32-bit memory write that
+   the device makes: to address 0xFEE00000 + (APIC ID << 12), with the
+   vector in the data. The local APICs see writes to that range as
+   interrupts, so the address picks the CPU and the data picks the vector. */
+static void program_msi(int cpu) {
+    uint32_t control = config_read(msi);
+    config_write(msi, control & ~MSI_CONTROL_ENABLE);       /* off while we change it */
+    uint32_t address = 0xFEE00000u | (cpus[cpu].lapic_id << 12);
+    uint32_t data = MSI_VECTOR;           /* fixed delivery, edge triggered */
+    config_write(msi + 4, address);
+    if (is_64bit) {
+        config_write(msi + 8, 0);         /* the high half of the address */
+        config_write(msi + 12, data);
+    } else {
+        config_write(msi + 8, data);
+    }
+    /* Enable, with one message (bits 4-6 of the control word, "multiple
+       message enable", stay 0). */
+    config_write(msi, (control & ~(7u << 20)) | MSI_CONTROL_ENABLE);
+    target = cpu;
+}
+
+bool edu_init(void) {
+    if (!pci_find_id(EDU_VENDOR, EDU_DEVICE, &card)) return false;
+    uint64_t bar = pci_bar_address(&card, 0);
+    msi = pci_find_capability(&card, PCI_CAP_MSI);
+    if (bar == 0 || msi == 0) return false;
+
+    /* Map the first page of its registers, uncached: they are a device. */
+    vmm_map(bar + hhdm_offset, bar, PTE_WRITABLE | PTE_NO_CACHE | PTE_NO_EXECUTE);
+    regs = (volatile uint32_t *)(bar + hhdm_offset);
+
+    uint32_t command = config_read(0x04);
+    config_write(0x04, command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER |
+                       PCI_COMMAND_NO_INTX);
+    is_64bit = config_read(msi) & MSI_CONTROL_64BIT;
+    program_msi(0);
+
+    uint32_t id = regs[EDU_ID / 4];
+    kprintf("edu: version %u.%u at %p, MSI capability at 0x%x (%s addresses)\n",
+            id >> 24, (id >> 16) & 0xFF, (void *)bar, msi, is_64bit ? "64-bit" : "32-bit");
+    return true;
+}
+
+bool edu_present(void) {
+    return regs != NULL;
+}
+
+bool edu_route(int cpu) {
+    if (regs == NULL || cpu < 0 || cpu >= cpu_count || !cpus[cpu].online) return false;
+    lock_acquire(&edu_lock);
+    program_msi(cpu);
+    lock_release(&edu_lock);
+    return true;
+}
+
+void edu_interrupt(void) {
+    uint32_t status = regs[EDU_IRQ_STATUS / 4];
+    regs[EDU_IRQ_ACK / 4] = status;       /* even with MSI, the card wants an ack */
+    int me = cpu_current()->index;
+    counts[me]++;
+    last_cpu = me;
+    __atomic_store_n(&handled, true, __ATOMIC_RELEASE);
+}
+
+int edu_raise(void) {
+    if (regs == NULL) return -1;
+    handled = false;
+    regs[EDU_IRQ_RAISE / 4] = 1;        /* interrupts are on: it may come to this CPU */
+    uint64_t start = timer_ticks();
+    while (!__atomic_load_n(&handled, __ATOMIC_ACQUIRE)) {
+        if (timer_ticks() - start > 10) return -1;          /* 100 ms */
+        __asm__ volatile ("pause");
+    }
+    return last_cpu;
+}
+
+int edu_target(void) {
+    return target;
+}
+
+uint64_t edu_count(int cpu) {
+    return counts[cpu];
+}
+```
+
+<ExampleFile path="step-42/src/edu.c" />
+
+<CodeInfo>
+<What>
+- **`program_msi`** switches MSI off, writes the address (the CPU's APIC ID in bits 12 to 19) and the data (the vector), then switches it on with "multiple message enable" at 0: one message. A capability with 64-bit addresses has the data one dword further on.
+- **`edu_init`** finds the card, maps its registers uncached (`PTE_NO_CACHE`: device memory must not be cached), and sets three bits in the PCI command register: answer memory accesses, **bus master** (an MSI is a write the device makes, so it must be allowed to write), and **interrupt disable** for the old pin.
+- **`edu_interrupt`** reads which value raised the interrupt, acknowledges it, and counts it on the CPU that handled it.
+- **`edu_raise`** writes to the raise register and waits up to 100 ms for the handler to run, then says on which CPU it ran.
+- **`edu_route`** reprograms the MSI for another CPU, under a lock so two commands cannot change it at once.
+</What>
+<Why>
+**Why switch MSI off while changing it?** The address and data are two writes. If the device raised an interrupt between them, it could send the new vector to the old CPU, or the other way round.
+
+**Why acknowledge, if MSIs are edges?** The MSI itself needs no acknowledgement, but the edu card keeps its own status and will not raise the same interrupt again until it is cleared. Most real devices have a register like this.
+</Why>
+</CodeInfo>
+
+## Starting the edu card: src/main.c
+
+Add `#include "edu.h"`. After the line that prints how many PCI devices there are, add:
+
+```c title="src/main.c (in kmain)"
+    if (!edu_init()) kprintf("edu: no card (add -device edu to QEMU for the MSI demo)\n");
+```
+
+## The msi command: src/cmd_system.c
+
+Add `#include "edu.h"`, and this command before `cmd_heapdemo`:
+
+```c title="src/cmd_system.c"
+/* msi [CPU]: raise the edu card's MSI once on every CPU in turn, or send
+   it to one CPU (step 42). */
+static void cmd_msi(int argc, char **argv) {
+    if (!edu_present()) {
+        shell_error("msi: no edu card (QEMU needs -device edu)\n");
+        return;
+    }
+    uint32_t cpu;
+    if (argc == 2 && parse_number(argv[1], &cpu)) {
+        if (!edu_route(cpu)) {
+            shell_error("msi: there is no CPU %u\n", cpu);
+            return;
+        }
+        kprintf("The MSI now goes to CPU %u\n", cpu);
+        return;
+    }
+    if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    int keep = edu_target();
+    for (int i = 0; i < cpu_count; i++) {
+        if (!cpus[i].online) continue;
+        edu_route(i);
+        int got = edu_raise();
+        if (got < 0) kprintf("  sent to CPU %d: no interrupt came\n", i);
+        else kprintf("  sent to CPU %d: handled on CPU %d\n", i, got);
+    }
+    edu_route(keep);
+    for (int i = 0; i < cpu_count; i++) {
+        kprintf("  CPU %d has handled %lu MSIs\n", i, edu_count(i));
+    }
+}
+```
+
+And its row, before `protect`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "msi",    "msi [CPU]",         "raise the edu card's MSI on each CPU",     NEEDS_NOTHING, cmd_msi },
+```
+
+<CodeInfo>
+<What>
+- **`msi`** sends the MSI to each CPU in turn, raises it, and shows which CPU ran the handler. Then it puts the MSI back where it was and prints the totals.
+- **`msi CPU`** sends it to one CPU from now on.
+</What>
+</CodeInfo>
+
+## Build and run so far
+
+Run `make run`. The boot messages now include the card:
+
+<Checkpoint>
+```text
+edu: version 1.0 at 0x00000000fea00000, MSI capability at 0x40 (64-bit addresses)
+...
+root:/home> lspci
+00:00.0  8086:29c0  class 06.00.00  Host bridge
+00:01.0  1234:1111  class 03.00.00  Display controller
+00:02.0  8086:10d3  class 02.00.00  Network controller
+00:03.0  1234:11e8  class 00.ff.00  Other device
+00:04.0  8086:7010  class 01.01.80  IDE controller
+00:1f.0  8086:2918  class 06.01.00  ISA bridge
+00:1f.2  8086:2922  class 01.06.01  SATA controller
+00:1f.3  8086:2930  class 0c.05.00  SMBus controller
+root:/home> msi
+  sent to CPU 0: handled on CPU 0
+  sent to CPU 1: handled on CPU 1
+  sent to CPU 2: handled on CPU 2
+  sent to CPU 3: handled on CPU 3
+  CPU 0 has handled 1 MSIs
+  CPU 1 has handled 1 MSIs
+  CPU 2 has handled 1 MSIs
+  CPU 3 has handled 1 MSIs
+root:/home> msi 2
+The MSI now goes to CPU 2
+root:/home> msi 9
+msi: there is no CPU 9
+```
+
+Each interrupt arrived on exactly the CPU whose APIC ID was in the address. `1234:11e8` is the edu card; `8086:10d3`, the network card, is the subject of the second half of this step.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"edu: no card"**: `-device edu` is missing from `QEMUFLAGS`.
+- **"no interrupt came"**: bus mastering is off in the command register, the MSI enable bit is not set, or the data and address are at the wrong offsets (a 64-bit capability has the data at `+12`, a 32-bit one at `+8`).
+- **The handler runs on the wrong CPU**: the address must hold the local APIC **ID** (`cpus[i].lapic_id`), not our CPU number. In QEMU they are the same; on real machines they often are not.
+- **A general protection fault or "Unknown interrupt 51"**: the IDT entry for vector 51 was not set.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+An MSI capability can ask for up to 32 vectors ("multiple message capable"), all sent to the same CPU. Linux allocates vectors per CPU, so the same vector number can mean different devices on different CPUs, and it uses the **interrupt remapping** unit of the IOMMU (Intel VT-d, AMD-Vi) so that a device cannot send any interrupt it likes to any CPU.
+</Callout>
+
+## Give each queue its own interrupt
+
+MSI gives a device one interrupt. Now use MSI-X, MSI's bigger sibling, to give a network card's four queues four vectors on four CPUs, the way modern network and storage drivers spread their work.
+
+## One device, many interrupts
+
+A fast network card has several **queues**: lists of packets to send and buffers to receive into. If one CPU handled every queue's interrupts, that CPU would become the bottleneck. So each queue gets its own interrupt, sent to its own CPU, and each CPU works on its own queue's packets, with no lock between them. Linux calls this **receive side scaling**; NVMe disks do the same with one queue per CPU.
+
+MSI, from the first half of this step, gives a device one address and data pair, so all its interrupts go to one CPU. **MSI-X** gives it a **table** in its own memory, with one entry per interrupt. Each entry is a full MSI (address and data) plus a mask bit:
+
+| Offset in the entry | Field |
+|---|---|
+| `0x0` | address, low 32 bits (`0xFEE00000` and the APIC ID) |
+| `0x4` | address, high 32 bits |
+| `0x8` | data (the vector) |
+| `0xC` | vector control: bit 0 masks this entry |
+
+So every interrupt the device can raise has its own CPU, its own vector, and its own mask.
+
+The MSI-X capability (ID `0x11`) in configuration space says where the table is: a **BAR** number in bits 0 to 2 of its second dword (the "BIR"), and an offset into that BAR in the rest. The control word holds the table size and two switches: **enable** (bit 15) and **function mask** (bit 14), which masks every entry at once.
+
+<Diagram caption="Each queue has its own table entry, so its own vector and its own CPU." chart={`
+flowchart LR
+  subgraph card["e1000e"]
+    Q0["receive queue 0"] --> E0["entry 0"]
+    Q1["receive queue 1"] --> E1["entry 1"]
+    Q2["transmit queue 0"] --> E2["entry 2"]
+    Q3["transmit queue 1"] --> E3["entry 3"]
+  end
+  E0 -- "vector 52" --> C0["CPU 0"]
+  E1 -- "vector 53" --> C1["CPU 1"]
+  E2 -- "vector 54" --> C2["CPU 2"]
+  E3 -- "vector 55" --> C3["CPU 3"]
+`} />
+
+## The card
+
+QEMU's q35 machine already has a network card: an Intel **82574L** (`8086:10d3`, "e1000e"), which `lspci` showed earlier. It has MSI-X with five table entries: receive queues 0 and 1, transmit queues 0 and 1, and one for everything else. We will not send or receive packets (that is a driver of its own); the card can raise any of its interrupts on request, which is all we need. Its registers are in BAR 0:
+
+| Offset | Register | What it does |
+|---|---|---|
+| `0x0000` | CTRL | bit 26 resets the card |
+| `0x00C0` | ICR | the causes that are pending; write 1s to clear them |
+| `0x00C8` | ICS | write 1s: set causes, as if they had happened |
+| `0x00D0` | IMS | write 1s: allow these causes |
+| `0x00D8` | IMC | write 1s: mask these causes |
+| `0x00E4` | IVAR | which table entry each cause uses |
+| `0x00E8` + 4n | EITR n | entry n's interrupt throttle (0 = none) |
+
+The four queue causes are bits 20 to 23 of ICR, ICS and IMS.
+
+## Four more vectors: src/lapic.h, src/interrupts.asm, src/idt.c
+
+In `src/lapic.h`, after `MSI_VECTOR`, add:
+
+```c title="src/lapic.h"
+#define MSIX_VECTOR_FIRST  52     /* 52-55: the e1000e's four queues (step 42) */
+```
+
+In `src/interrupts.asm`, the local APIC stubs become:
+
+```nasm title="src/interrupts.asm"
+; Vectors 48 to 55 and 255 come from the local APIC (lapic.h): its timer,
+; IPIs from other CPUs (49 "wake up", 50 "run a function"), a device's MSI
+; (51, step 42), the MSI-X queues (52-55, step 42), and spurious interrupts.
+global stub_48, stub_49, stub_50, stub_51, stub_52, stub_53, stub_54, stub_55, stub_255
+STUB_NO_ERROR 48
+STUB_NO_ERROR 49
+STUB_NO_ERROR 50
+STUB_NO_ERROR 51
+STUB_NO_ERROR 52
+STUB_NO_ERROR 53
+STUB_NO_ERROR 54
+STUB_NO_ERROR 55
+STUB_NO_ERROR 255
+```
+
+In `src/idt.c`, add `#include "msix.h"` and declare the stubs, after the line for `stub_48`:
+
+```c title="src/idt.c"
+extern char stub_52[], stub_53[], stub_54[], stub_55[];                 /* MSI-X (step 42) */
+```
+
+In `idt_init`, after the `MSI_VECTOR` line, add:
+
+```c title="src/idt.c (in idt_init)"
+    char *msix_stubs[MSIX_QUEUES] = { stub_52, stub_53, stub_54, stub_55 };
+    for (int q = 0; q < MSIX_QUEUES; q++) {
+        idt_set(MSIX_VECTOR_FIRST + q, (uint64_t)msix_stubs[q], 0, INTERRUPT_GATE);
+    }
+```
+
+And in `interrupt_dispatch`, after the `MSI_VECTOR` case:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    if (frame->vector >= MSIX_VECTOR_FIRST && frame->vector < MSIX_VECTOR_FIRST + MSIX_QUEUES) {
+        msix_interrupt(frame->vector - MSIX_VECTOR_FIRST);  /* step 42 */
+        lapic_eoi();
+        thread_preempt();
+        return;
+    }
+```
+
+<CodeInfo>
+<What>
+- One vector per queue, so the handler knows which queue interrupted from the vector alone, without reading any register.
+</What>
+</CodeInfo>
+
+## The driver: src/msix.h and src/msix.c
+
+Create `src/msix.h`:
+
+```c title="src/msix.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* MSI-X with QEMU's e1000e network card (step 42). A card with MSI-X has
+   a table of messages in its own memory, one per interrupt it can raise.
+   The e1000e has five: one per receive queue (2), one per transmit queue
+   (2), and one for everything else. We give each of the four queues its
+   own vector and its own CPU: one interrupt per CPU. We do not send or
+   receive packets; the card can raise any of its interrupts on request,
+   which is all the demo needs. */
+
+#define MSIX_QUEUES 4
+
+/* Find the card, reset it, fill in its MSI-X table and switch MSI-X on.
+   False if there is no e1000e (QEMU's q35 machine has one by default). */
+bool msix_init(void);
+
+bool msix_present(void);
+
+/* Send queue `queue`'s interrupt to CPU number `cpu`. */
+bool msix_route(int queue, int cpu);
+
+/* Make queue `queue` raise its interrupt, and wait (up to 100 ms) until it
+   is handled. Returns the CPU that handled it, or -1. */
+int msix_raise(int queue);
+
+/* Where each queue's interrupt goes, and how often it came. */
+int msix_target(int queue);
+uint64_t msix_count(int queue);
+const char *msix_queue_name(int queue);
+
+/* Called by interrupt_dispatch for MSIX_VECTOR_FIRST + queue. */
+void msix_interrupt(int queue);
+```
+
+And `src/msix.c`:
+
+```c title="src/msix.c"
+#include <stddef.h>
+#include "msix.h"
+#include "pci.h"
+#include "cpu.h"
+#include "lapic.h"
+#include "memory.h"
+#include "vmm.h"
+#include "timer.h"
+#include "print.h"
+
+#define E1000E_VENDOR 0x8086
+#define E1000E_DEVICE 0x10d3        /* the Intel 82574L */
+
+/* Card registers, in BAR 0 (Intel 82574 datasheet, chapter 10). */
+#define REG_CTRL  0x0000            /* bit 26: reset the card               */
+#define REG_ICR   0x00C0            /* interrupt causes; write 1s to clear  */
+#define REG_ICS   0x00C8            /* write: set causes, as if they happened */
+#define REG_IMS   0x00D0            /* write: allow these causes            */
+#define REG_IMC   0x00D8            /* write: mask these causes             */
+#define REG_IVAR  0x00E4            /* which MSI-X entry each cause uses    */
+#define REG_EITR  0x00E8            /* + 4n: entry n's throttle; 0 = none   */
+#define CTRL_RESET (1u << 26)
+
+/* The four queue causes, in ICR, ICS and IMS: RxQ0, RxQ1, TxQ0, TxQ1. */
+static const uint32_t queue_cause[MSIX_QUEUES] = { 1u << 20, 1u << 21, 1u << 22, 1u << 23 };
+static const char *const queue_name[MSIX_QUEUES] = { "receive 0", "receive 1", "transmit 0", "transmit 1" };
+
+/* The MSI-X capability (ID 0x11) in configuration space. */
+#define PCI_CAP_MSIX        0x11
+#define MSIX_CONTROL_ENABLE (1u << 31)  /* bit 15 of the control word at +2 */
+#define MSIX_CONTROL_MASK   (1u << 30)  /* bit 14: mask every entry at once */
+
+/* One entry of the MSI-X table: 16 bytes. */
+struct msix_entry {
+    uint32_t address_low;
+    uint32_t address_high;
+    uint32_t data;
+    uint32_t vector_control;        /* bit 0: this entry is masked */
+};
+
+static struct pci_device card;
+static volatile uint32_t *regs;
+static volatile struct msix_entry *table;
+static int target[MSIX_QUEUES];
+static uint64_t counts[MSIX_QUEUES];
+static volatile int last_cpu[MSIX_QUEUES];
+static volatile bool handled[MSIX_QUEUES];
+static volatile bool raised[MSIX_QUEUES];   /* we asked for it and it has not come yet */
+static uint64_t extra;                      /* interrupts that came without being asked for */
+
+/* Map `size` bytes of device memory at physical `phys`, uncached. */
+static void *map_device(uint64_t phys, uint64_t size) {
+    for (uint64_t page = phys & ~0xFFFull; page < phys + size; page += PAGE_SIZE) {
+        vmm_map(page + hhdm_offset, page, PTE_WRITABLE | PTE_NO_CACHE | PTE_NO_EXECUTE);
+    }
+    return (void *)(phys + hhdm_offset);
+}
+
+/* Each entry of the table is a whole MSI: an address that picks the CPU
+   and data that picks the vector, so every interrupt can go to its own
+   CPU, with its own vector, and be masked on its own. */
+static void program_entry(int queue, int cpu) {
+    volatile struct msix_entry *e = &table[queue];
+    e->vector_control = 1;                                  /* masked while we change it */
+    e->address_low = 0xFEE00000u | (cpus[cpu].lapic_id << 12);
+    e->address_high = 0;
+    e->data = MSIX_VECTOR_FIRST + queue;
+    e->vector_control = 0;                                  /* unmasked */
+    target[queue] = cpu;
+}
+
+bool msix_init(void) {
+    if (!pci_find_id(E1000E_VENDOR, E1000E_DEVICE, &card)) return false;
+    uint8_t cap = pci_find_capability(&card, PCI_CAP_MSIX);
+    uint64_t bar0 = pci_bar_address(&card, 0);
+    if (cap == 0 || bar0 == 0) return false;
+
+    /* Where the table is: a BAR number (BIR, bits 0-2) and an offset. */
+    uint32_t control = pci_read32(card.bus, card.device, card.function, cap);
+    uint32_t table_info = pci_read32(card.bus, card.device, card.function, cap + 4);
+    uint64_t table_bar = pci_bar_address(&card, table_info & 7);
+    uint32_t entries = ((control >> 16) & 0x7FF) + 1;       /* table size - 1, in bits 0-10 */
+    if (table_bar == 0 || entries < MSIX_QUEUES) return false;
+
+    uint32_t command = pci_read32(card.bus, card.device, card.function, 0x04);
+    pci_write32(card.bus, card.device, card.function, 0x04,
+                command | (1u << 1) | (1u << 2) | (1u << 10));  /* memory, bus master, no INTx */
+
+    regs = map_device(bar0, PAGE_SIZE);
+    table = map_device(table_bar + (table_info & ~7u), entries * sizeof(struct msix_entry));
+
+    /* Reset the card: the firmware may have used it. */
+    regs[REG_CTRL / 4] |= CTRL_RESET;
+    uint64_t start = timer_ticks();
+    while ((regs[REG_CTRL / 4] & CTRL_RESET) && timer_ticks() - start < 10) { }
+    regs[REG_IMC / 4] = 0xFFFFFFFF;                         /* mask every cause */
+    /* No interrupt throttling: a throttled entry sends its interrupt
+       again when the throttle timer runs out. */
+    for (uint32_t i = 0; i < 5; i++) regs[REG_EITR / 4 + i] = 0;
+
+    /* MSI-X on, but with the whole function masked until the table is filled. */
+    pci_write32(card.bus, card.device, card.function, cap,
+                control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_MASK);
+    for (int q = 0; q < MSIX_QUEUES; q++) program_entry(q, q % cpu_count);
+    pci_write32(card.bus, card.device, card.function, cap,
+                (control | MSIX_CONTROL_ENABLE) & ~MSIX_CONTROL_MASK);
+
+    /* IVAR: queue n's cause uses table entry n. Four bits per cause: the
+       entry number (bits 0-2) and "valid" (bit 3). */
+    uint32_t ivar = 0;
+    for (int q = 0; q < MSIX_QUEUES; q++) ivar |= (uint32_t)(q | 8) << (4 * q);
+    regs[REG_IVAR / 4] = ivar;
+    uint32_t all = 0;
+    for (int q = 0; q < MSIX_QUEUES; q++) all |= queue_cause[q];
+    regs[REG_ICR / 4] = all;                                /* nothing pending */
+    regs[REG_IMS / 4] = all;                                /* allow the four */
+
+    kprintf("e1000e: MSI-X with %u table entries in BAR %u; queues on CPUs", entries, table_info & 7);
+    for (int q = 0; q < MSIX_QUEUES; q++) kprintf(" %d", target[q]);
+    kprintf("\n");
+    return true;
+}
+
+bool msix_present(void) {
+    return table != NULL;
+}
+
+bool msix_route(int queue, int cpu) {
+    if (table == NULL || queue < 0 || queue >= MSIX_QUEUES) return false;
+    if (cpu < 0 || cpu >= cpu_count || !cpus[cpu].online) return false;
+    program_entry(queue, cpu);
+    return true;
+}
+
+void msix_interrupt(int queue) {
+    regs[REG_ICR / 4] = queue_cause[queue];                 /* handled: clear the cause */
+    /* QEMU's e1000e sometimes sends a queue's message a second time. A
+       real driver would just look for more work and find none; we only
+       count the interrupts we asked for. */
+    if (!__atomic_exchange_n(&raised[queue], false, __ATOMIC_ACQ_REL)) {
+        extra++;
+        return;
+    }
+    counts[queue]++;
+    last_cpu[queue] = cpu_current()->index;
+    __atomic_store_n(&handled[queue], true, __ATOMIC_RELEASE);
+}
+
+int msix_raise(int queue) {
+    if (table == NULL || queue < 0 || queue >= MSIX_QUEUES) return -1;
+    handled[queue] = false;
+    __atomic_store_n(&raised[queue], true, __ATOMIC_RELEASE);
+    regs[REG_ICS / 4] = queue_cause[queue];                 /* "this queue has work" */
+    uint64_t start = timer_ticks();
+    while (!__atomic_load_n(&handled[queue], __ATOMIC_ACQUIRE)) {
+        if (timer_ticks() - start > 10) return -1;
+        __asm__ volatile ("pause");
+    }
+    return last_cpu[queue];
+}
+
+int msix_target(int queue) {
+    return target[queue];
+}
+
+uint64_t msix_count(int queue) {
+    return counts[queue];
+}
+
+const char *msix_queue_name(int queue) {
+    return queue_name[queue];
+}
+```
+
+<ExampleFile path="step-42/src/msix.c" />
+
+<CodeInfo>
+<What>
+- **`program_entry`** masks the entry, writes its address (the CPU) and data (the vector), and unmasks it. Moving a queue to another CPU is just this: four writes to the card's memory.
+- **`msix_init`**:
+  1. finds the card and its MSI-X capability, and reads the table's BAR and offset and the table size;
+  2. switches on memory access and bus mastering, and switches off the old interrupt pin;
+  3. maps BAR 0 (the registers) and the table, uncached;
+  4. resets the card, masks every cause, and switches off throttling;
+  5. enables MSI-X with the **function mask** set, fills in the four entries (queue n on CPU n), and only then clears the mask;
+  6. writes **IVAR**: four bits per cause, the entry number and a "valid" bit, so queue n's cause uses entry n;
+  7. clears anything pending and allows the four queue causes in IMS.
+- **`msix_raise`** writes the queue's cause to ICS, which makes the card act as if that queue had work, and waits up to 100 ms for the handler.
+- **`msix_interrupt`** clears the cause in ICR and counts the interrupt on the CPU that handled it.
+</What>
+<Why>
+**Why mask while filling the table?** An enabled, unmasked entry that still holds zeroes would send its interrupt to address 0 with vector 0 if it fired. The function mask holds every entry back until the table is complete.
+
+**Why switch throttling off?** The 82574 can limit how often an entry interrupts (EITR), to save CPU time under heavy traffic. With it on, a held-back interrupt arrives later, after our demo has stopped waiting.
+
+**Why the `raised` flag?** QEMU's e1000e sometimes sends a queue's message twice. A real driver would look for more packets, find none and return; we only count the interrupts we asked for, so the counts stay exact.
+</Why>
+</CodeInfo>
+
+## Starting the network card: src/main.c
+
+Add `#include "msix.h"`, and after the `edu_init` line:
+
+```c title="src/main.c (in kmain)"
+    if (!msix_init()) kprintf("e1000e: no card with MSI-X\n");
+```
+
+## The queues command: src/cmd_system.c
+
+Add `#include "msix.h"` and `#include "lapic.h"`, and this command after `cmd_msi`:
+
+```c title="src/cmd_system.c"
+/* queues [QUEUE CPU]: raise each e1000e queue's MSI-X interrupt, or send
+   one queue's interrupt to another CPU (step 42). */
+static void cmd_queues(int argc, char **argv) {
+    if (!msix_present()) {
+        shell_error("queues: no e1000e card with MSI-X\n");
+        return;
+    }
+    uint32_t queue, cpu;
+    if (argc == 3 && parse_number(argv[1], &queue) && parse_number(argv[2], &cpu)) {
+        if (!msix_route(queue, cpu)) {
+            shell_error("queues: cannot send queue %u to CPU %u\n", queue, cpu);
+            return;
+        }
+        kprintf("Queue %u (%s) now interrupts CPU %u\n", queue, msix_queue_name(queue), cpu);
+        return;
+    }
+    if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int q = 0; q < MSIX_QUEUES; q++) {
+        int got = msix_raise(q);
+        kprintf("  queue %d  vector %d  sent to CPU %d  ", q, MSIX_VECTOR_FIRST + q, msix_target(q));
+        if (got < 0) kprintf("no interrupt came");
+        else kprintf("handled on CPU %d", got);
+        kprintf("  (%s, %lu so far)\n", msix_queue_name(q), msix_count(q));
+    }
+}
+```
+
+And its row, after `msi`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "queues", "queues [QUEUE CPU]", "raise the network card's MSI-X interrupts", NEEDS_NOTHING, cmd_queues },
+```
+
+## Build and run
+
+Run `make run`:
+
+<Checkpoint>
+```text
+e1000e: MSI-X with 5 table entries in BAR 3; queues on CPUs 0 1 2 3
+...
+root:/home> queues
+  queue 0  vector 52  sent to CPU 0  handled on CPU 0  (receive 0, 1 so far)
+  queue 1  vector 53  sent to CPU 1  handled on CPU 1  (receive 1, 1 so far)
+  queue 2  vector 54  sent to CPU 2  handled on CPU 2  (transmit 0, 1 so far)
+  queue 3  vector 55  sent to CPU 3  handled on CPU 3  (transmit 1, 1 so far)
+root:/home> queues 3 0
+Queue 3 (transmit 1) now interrupts CPU 0
+root:/home> queues
+  queue 0  vector 52  sent to CPU 0  handled on CPU 0  (receive 0, 2 so far)
+  queue 1  vector 53  sent to CPU 1  handled on CPU 1  (receive 1, 2 so far)
+  queue 2  vector 54  sent to CPU 2  handled on CPU 2  (transmit 0, 2 so far)
+  queue 3  vector 55  sent to CPU 0  handled on CPU 0  (transmit 1, 2 so far)
+```
+
+One device, four interrupts, four CPUs. The table is in BAR 3, a separate block of the card's memory.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"e1000e: no card with MSI-X"**: the machine is not q35 (`-M q35`), or a `-nic`/`-net none` option removed the card.
+- **"no interrupt came"** for every queue: IVAR was not written (causes have no entry), IMS does not allow the causes, or the function mask is still set.
+- **A page fault in `msix_init`**: the table is not in BAR 0. Use the BIR from the capability, and map the table's pages too.
+- **The counts go up by 2 each time**: the double messages from QEMU are being counted. Check `raised`.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Real drivers ask for one queue per CPU (Linux's `pci_alloc_irq_vectors` with `PCI_IRQ_AFFINITY`), and the card spreads incoming packets over the receive queues by a hash of their addresses and ports, so one connection always lands on the same CPU. Interrupt **moderation** (EITR) is switched on under load, and **NAPI** switches a busy queue from interrupts to polling until it is empty.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- An MSI is a memory write: the address picks the CPU, the data picks the vector.
+- The kernel finds a device's MSI capability by walking the PCI capability list.
+- The device needs bus mastering on, and MSI enabled, to send one.
+- MSIs need no I/O APIC and no pin routing tables, and each device can target its own CPU.
+- MSI-X gives every interrupt of a device its own table entry: its own address, data and mask.
+- The table lives in a BAR, found through the MSI-X capability.
+- The e1000e's IVAR register connects each queue's cause to a table entry.
+- One queue per CPU lets each CPU handle its own share of a device's work without locks.
+</Summary>
+
+**Next:** [Step 43: Balance interrupts across CPUs](/build/balance-interrupts-across-cpus) moves interrupts automatically, away from busy CPUs.

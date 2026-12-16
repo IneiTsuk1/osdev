@@ -105,6 +105,10 @@ STUB_NO_ERROR i
 %assign i i+1
 %endrep
 
+; Vector 128 (0x80): system calls from user programs.
+global stub_128
+STUB_NO_ERROR 128
+
 ; A table of the 48 stub addresses, so C can loop over them.
 section .rodata
 global interrupt_stubs

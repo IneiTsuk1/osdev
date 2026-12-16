@@ -7,6 +7,9 @@
 #include "idt.h"
 #include "timer.h"
 #include "lapic.h"
+#include "thread.h"
+#include "smpcall.h"
+#include "protect.h"
 
 struct cpu cpus[MAX_CPUS];
 int cpu_count;
@@ -44,6 +47,7 @@ void cpu_init_bsp(void) {
     c->online = true;
     cpu_count = 1;
     cpu_set_gs(c);
+    smp_calls_ready = true;     /* GS works: smp_call_poll may look for "this CPU" */
 }
 
 #define MSR_GS_BASE        0xC0000101   /* the GS base the CPU uses now          */
@@ -66,12 +70,12 @@ void ap_main(struct cpu *c) {
     gdt_load(c);
     cpu_set_gs(c);              /* after gdt_load, which loads a 0 selector into GS */
     idt_load();
+    protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 39) */
     lapic_enable();
     lapic_timer_start();        /* its own timer, 100 times a second */
     __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);
     kprintf("CPU %d: online, local APIC ID %u\n", c->index, c->lapic_id);
-    /* Nothing to run yet: sleep, but wake for interrupts (timer, IPIs). */
-    for (;;) __asm__ volatile ("sti; hlt");
+    threads_run_ap();           /* become this CPU's idle thread, and run threads */
 }
 
 static int cpus_online(void) {
@@ -121,9 +125,13 @@ void smp_init(void) {
 
 void cpu_list(void) {
     for (int i = 0; i < cpu_count; i++) {
-        kprintf("  CPU %d  APIC %2u  %s  %s  %6lu interrupts  %6lu timer  %2lu IPIs%s\n",
-                i, cpus[i].lapic_id, i == 0 ? "BSP" : "AP ",
-                cpus[i].online ? "online " : "offline", cpus[i].interrupts,
-                cpus[i].timer_ticks, cpus[i].ipis, &cpus[i] == cpu_current() ? "  <-" : "");
+        char running[16];
+        thread_running_on(i, running);
+        /* How busy it has been: the share of its timer ticks not spent idle. */
+        uint64_t ticks = cpus[i].timer_ticks ? cpus[i].timer_ticks : 1;
+        uint64_t busy = 100 - cpus[i].idle_ticks * 100 / ticks;
+        kprintf("  CPU %d  %s  %3lu%% busy  %4lu IPIs  %2d waiting  %3lu stolen  running %s\n",
+                i, i == 0 ? "BSP" : "AP ", busy, cpus[i].ipis,
+                cpus[i].queue.length, cpus[i].steals, running);
     }
 }

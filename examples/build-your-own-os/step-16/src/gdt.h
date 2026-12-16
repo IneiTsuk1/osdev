@@ -12,3 +12,6 @@ void gdt_init(void);
 
 /* Give the TSS a stack for interrupt stack table slot `index` (1 to 7). */
 void tss_set_ist(int index, uint64_t stack_top);
+
+/* Set the stack the CPU switches to when an interrupt arrives in user mode. */
+void tss_set_rsp0(uint64_t stack_top);

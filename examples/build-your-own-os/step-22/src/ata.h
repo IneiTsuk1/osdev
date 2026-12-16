@@ -4,13 +4,20 @@
 
 #define SECTOR_SIZE 512
 
-/* Find the IDE controller and the first hard disk on it. Returns false if none. */
-bool ata_init(void);
+/* The two drives an IDE channel can hold. */
+#define ATA_MASTER 0
+#define ATA_SLAVE  1
 
-/* Facts about the disk, from the IDENTIFY command. */
-const char *ata_model(void);
-uint64_t ata_sector_count(void);
+/* Find the IDE controller and the hard disks on its first channel.
+   Returns how many disks were found (0, 1 or 2). */
+int ata_init(void);
 
-/* Read or write `count` sectors starting at sector `lba`. Returns false on error. */
-bool ata_read(uint32_t lba, uint8_t count, void *buffer);
-bool ata_write(uint32_t lba, uint8_t count, const void *buffer);
+/* Facts about a disk, from the IDENTIFY command. */
+bool ata_present(int drive);
+const char *ata_model(int drive);
+uint64_t ata_sector_count(int drive);
+
+/* Read or write `count` sectors starting at sector `lba` of `drive`.
+   Returns false on error. */
+bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer);
+bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer);

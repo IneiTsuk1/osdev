@@ -26,7 +26,7 @@ sources:
     url: https://wiki.osdev.org/GPT
 ---
 
-Before a kernel can find a file system on a disk it must read the **partition table**, which splits the disk into ranges of sectors. Older PCs use the **MBR** scheme; UEFI machines use **GPT**, which keeps a "protective" MBR for compatibility. The [storage lesson](/learn/storage) covers disks, and [build step 15](/build/read-and-write-the-disk) reads raw sectors. LBA means logical block address: sector number from the start of the disk, counting from 0.
+Before a kernel can find a file system on a disk it must read the **partition table**, which splits the disk into ranges of sectors. Older PCs use the **MBR** scheme; UEFI machines use **GPT**, which keeps a "protective" MBR for compatibility. The [storage lesson](/learn/storage) covers disks, and [build step 11](/build/read-and-write-the-disk) reads raw sectors. LBA means logical block address: sector number from the start of the disk, counting from 0.
 
 ## Master boot record (LBA 0)
 

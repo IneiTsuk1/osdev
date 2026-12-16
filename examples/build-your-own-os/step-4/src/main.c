@@ -5,6 +5,8 @@
 #include "print.h"
 #include "serial.h"
 #include "console.h"
+#include "gdt.h"
+#include "idt.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -58,6 +60,25 @@ void kmain(void) {
     kprintf("Welcome to My OS!\n\n");
     kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
     kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
+
+    gdt_init();
+    uint16_t cs, tr;
+    __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
+    __asm__ volatile ("str %0" : "=r"(tr));
+    kprintf("GDT loaded: CS = 0x%02x, TSS = 0x%02x\n", cs, tr);
+
+    idt_init();
+    kprintf("IDT loaded.\n");
+
+    /* Test 1: a breakpoint. The handler should print a message and return. */
+    __asm__ volatile ("int3");
+    kprintf("Back in kmain after the breakpoint.\n");
+
+    /* Test 2: read from address 0, which is not mapped. This page faults. */
+    volatile uint64_t *bad = (volatile uint64_t *)0;
+    kprintf("Reading %p...\n", (void *)bad);
+    uint64_t value = *bad;
+    kprintf("This line never prints (value %lu)\n", value);
 
     halt();
 }

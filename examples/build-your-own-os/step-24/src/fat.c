@@ -3,6 +3,10 @@
 #include "heap.h"
 #include "print.h"
 #include "string.h"
+#include "rtc.h"
+
+/* Which ATA drive holds the file system. */
+static int drive;
 
 /* Where things are on the disk, worked out from the boot sector. */
 static uint32_t sectors_per_cluster;
@@ -33,9 +37,10 @@ _Static_assert(sizeof(struct dir_entry) == 32, "directory entries are 32 bytes")
 static uint16_t read16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 static uint32_t read32(const uint8_t *p) { return read16(p) | ((uint32_t)read16(p + 2) << 16); }
 
-bool fat_init(void) {
+bool fat_init(int disk) {
+    drive = disk;
     uint8_t boot[SECTOR_SIZE];
-    if (!ata_read(0, 1, boot)) return false;
+    if (!ata_read(drive, 0, 1, boot)) return false;
 
     if (boot[510] != 0x55 || boot[511] != 0xAA || memcmp(boot + 82, "FAT32   ", 8) != 0) {
         kprintf("FAT: the disk does not hold a FAT32 file system\n");
@@ -73,7 +78,7 @@ static uint32_t next_cluster(uint32_t cluster) {
     uint32_t offset = cluster * 4;                /* 4 bytes per FAT32 entry */
     uint32_t lba = fat_start + offset / SECTOR_SIZE;
     if (lba != cached) {
-        if (!ata_read(lba, 1, sector)) return END_OF_CHAIN;
+        if (!ata_read(drive, lba, 1, sector)) return END_OF_CHAIN;
         cached = lba;
     }
     return read32(sector + offset % SECTOR_SIZE) & 0x0FFFFFFF;   /* top 4 bits are reserved */
@@ -96,6 +101,19 @@ static void format_name(const struct dir_entry *e, char *out) {
     out[n] = '\0';
 }
 
+/* FAT keeps a time (2 bytes) then a date (2 bytes), in local time:
+   time = hour << 11 | minute << 5 | seconds / 2
+   date = (year - 1980) << 9 | month << 5 | day */
+static uint32_t fat_time(const uint8_t *modified) {
+    uint16_t time = read16(modified), date = read16(modified + 2);
+    if (date == 0) return 0;
+    struct date_time t = {
+        .year = 1980 + (date >> 9), .month = (date >> 5) & 15, .day = date & 31,
+        .hour = time >> 11, .minute = (time >> 5) & 63, .second = (time & 31) * 2,
+    };
+    return date_to_unix(&t);
+}
+
 /* Call `visit` for every file and directory in the directory starting at `cluster`.
    Stops early if `visit` returns false. */
 static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
@@ -103,7 +121,7 @@ static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
     if (buffer == NULL) return;
 
     while (cluster >= 2 && cluster < END_OF_CHAIN) {
-        if (!ata_read(cluster_to_sector(cluster), sectors_per_cluster, buffer)) break;
+        if (!ata_read(drive, cluster_to_sector(cluster), sectors_per_cluster, buffer)) break;
         struct dir_entry *entries = (struct dir_entry *)buffer;
         for (uint32_t i = 0; i < cluster_bytes / sizeof(struct dir_entry); i++) {
             struct dir_entry *e = &entries[i];
@@ -113,8 +131,14 @@ static void for_each_entry(uint32_t cluster, vfs_visit visit, void *context) {
             if (e->attributes & ATTR_VOLUME_ID) continue;           /* the disk's label */
             if (e->name[0] == '.') continue;                        /* "." and ".."     */
 
+            bool directory = e->attributes & ATTR_DIRECTORY;
             struct vfs_node entry = {
-                .is_directory = e->attributes & ATTR_DIRECTORY,
+                .is_directory = directory,
+                /* FAT has no permissions: everything looks like rwxr-xr-x
+                   or rw-r--r--, as Linux shows FAT disks. */
+                .mode         = directory ? 0x4000 | 0755 : 0x8000 | 0644,
+                .links        = 1,
+                .mtime        = fat_time(e->modified),
                 .id           = ((uint32_t)e->cluster_high << 16) | e->cluster_low,
                 .size         = e->size,
                 .ops          = &fat_ops,
@@ -158,8 +182,8 @@ static bool match(const struct vfs_node *entry, void *context) {
 /* ---- The VFS operations ------------------------------------------------- */
 
 static void fat_root(struct vfs_node *out) {
-    *out = (struct vfs_node){ .name = "/", .is_directory = true,
-                              .id = root_cluster, .ops = &fat_ops };
+    *out = (struct vfs_node){ .name = "/", .is_directory = true, .mode = 0x4000 | 0755,
+                              .links = 1, .id = root_cluster, .ops = &fat_ops };
 }
 
 static bool fat_lookup(const struct vfs_node *dir, const char *name, size_t length,
@@ -188,7 +212,7 @@ static int64_t fat_read(const struct vfs_node *file, uint64_t offset,
     uint64_t done = 0;
     while (done < length) {
         if (cluster < 2 || cluster >= END_OF_CHAIN ||
-            !ata_read(cluster_to_sector(cluster), sectors_per_cluster, cluster_data)) {
+            !ata_read(drive, cluster_to_sector(cluster), sectors_per_cluster, cluster_data)) {
             kfree(cluster_data);
             return -1;
         }

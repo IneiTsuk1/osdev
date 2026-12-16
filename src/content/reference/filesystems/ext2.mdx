@@ -166,7 +166,7 @@ With block size *B*, one indirect block holds *P = B / 4* pointers. File block *
 - the doubly indirect block if *n* < 12 + *P* + *P*²,
 - otherwise the triply indirect block.
 
-A pointer of **0** is a hole: read it as a block of zeros. A symbolic link shorter than 60 bytes stores its target directly in `i_block` ("fast symlink"); a longer target goes in a data block. [Build step 36](/build/link-files) adds both kinds.
+A pointer of **0** is a hole: read it as a block of zeros. A symbolic link shorter than 60 bytes stores its target directly in `i_block` ("fast symlink"); a longer target goes in a data block. [Build step 30](/build/link-files) adds both kinds.
 
 ## Directory entries
 

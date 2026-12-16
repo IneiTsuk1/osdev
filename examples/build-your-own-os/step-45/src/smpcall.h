@@ -1,7 +1,7 @@
 #pragma once
 #include <stdbool.h>
 
-/* Run a function on other CPUs, and wait for it to finish (step 45).
+/* Run a function on other CPUs, and wait for it to finish (step 38).
    Linux calls this smp_call_function. It is built on an IPI: the other
    CPU runs `fn` in its interrupt handler, so `fn` must be short and must
    not sleep. */

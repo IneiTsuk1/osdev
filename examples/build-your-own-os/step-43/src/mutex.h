@@ -5,7 +5,7 @@
 
 struct thread;
 
-/* A sleeping lock (step 43). Like a spinlock, only one thread at a time
+/* A sleeping lock (step 36). Like a spinlock, only one thread at a time
    can hold it. Unlike a spinlock, a thread that has to wait goes to sleep
    (blocks), so its CPU runs something else, and interrupts stay on while
    the mutex is held. Use it for things held a long time, such as a disk

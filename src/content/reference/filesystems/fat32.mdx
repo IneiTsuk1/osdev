@@ -24,7 +24,7 @@ sources:
     url: https://wiki.osdev.org/FAT
 ---
 
-**FAT32** is the simple file system used on USB sticks, SD cards and every UEFI system partition. A volume has four areas: the **reserved sectors** (boot sector, FSInfo, backup), the **FATs** (one or more copies of the cluster chain table), and the **data area** of clusters, which holds both files and directories. The [file systems lesson](/learn/file-systems) explains the idea, and [build step 16](/build/read-files-from-a-fat32-disk) reads files with it.
+**FAT32** is the simple file system used on USB sticks, SD cards and every UEFI system partition. A volume has four areas: the **reserved sectors** (boot sector, FSInfo, backup), the **FATs** (one or more copies of the cluster chain table), and the **data area** of clusters, which holds both files and directories. The [file systems lesson](/learn/file-systems) explains the idea, and [build step 12](/build/read-files-from-a-fat32-disk) reads files with it.
 
 All multi-byte values are little-endian. Sector offsets below are relative to the start of the partition (or of the disk if there is no partition table).
 

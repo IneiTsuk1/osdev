@@ -13,6 +13,8 @@
 #include "heap.h"
 #include "thread.h"
 #include "lock.h"
+#include "cpu.h"
+#include "irq.h"
 #include "user.h"
 #include "line.h"
 #include "path.h"
@@ -139,8 +141,8 @@ static void count_primes(void *arg) {
 
 static void cmd_spawn(int argc, char **argv) {
     (void)argc; (void)argv;
-    struct thread *t = thread_create("primes", count_primes, NULL);
-    if (t) kprintf("Started thread %d\n", t->id);
+    int id = thread_create("primes", count_primes, NULL);
+    if (id >= 0) kprintf("Started thread %d\n", id);
     else shell_error("Out of memory\n");
 }
 
@@ -273,6 +275,10 @@ static void run_program(int argc, char **argv, bool wait) {
     while (thread_exists(id)) {
         if (keyboard_interrupted() && thread_kill(id)) {
             kprintf_error("^C\n");
+            /* On another CPU it may still be running for a moment (until
+               its next interrupt), and it could still write exit_code:
+               wait until it is gone. */
+            while (thread_exists(id)) thread_sleep(10);
             exit_code = 130;                     /* what Unix shells report for Ctrl+C */
             while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
             break;
@@ -297,6 +303,57 @@ static void cmd_kill(int argc, char **argv) {
         return;
     }
     if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_cpus(int argc, char **argv) {
+    (void)argc; (void)argv;
+    cpu_list();
+}
+
+/* The mutex demo (step 36): four threads read the same file from the
+   disk over and over, so they keep wanting the file system at once. */
+#define READER_ROUNDS 100
+static void reader(void *arg) {
+    (void)arg;
+    uint64_t start = timer_ticks();
+    for (int i = 0; i < READER_ROUNDS; i++) {
+        struct vfs_node file;
+        if (!vfs_find("/bin/cat", &file)) return;
+        kfree(vfs_read_file(&file));
+    }
+    uint64_t took = timer_ticks() - start;
+    kprintf("[reader] thread %d read /bin/cat %d times in %lu.%02lu s\n",
+            thread_current()->id, READER_ROUNDS, took / 100, took % 100);
+}
+
+static void cmd_readers(int argc, char **argv) {
+    (void)argc; (void)argv;
+    for (int i = 0; i < 4; i++) thread_create("reader", reader, NULL);
+}
+
+static void cmd_locks(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint64_t taken, waited;
+    vfs_lock_stats(&taken, &waited);
+    kprintf("  file system mutex: taken %lu times, %lu of them had to sleep and wait\n",
+            taken, waited);
+}
+
+static void cmd_irqs(int argc, char **argv) {
+    uint32_t irq, cpu;
+    if (argc == 1) {
+        irq_list();
+        return;
+    }
+    if (argc != 3 || !parse_number(argv[1], &irq) || !parse_number(argv[2], &cpu)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!irq_route(irq, cpu)) {
+        shell_error("irqs: cannot send IRQ %u to CPU %u\n", irq, cpu);
+        return;
+    }
+    kprintf("IRQ %u now goes to CPU %u\n", irq, cpu);
 }
 
 static void cmd_reboot(int argc, char **argv) {
@@ -324,6 +381,10 @@ const struct command system_commands[] = {
     { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
     { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
     { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "cpus",   "cpus",              "list the processors",                      NEEDS_NOTHING, cmd_cpus },
+    { "readers", "readers",          "four threads read a file at once",         NEEDS_FILES,   cmd_readers },
+    { "locks",  "locks",             "how busy the file system mutex is",        NEEDS_NOTHING, cmd_locks },
+    { "irqs",   "irqs [IRQ CPU]",    "show IRQs, or send IRQ to another CPU",    NEEDS_NOTHING, cmd_irqs },
     { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };

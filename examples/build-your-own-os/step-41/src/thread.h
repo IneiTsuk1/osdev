@@ -15,7 +15,7 @@ enum thread_state {
     THREAD_SLEEPING,    /* waiting for a time to pass      */
     THREAD_BLOCKED,     /* waiting for an event, such as a key press */
     THREAD_DEAD,        /* finished, waiting to be cleaned up */
-    THREAD_NEW,         /* created, but not allowed to run yet (step 41) */
+    THREAD_NEW,         /* created, but not allowed to run yet (step 34) */
 };
 
 struct thread {
@@ -24,18 +24,23 @@ struct thread {
     char name[16];
     enum thread_state state;
     uint64_t cpu_ticks;         /* timer ticks spent running */
-    int cpu;                    /* the CPU it runs (or last ran) on (step 41) */
-    bool wakeup_pending;        /* unblocked before it got to block (step 41) */
-    bool kill_pending;          /* killed while running on another CPU (step 41) */
+    int cpu;                    /* its CPU: where it runs, or whose queue it is on (step 35) */
+    struct thread *queue_next;  /* the next thread in that CPU's run queue (step 35) */
+    bool wakeup_pending;        /* unblocked before it got to block (step 34) */
+    bool kill_pending;          /* killed while running on another CPU (step 34) */
+    int mutexes_held;           /* sleeping locks it holds now (step 36) */
+    bool waiting_for_mutex;     /* asleep in mutex_lock (step 36) */
+    struct thread *wait_next;   /* the next waiter for the same mutex (step 36) */
     uint64_t wake_tick;         /* when a sleeping thread wakes up */
     uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    uint64_t user_stack_top;    /* a program's random stack top (step 41) */
     void (*entry)(void *);      /* the function the thread runs */
     void *arg;
     void *stack;                /* its stack, from kmalloc */
     struct open_file *files[MAX_FILES];   /* a user program's open files */
     char args[ARGS_MAX];        /* the text after the program's name */
     char cwd[PATH_MAX];         /* its working directory, for relative paths */
-    /* Standard input and output, for a program the shell runs (step 34). */
+    /* Standard input and output, for a program the shell runs (step 28). */
     struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
     char *input;                /* what came down a pipe, from kmalloc, or NULL */
     uint64_t input_length, input_offset;

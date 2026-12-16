@@ -16,6 +16,10 @@
 #include "timer.h"
 #include "keyboard.h"
 #include "shell.h"
+#include "pci.h"
+#include "ata.h"
+#include "fat.h"
+#include "thread.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -155,7 +159,17 @@ void kmain(void) {
     keyboard_init();
     kprintf("Keyboard ready.\n");
 
-    shell_run();
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    bool have_disk = ata_init();
+    if (have_disk) {
+        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
+    }
+    bool have_files = have_disk && fat_init();
+
+    threads_init();                     /* kmain becomes thread 0 */
+
+    shell_run(have_disk, have_files);
 
     halt();
 }

@@ -3,10 +3,12 @@
 #include <stdint.h>
 #include "print.h"
 #include "serial.h"
+#include "console.h"
 
 /* Every character the kernel prints goes through here. */
 static void put_char(char c) {
     serial_putc(c);
+    console_putc(c);
 }
 
 static void put_string(const char *s) {

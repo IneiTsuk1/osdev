@@ -18,6 +18,8 @@ struct command {
 extern const struct command system_commands[];   /* cmd_system.c */
 extern const struct command file_commands[];     /* cmd_files.c  */
 extern const struct command text_commands[];     /* cmd_text.c   */
+extern const struct command edit_commands[];     /* edit.c       */
+extern const struct command tar_commands[];      /* tar.c        */
 
 #define MAX_ARGS 256                /* words after * and {1..9} are expanded */
 
@@ -38,6 +40,13 @@ void shell_error(const char *format, ...);
 
 /* Mark the command as failed without printing anything (grep finding nothing). */
 void shell_failed(void);
+
+/* A program's exit code: 0 worked, anything else failed. $? shows it. */
+void shell_exit_status(int code);
+
+/* If something is piped into the command that is running ("ls | run
+   upper"), point *data and *length at it and return true. */
+bool shell_piped_input(const char **data, size_t *length);
 
 /* Print on the screen even when the output goes into a pipe or a file,
    for questions such as rm -i's "remove x? (y/n)". */

@@ -1,14 +1,14 @@
 ---
-title: "Step 49: Put each program's stack somewhere new"
+title: "Step 41: Put each program's stack somewhere new"
 description: "Add address space layout randomisation (ASLR) for user stacks. Each program's stack starts at a random page in a 256 MiB window, so an exploit cannot hard-code where its buffers or return addresses are."
 type: guide
 difficulty: advanced
 category: security
-order: 49
+order: 41
 estimatedTime: 40
 architecture: x86-64
 prerequisites:
-  - catch-stack-smashing-with-canaries
+  - guard-kernel-stacks
 related:
   - security
   - loading-programs
@@ -30,9 +30,9 @@ sources:
 
 ## Why addresses matter to an attacker
 
-Most exploits need an address. To overwrite a return address with something useful, the attacker must say where to jump. To make a buffer on the stack hold their data and then use it, they must know where that buffer is. In step 48's `smash`, the attacker had to guess what to put in place of the `A`s.
+Most exploits need an address. To overwrite a return address with something useful, the attacker must say where to jump. To make a buffer on the stack hold their data and then use it, they must know where that buffer is. In step 40's `smash`, the attacker had to guess what to put in place of the `A`s.
 
-In our kernel, every program's stack has started at the same address since step 22: `0x00007FFFFFFFF000`. Run a program twice and a local variable sits at exactly the same place. An exploit that works once works every time, on every machine running our kernel.
+In our kernel, every program's stack has started at the same address since step 16: `0x00007FFFFFFFF000`. Run a program twice and a local variable sits at exactly the same place. An exploit that works once works every time, on every machine running our kernel.
 
 **Address space layout randomisation** (ASLR) puts things at a different, random address each time a program starts. An exploit that hard-codes an address now usually lands on unmapped memory and crashes, instead of working. Every major operating system does it.
 
@@ -50,13 +50,13 @@ We randomise the **stack**: its top moves down from `USER_STACK_TOP` by a random
 
 ## Random numbers: src/random.h and src/random.c
 
-Step 48's canary code has its own RDRAND helper, inside a file that must run before anything else. For everyone else, create `src/random.h`:
+Step 40's canary code has its own RDRAND helper, inside a file that must run before anything else. For everyone else, create `src/random.h`:
 
 ```c title="src/random.h"
 #pragma once
 #include <stdint.h>
 
-/* A random 64-bit number (step 49): from the CPU's RDRAND instruction if
+/* A random 64-bit number (step 41): from the CPU's RDRAND instruction if
    it has one, else a weak one made from the time-stamp counter. */
 uint64_t random_u64(void);
 ```
@@ -101,7 +101,7 @@ uint64_t random_u64(void) {
 In `user.h`, after `USER_STACK_SIZE`, add:
 
 ```c title="src/user.h"
-/* ASLR (step 49): each program's stack ends up to this far below
+/* ASLR (step 41): each program's stack ends up to this far below
    USER_STACK_TOP, at a random page: 65536 places, 16 bits of chance. */
 #define USER_STACK_RANDOM (256ull * 1024 * 1024)
 /* So a program's own code and data must end below here. */
@@ -125,7 +125,7 @@ static void user_thread_entry(void *arg) {
     enter_user_mode(entry, thread_current()->user_stack_top);
 }
 
-/* ASLR (step 49): put each program's stack somewhere new, so an attack
+/* ASLR (step 41): put each program's stack somewhere new, so an attack
    cannot rely on knowing where its buffers or return addresses are. */
 static bool aslr = true;
 
@@ -179,7 +179,7 @@ And the thread remembers it. After `t->address_space = space;` add:
 In `thread.h`, after `address_space`, add:
 
 ```c title="src/thread.h (in struct thread)"
-    uint64_t user_stack_top;    /* a program's random stack top (step 49) */
+    uint64_t user_stack_top;    /* a program's random stack top (step 41) */
 ```
 
 ## Keeping programs clear: src/elf.c
@@ -187,7 +187,7 @@ In `thread.h`, after `address_space`, add:
 The ELF loader refuses segments that would overlap the stack. The stack can now be anywhere in the window, so in `elf_load`, the last test of the segment check becomes:
 
 ```c title="src/elf.c (in elf_load)"
-            p->vaddr + p->memsz > USER_STACK_LOWEST) {        /* step 49 */
+            p->vaddr + p->memsz > USER_STACK_LOWEST) {        /* step 41 */
 ```
 
 ## Showing it: user/where.c and src/cmd_system.c
@@ -195,7 +195,7 @@ The ELF loader refuses segments that would overlap the stack. The stack can now 
 Create `user/where.c`:
 
 ```c title="user/where.c"
-/* where: print where this program's code, data and stack are (step 49).
+/* where: print where this program's code, data and stack are (step 41).
    Run it a few times: with ASLR on, the stack moves every time. */
 #include "syscall.h"
 
@@ -217,7 +217,7 @@ int main(void) {
 In `cmd_system.c`, add this command before `cmd_protect`:
 
 ```c title="src/cmd_system.c"
-/* aslr [on|off]: show or switch stack randomisation (step 49). */
+/* aslr [on|off]: show or switch stack randomisation (step 41). */
 static void cmd_aslr(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
         user_set_aslr(strcmp(argv[1], "on") == 0);
@@ -294,4 +294,4 @@ Our programs' code and data stay at `0x400000`, because they are linked to run a
 
 This is the end of Advanced 2. SMEP, SMAP, guard pages, canaries and ASLR now protect the kernel and its programs from many common kinds of bug.
 
-**Next:** [Step 50: Send interrupts as messages with MSI](/build/send-interrupts-as-messages-with-msi) starts Advanced 3, on scaling to many CPUs.
+**Next:** [Step 42: Send interrupts as messages with MSI and MSI-X](/build/send-interrupts-as-messages) starts Advanced 3, on scaling to many CPUs.

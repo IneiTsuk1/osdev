@@ -48,6 +48,28 @@ void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags) {
     __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
 }
 
+uint64_t vmm_translate(uint64_t virt) {
+    uint64_t *table = pml4;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT)) return 0;
+        if (shift == 12) return (entry & PTE_ADDRESS_MASK) | (virt & 0xFFF);
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return 0;
+}
+
+bool vmm_is_user_page(uint64_t virt) {
+    uint64_t *table = pml4;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT) || !(entry & PTE_USER)) return false;
+        if (shift == 12) return true;
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    return false;
+}
+
 void vmm_unmap(uint64_t virt) {
     uint64_t *pdpt = next_table(pml4, (virt >> 39) & 511);
     uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);

@@ -12,8 +12,8 @@ prerequisites:
   - physical-memory-manager
 related:
   - physical-memory-manager
-  - read-the-memory-map
-  - allocate-physical-frames
+  - find-and-allocate-physical-memory
+  - find-and-allocate-physical-memory
   - limine-protocol
 sources:
   - title: UEFI Specification 2.10, section 7.2 (Memory allocation services, EFI_MEMORY_TYPE)
@@ -28,7 +28,7 @@ sources:
     url: https://wiki.osdev.org/Memory_Map_(x86)
 ---
 
-A kernel must not guess where RAM is. Firmware reports a **memory map**: a list of physical address ranges, each with a type. Your [physical memory manager](/learn/physical-memory-manager) uses only the free ranges. This page lists the type codes each firmware interface uses, so you can read any of them. [Build step 7](/build/read-the-memory-map) prints Limine's map.
+A kernel must not guess where RAM is. Firmware reports a **memory map**: a list of physical address ranges, each with a type. Your [physical memory manager](/learn/physical-memory-manager) uses only the free ranges. This page lists the type codes each firmware interface uses, so you can read any of them. [Build step 5](/build/find-and-allocate-physical-memory) prints Limine's map.
 
 ## Fixed regions on a PC
 

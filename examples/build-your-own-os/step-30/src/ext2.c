@@ -86,6 +86,14 @@ _Static_assert(sizeof(struct inode) == 128, "the classic inode is 128 bytes");
 #define MODE_TYPE       0xF000
 #define MODE_DIRECTORY  0x4000
 #define MODE_FILE       0x8000
+#define MODE_SYMLINK    0xA000
+
+/* A symbolic link whose path fits in block[] (60 bytes) keeps it there,
+   with no data block at all: a "fast" symlink. Longer paths go in a data
+   block like a file's text. A fast link has no sectors in use. */
+static bool is_fast_link(const struct inode *in) {
+    return (in->mode & MODE_TYPE) == MODE_SYMLINK && in->sectors == 0;
+}
 
 /* A directory entry. Entries are packed one after another in the
    directory's blocks; rec_len says where the next one starts. */
@@ -93,7 +101,7 @@ struct __attribute__((packed)) dir_entry {
     uint32_t inode;                 /* 0 means "unused"                  */
     uint16_t rec_len;               /* bytes from here to the next entry */
     uint8_t  name_len;
-    uint8_t  file_type;             /* 1 = file, 2 = directory           */
+    uint8_t  file_type;             /* 1 file, 2 directory, 7 symlink    */
     char     name[];                /* name_len bytes, no '\0'           */
 };
 
@@ -509,6 +517,11 @@ static void free_tree(uint32_t block, int depth) {
 
 /* Give back all of a file's blocks. The caller writes the inode. */
 static void free_all_blocks(struct inode *in) {
+    if (is_fast_link(in)) {                   /* block[] holds text, not block numbers */
+        memset(in->block, 0, sizeof(in->block));
+        in->size = 0;
+        return;
+    }
     for (int i = 0; i < 12; i++) free_tree(in->block[i], 0);
     free_tree(in->block[12], 1);
     free_tree(in->block[13], 2);
@@ -528,14 +541,17 @@ static uint32_t entry_size(uint32_t length) {
     return (8 + length + 3) & ~3u;
 }
 
-static uint8_t file_type_for(bool directory) {
+/* The file_type byte of a directory entry, from the inode's mode. */
+static uint8_t file_type_for(uint16_t mode) {
     if (!(sb.feature_incompat & INCOMPAT_FILETYPE)) return 0;
-    return directory ? 2 : 1;
+    if ((mode & MODE_TYPE) == MODE_DIRECTORY) return 2;
+    if ((mode & MODE_TYPE) == MODE_SYMLINK) return 7;
+    return 1;                                    /* a regular file */
 }
 
 /* Put an entry for inode `number` in directory `dir`. */
 static bool add_entry(uint32_t dir, const char *name, size_t length, uint32_t number,
-                      bool directory) {
+                      uint16_t mode) {
     struct inode in;
     if (!read_inode(dir, &in)) return false;
     uint32_t needed = entry_size(length);
@@ -560,7 +576,7 @@ static bool add_entry(uint32_t dir, const char *name, size_t length, uint32_t nu
                 }
                 fresh->inode = number;
                 fresh->name_len = length;
-                fresh->file_type = file_type_for(directory);
+                fresh->file_type = file_type_for(mode);
                 memcpy(fresh->name, name, length);
                 bool ok = write_block(block, buffer);
                 kfree(buffer);
@@ -581,7 +597,7 @@ static bool add_entry(uint32_t dir, const char *name, size_t length, uint32_t nu
     e->inode = number;
     e->rec_len = block_size;                        /* the whole block */
     e->name_len = length;
-    e->file_type = file_type_for(directory);
+    e->file_type = file_type_for(mode);
     memcpy(e->name, name, length);
     in.size += block_size;
     bool ok = write_block(block, buffer) && write_inode(dir, &in, false);
@@ -653,6 +669,12 @@ static int64_t ext2_read(const struct vfs_node *file, uint64_t offset,
                          void *buffer, uint64_t length) {
     struct inode in;
     if (!read_inode(file->id, &in)) return -1;
+    if (is_fast_link(&in)) {                         /* the text is in block[] */
+        if (offset >= in.size) return 0;
+        if (length > in.size - offset) length = in.size - offset;
+        memcpy(buffer, (uint8_t *)in.block + offset, length);
+        return length;
+    }
     uint8_t *block_data = kmalloc(block_size);
     if (block_data == NULL) return -1;
 
@@ -708,13 +730,13 @@ static bool ext2_create(const struct vfs_node *dir, const char *name, size_t len
         dot->inode = number;
         dot->rec_len = 12;
         dot->name_len = 1;
-        dot->file_type = file_type_for(true);
+        dot->file_type = file_type_for(MODE_DIRECTORY);
         dot->name[0] = '.';
         struct dir_entry *dotdot = (struct dir_entry *)(buffer + 12);
         dotdot->inode = dir->id;
         dotdot->rec_len = block_size - 12;          /* the rest of the block */
         dotdot->name_len = 2;
-        dotdot->file_type = file_type_for(true);
+        dotdot->file_type = file_type_for(MODE_DIRECTORY);
         dotdot->name[0] = '.';
         dotdot->name[1] = '.';
         write_block(block, buffer);
@@ -731,7 +753,7 @@ static bool ext2_create(const struct vfs_node *dir, const char *name, size_t len
         in.mode = MODE_FILE | 0644;                 /* rw-r--r-- */
         in.links_count = 1;
     }
-    if (!write_inode(number, &in, true) || !add_entry(dir->id, name, length, number, directory)) {
+    if (!write_inode(number, &in, true) || !add_entry(dir->id, name, length, number, in.mode)) {
         return false;
     }
     return make_node(number, name, length, out);
@@ -856,7 +878,7 @@ static bool ext2_rename(const struct vfs_node *from, const char *name, size_t le
     /* The new name first, then the old one goes: if the power failed in
        between, the file would have two names, which e2fsck can fix,
        rather than none, which would lose it. */
-    if (!add_entry(to->id, new_name, new_length, l.found, directory)) return false;
+    if (!add_entry(to->id, new_name, new_length, l.found, in.mode)) return false;
     if (remove_entry(from->id, name, length) == 0) return false;
 
     if (directory && from->id != to->id) {
@@ -867,6 +889,57 @@ static bool ext2_rename(const struct vfs_node *from, const char *name, size_t le
     }
     in.ctime = rtc_now();
     return write_inode(l.found, &in, false);
+}
+
+static bool ext2_symlink(const struct vfs_node *dir, const char *name, size_t length,
+                         const char *target, struct vfs_node *out) {
+    size_t target_length = strlen(target);
+    if (read_only || length > 255 || target_length == 0 || target_length >= block_size) {
+        return false;
+    }
+    uint32_t number = alloc_inode(group_of_inode(dir->id), false);
+    if (number == 0) return false;
+
+    struct inode in;
+    memset(&in, 0, sizeof(in));
+    in.mode = MODE_SYMLINK | 0777;               /* a link's own permissions are never used */
+    in.links_count = 1;
+    in.atime = in.ctime = in.mtime = rtc_now();
+    in.size = target_length;
+    uint8_t *buffer = NULL;
+    if (target_length < sizeof(in.block)) {
+        memcpy(in.block, target, target_length);  /* fast: no data block */
+    } else {
+        /* slow: one data block holding the path, the rest of it zeros */
+        buffer = kmalloc(block_size);
+        uint32_t block = buffer ? block_for_write(&in, 0, group_of_inode(dir->id)) : 0;
+        if (block == 0) {
+            kfree(buffer);
+            free_inode(number, false);
+            save_groups();
+            save_superblock();
+            return false;
+        }
+        memset(buffer, 0, block_size);
+        memcpy(buffer, target, target_length);
+        write_block(block, buffer);
+        kfree(buffer);
+    }
+    if (!write_inode(number, &in, true) || !add_entry(dir->id, name, length, number, in.mode)) {
+        return false;
+    }
+    return make_node(number, name, length, out);
+}
+
+static bool ext2_link(const struct vfs_node *dir, const char *name, size_t length,
+                      const struct vfs_node *file) {
+    struct inode in;
+    if (read_only || length > 255 || !read_inode(file->id, &in)) return false;
+    if ((in.mode & MODE_TYPE) == MODE_DIRECTORY) return false;   /* would make loops */
+    if (!add_entry(dir->id, name, length, file->id, in.mode)) return false;
+    in.links_count++;                            /* one more name for the same inode */
+    in.ctime = rtc_now();
+    return write_inode(file->id, &in, false);
 }
 
 const struct vfs_ops ext2_ops = {
@@ -880,4 +953,6 @@ const struct vfs_ops ext2_ops = {
     .truncate = ext2_truncate,
     .remove   = ext2_remove,
     .rename   = ext2_rename,
+    .symlink  = ext2_symlink,
+    .link     = ext2_link,
 };

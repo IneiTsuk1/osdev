@@ -1,10 +1,10 @@
 ---
-title: "Step 15: Read and write the disk"
+title: "Step 11: Read and write the disk"
 description: Attach a disk to QEMU, find its IDE controller with PCI, and write an ATA driver that reads and writes 512-byte sectors.
 type: guide
 difficulty: advanced
 category: storage
-order: 15
+order: 11
 estimatedTime: 45
 architecture: x86-64
 prerequisites:
@@ -32,7 +32,7 @@ sources:
 
 ## A disk is a row of sectors
 
-Memory forgets everything when the power goes off; a disk does not. But a disk doesn't know about files. It offers one thing: a long row of numbered blocks called **sectors**, usually 512 bytes each. You ask for "sector 5" and get 512 bytes back, or hand it 512 bytes to keep. The number is called the **LBA** (logical block address). Files and folders are a layer the kernel builds on top, in step 16.
+Memory forgets everything when the power goes off; a disk does not. But a disk doesn't know about files. It offers one thing: a long row of numbered blocks called **sectors**, usually 512 bytes each. You ask for "sector 5" and get 512 bytes back, or hand it 512 bytes to keep. The number is called the **LBA** (logical block address). Files and folders are a layer the kernel builds on top, in step 12.
 
 To reach the disk we talk to its **controller**. We use the oldest and simplest kind, an **IDE** controller speaking **ATA**, in **PIO** mode (programmed I/O): the CPU moves every 16-bit word itself through an I/O port. It is slow, but it needs no DMA, no interrupts and no memory structures, so a working driver fits in one short file.
 
@@ -88,7 +88,7 @@ debug: myos.iso disk.img
 <Why>
 - **Why add a controller?** The `q35` machine's own disk controller is AHCI (the "SATA controller" in `lspci`). Adding a PIIX3 gives us the classic IDE interface that ATA PIO needs.
 - **`format=raw`** means the file holds the sectors exactly, byte for byte, with no extra format around them. You can open it with any hex viewer to check what your kernel wrote.
-- **`-boot d`** matters from step 16 on. A disk with a file system looks bootable to the firmware, and it would try that instead of your CD.
+- **`-boot d`** matters from step 12 on. A disk with a file system looks bootable to the firmware, and it would try that instead of your CD.
 - **`make clean` keeps the disk.** It only deletes build files, so what you write survives. Delete `disk.img` yourself to start with an empty disk.
 </Why>
 </CodeInfo>
@@ -283,7 +283,7 @@ bool ata_write(uint32_t lba, uint8_t count, const void *buffer) {
 
 <CodeInfo>
 <What>
-- `find_controller` asks the PCI code from step 14 for an IDE controller (class `0x01`, subclass `0x01`), switches on its I/O ports, and works out which ports its first channel uses.
+- `find_controller` asks the PCI code from step 10 for an IDE controller (class `0x01`, subclass `0x01`), switches on its I/O ports, and works out which ports its first channel uses.
 - `ata_init` selects the first drive, sends **IDENTIFY** (`0xEC`), and reads back 256 words that describe the disk: its model name and how many sectors it has.
 - `ata_read` writes the drive, LBA and count into the channel's registers, sends **READ SECTORS** (`0x20`), then for each sector waits until data is ready and reads 256 words from the data port.
 - `ata_write` does the same with **WRITE SECTORS** (`0x30`), sending words instead of reading them, and ends with **CACHE FLUSH** (`0xE7`).
@@ -525,5 +525,5 @@ Now type `reboot` (QEMU closes), run `make run` again and type `sector 5`. The t
 - ATA PIO: describe the sectors, send a command, wait for BSY to clear and DRQ to set, then move 256 words per sector.
 - IDENTIFY tells you what the disk is; CACHE FLUSH makes sure writes really reach it.
 
-**Next:** [Step 16: Read files from a FAT32 disk](/build/read-files-from-a-fat32-disk).
+**Next:** [Step 12: Read files from a FAT32 disk](/build/read-files-from-a-fat32-disk).
 </Summary>

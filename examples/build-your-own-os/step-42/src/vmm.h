@@ -40,5 +40,7 @@ void vmm_free_address_space(uint64_t space);
 void vmm_map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
 uint64_t vmm_translate_user(uint64_t space, uint64_t virt);
 
-/* Remove the mapping for one page. */
-void vmm_unmap(uint64_t virt);
+/* Remove the mapping for one page, and return the physical address it
+   pointed to. Only this CPU's TLB forgets it: other CPUs need a TLB
+   shootdown (tlb.h, step 38). */
+uint64_t vmm_unmap(uint64_t virt);

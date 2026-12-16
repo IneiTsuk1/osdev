@@ -11,10 +11,14 @@ void console_clear(void);
 uint64_t console_columns(void);
 uint64_t console_rows(void);
 
+/* Look back through earlier output: move the view `lines` further back
+   (negative: towards the live screen). New output jumps back to live. */
+void console_scroll_view(int64_t lines);
+
 /* Show or hide a block cursor where the next character will go. */
 void console_show_cursor(bool show);
 
-/* For full-screen programs such as the editor (step 35). */
+/* For full-screen programs such as the editor (step 29). */
 
 /* Draw `c` in the cell at (column, row), with the colours swapped if
    `inverted`. Never moves the cursor or scrolls. */

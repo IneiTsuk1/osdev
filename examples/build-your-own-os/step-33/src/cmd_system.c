@@ -13,10 +13,13 @@
 #include "heap.h"
 #include "thread.h"
 #include "lock.h"
+#include "cpu.h"
+#include "lapic.h"
 #include "user.h"
 #include "line.h"
 #include "path.h"
 #include "rtc.h"
+#include "vars.h"
 
 /* Read a decimal number. False if `text` is not one. */
 static bool parse_number(const char *text, uint32_t *out) {
@@ -193,6 +196,28 @@ static void cmd_race(int argc, char **argv) {
 /* Load a program from the disk and run it in user mode. argv[1] is its
    path; the words after it are its arguments. If `wait` is true, wait
    until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+/* The exported variables as "NAME=value" lines, for a new program. */
+static char env_text[ENV_MAX];
+static size_t env_used;
+
+static void add_exported(const char *name, const char *value, bool exported) {
+    size_t n = strlen(name), v = strlen(value);
+    if (!exported || env_used + n + v + 3 > sizeof(env_text)) return;
+    memcpy(env_text + env_used, name, n);
+    env_text[env_used + n] = '=';
+    memcpy(env_text + env_used + n + 1, value, v);
+    env_used += n + v + 1;
+    env_text[env_used++] = '\n';
+    env_text[env_used] = '\0';
+}
+
+static const char *environment(void) {
+    env_used = 0;
+    env_text[0] = '\0';
+    var_each(add_exported);
+    return env_text;
+}
+
 static void run_program(int argc, char **argv, bool wait) {
     if (argc < 2) {
         shell_usage(argv[0]);
@@ -222,7 +247,19 @@ static void run_program(int argc, char **argv, bool wait) {
         shell_error("Could not read %s\n", path);
         return;
     }
-    int id = user_run_program(file.name, data, file.size, args, shell_cwd());
+    /* Where its standard input and output go. A program run with "run"
+       prints as the shell does, so pipes and "> file" catch it; one run
+       with "start" prints on the screen and reads nothing. */
+    /* If the program crashes, exit() never runs and the code stays 139:
+       Unix shells report a crash as 128 + 11, the number of SIGSEGV. */
+    int exit_code = 139;
+    struct program_io io = { NULL, NULL, 0, false, environment(), wait ? &exit_code : NULL };
+    if (wait) {
+        io.prints_for = thread_current();
+        io.keyboard = !shell_piped_input(&io.input, &io.input_length);
+    }
+    keyboard_interrupted();                      /* forget an old Ctrl+C */
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd(), &io);
     kfree(data);                    /* the program has been copied into place */
     if (id < 0) {
         shell_error("Could not start %s\n", path);
@@ -232,16 +269,19 @@ static void run_program(int argc, char **argv, bool wait) {
         kprintf("Started %s as thread %d\n", file.name, id);
         return;
     }
-    /* Wait for it without using the CPU, but look at the keyboard every
-       20 ms: Ctrl+C stops the program. Other keys are thrown away. */
+    /* Wait for it without using the CPU, checking for Ctrl+C every 20 ms.
+       The program may be reading the keyboard itself, so the shell must
+       not take keys: keyboard_interrupted only looks at a flag. */
     while (thread_exists(id)) {
-        if (keyboard_poll() == CTRL('c')) {
-            thread_kill(id);
-            kprintf("^C\n");
+        if (keyboard_interrupted() && thread_kill(id)) {
+            kprintf_error("^C\n");
+            exit_code = 130;                     /* what Unix shells report for Ctrl+C */
+            while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
             break;
         }
         thread_sleep(20);
     }
+    if (exit_code != 0) shell_exit_status(exit_code);
 }
 
 static void cmd_run(int argc, char **argv) {
@@ -259,6 +299,26 @@ static void cmd_kill(int argc, char **argv) {
         return;
     }
     if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
+}
+
+static void cmd_cpus(int argc, char **argv) {
+    (void)argc; (void)argv;
+    cpu_list();
+}
+
+static void cmd_ipi(int argc, char **argv) {
+    uint32_t n;
+    if (argc != 2 || !parse_number(argv[1], &n)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if ((int)n >= cpu_count || !cpus[n].online) {
+        shell_error("ipi: there is no CPU %u running\n", n);
+        return;
+    }
+    kprintf("CPU %d: sending an IPI to CPU %u\n", cpu_current()->index, n);
+    lapic_send_ipi(cpus[n].lapic_id, IPI_VECTOR);
+    timer_sleep(20);            /* give its message time to appear first */
 }
 
 static void cmd_reboot(int argc, char **argv) {
@@ -286,6 +346,8 @@ const struct command system_commands[] = {
     { "run",    "run PROGRAM [ARGS]", "run a program and wait (Ctrl+C stops it)", NEEDS_FILES,  cmd_run },
     { "start",  "start PROGRAM [ARGS]", "run a program in the background",       NEEDS_FILES,   cmd_start },
     { "kill",   "kill ID",           "stop the program running as thread ID",    NEEDS_NOTHING, cmd_kill },
+    { "cpus",   "cpus",              "list the processors",                      NEEDS_NOTHING, cmd_cpus },
+    { "ipi",    "ipi N",             "interrupt CPU N from this one",            NEEDS_NOTHING, cmd_ipi },
     { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };

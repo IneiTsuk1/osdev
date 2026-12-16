@@ -26,7 +26,7 @@ sources:
     url: https://wiki.osdev.org/PCI_IDE_Controller
 ---
 
-**PIO** (programmed I/O) is the simplest way to use an IDE/ATA disk: the CPU writes the sector address to a few I/O ports, sends a command and copies each sector 16 bits at a time. It is slow and holds the CPU, but needs no DMA setup. QEMU's IDE controller and many emulators support it. The [storage lesson](/learn/storage) introduces disks, and [build step 15](/build/read-and-write-the-disk) uses this page's sequences.
+**PIO** (programmed I/O) is the simplest way to use an IDE/ATA disk: the CPU writes the sector address to a few I/O ports, sends a command and copies each sector 16 bits at a time. It is slow and holds the CPU, but needs no DMA setup. QEMU's IDE controller and many emulators support it. The [storage lesson](/learn/storage) introduces disks, and [build step 11](/build/read-and-write-the-disk) uses this page's sequences.
 
 ## Ports (compatibility mode)
 

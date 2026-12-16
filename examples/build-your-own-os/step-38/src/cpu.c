@@ -6,6 +6,9 @@
 #include "vmm.h"
 #include "idt.h"
 #include "timer.h"
+#include "lapic.h"
+#include "thread.h"
+#include "smpcall.h"
 
 struct cpu cpus[MAX_CPUS];
 int cpu_count;
@@ -42,26 +45,35 @@ void cpu_init_bsp(void) {
     c->lapic_id = lapic_id_now();
     c->online = true;
     cpu_count = 1;
+    cpu_set_gs(c);
+    smp_calls_ready = true;     /* GS works: smp_call_poll may look for "this CPU" */
 }
 
-struct cpu *cpu_current(void) {
-    /* Look ourselves up by APIC ID. Simple, but CPUID is slow (and in a
-       virtual machine it traps to the hypervisor): step 39 replaces this. */
-    uint32_t id = lapic_id_now();
-    for (int i = 0; i < cpu_count; i++) {
-        if (cpus[i].lapic_id == id) return &cpus[i];
-    }
-    return &cpus[0];
+#define MSR_GS_BASE        0xC0000101   /* the GS base the CPU uses now          */
+#define MSR_KERNEL_GS_BASE 0xC0000102   /* the other one: swapgs exchanges them  */
+
+static void write_msr(uint32_t msr, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
+}
+
+void cpu_set_gs(struct cpu *cpu) {
+    /* In the kernel, GS points at this CPU's struct cpu. The value user
+       programs get starts as 0; swapgs swaps the two on every entry to and
+       exit from the kernel. */
+    write_msr(MSR_GS_BASE, (uint64_t)cpu);
+    write_msr(MSR_KERNEL_GS_BASE, 0);
 }
 
 /* Where an AP arrives, on its own stack and our page tables (smp.asm). */
 void ap_main(struct cpu *c) {
     gdt_load(c);
+    cpu_set_gs(c);              /* after gdt_load, which loads a 0 selector into GS */
     idt_load();
+    lapic_enable();
+    lapic_timer_start();        /* its own timer, 100 times a second */
     __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);
     kprintf("CPU %d: online, local APIC ID %u\n", c->index, c->lapic_id);
-    /* Nothing to do yet: sleep, with interrupts off, for good. */
-    for (;;) __asm__ volatile ("cli; hlt");
+    threads_run_ap();           /* become this CPU's idle thread, and run threads */
 }
 
 static int cpus_online(void) {
@@ -111,7 +123,13 @@ void smp_init(void) {
 
 void cpu_list(void) {
     for (int i = 0; i < cpu_count; i++) {
-        kprintf("  CPU %d  APIC ID %2u  %s  %s\n", i, cpus[i].lapic_id,
-                i == 0 ? "BSP" : "AP ", cpus[i].online ? "online" : "did not start");
+        char running[16];
+        thread_running_on(i, running);
+        /* How busy it has been: the share of its timer ticks not spent idle. */
+        uint64_t ticks = cpus[i].timer_ticks ? cpus[i].timer_ticks : 1;
+        uint64_t busy = 100 - cpus[i].idle_ticks * 100 / ticks;
+        kprintf("  CPU %d  %s  %3lu%% busy  %4lu IPIs  %2d waiting  %3lu stolen  running %s\n",
+                i, i == 0 ? "BSP" : "AP ", busy, cpus[i].ipis,
+                cpus[i].queue.length, cpus[i].steals, running);
     }
 }

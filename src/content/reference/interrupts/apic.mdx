@@ -13,7 +13,7 @@ prerequisites:
 related:
   - interrupt-controllers
   - multiprocessing
-  - handle-hardware-interrupts
+  - handle-interrupts-and-count-time
   - acpi-tables
   - pic-8259
 sources:
@@ -98,7 +98,7 @@ Write **0** to the EOI register (`0x0B0`) at the end of every handler for an int
 | 16 | Mask | 1 = masked |
 | 18–17 | Timer mode | Timer only: `00` one-shot, `01` periodic, `10` TSC-deadline |
 
-On PCs LINT0 is usually wired to the legacy PIC (ExtINT) and LINT1 to NMI. That is how [build step 11](/build/handle-hardware-interrupts) receives PIC interrupts through the local APIC.
+On PCs LINT0 is usually wired to the legacy PIC (ExtINT) and LINT1 to NMI. That is how [build step 8](/build/handle-interrupts-and-count-time) receives PIC interrupts through the local APIC.
 
 ## APIC timer
 

@@ -1,10 +1,10 @@
 ---
-title: "Step 24: Add a virtual file system"
+title: "Step 18: Add a virtual file system"
 description: Put one set of file functions between your kernel and its file system drivers, so the shell and programs no longer care whether a file lives on FAT32, ext2 or anything else.
 type: guide
 difficulty: advanced
 category: file-systems
-order: 24
+order: 18
 estimatedTime: 40
 architecture: x86-64
 prerequisites:
@@ -31,14 +31,14 @@ sources:
 
 Your shell calls `fat_find`, `fat_list` and `fat_read_file`. That works while FAT32 is the only file system, but this part of the guide adds a second one: **ext2**, the classic Linux file system. If the shell had to know both, every command would need an `if` for each kind of disk, and so would every system call you add later.
 
-The answer is a layer in between, the **virtual file system**. The shell (and, in step 27, user programs) only ever call `vfs_find`, `vfs_list` and `vfs_read`. Each file system driver promises to provide the same small set of functions, and the VFS calls the right driver's version.
+The answer is a layer in between, the **virtual file system**. The shell (and, in step 21, user programs) only ever call `vfs_find`, `vfs_list` and `vfs_read`. Each file system driver promises to provide the same small set of functions, and the VFS calls the right driver's version.
 
 <Diagram
   caption="The shell talks to the VFS. The VFS picks a driver from the mount table. The drivers talk to the disk."
   chart={`flowchart TD
   S["shell and programs"] --> V["VFS<br/>vfs_find, vfs_list, vfs_read"]
   V --> F["FAT32 driver<br/>(this step)"]
-  V -.-> E["ext2 driver<br/>(step 25)"]
+  V -.-> E["ext2 driver<br/>(step 19)"]
   F --> A["ATA driver"]
   E --> A`}
 />
@@ -46,7 +46,7 @@ The answer is a layer in between, the **virtual file system**. The shell (and, i
 Two ideas make it work:
 
 - **A table of functions.** C has no classes, but it has pointers to functions. A driver fills in a `struct vfs_ops` with pointers to its own `lookup`, `list` and `read`, and the VFS calls through those pointers. Linux does exactly this, with a much bigger table.
-- **Mounting.** Each file system is attached ("mounted") at a path. In this step FAT32 is mounted at `/`, so every path belongs to it. In step 25 ext2 takes `/`, and FAT32 moves to `/fat`.
+- **Mounting.** Each file system is attached ("mounted") at a path. In this step FAT32 is mounted at `/`, so every path belongs to it. In step 19 ext2 takes `/`, and FAT32 moves to `/fat`.
 
 <LearnMore slugs={['file-systems', 'storage']} />
 
@@ -125,7 +125,7 @@ uint8_t *vfs_read_file(const struct vfs_node *file);
 <Why>
 - **`id` is the driver's business.** For FAT32 it is the file's first cluster; for ext2 it will be an inode number. The VFS never looks inside it, it just hands it back to the driver.
 - **`ops` travels with the node.** Once you have found a file, reading it needs no more searching: `file->ops->read` goes straight to the right driver.
-- **Reading at an offset.** `read` takes an `offset` and a `length` instead of loading the whole file. Programs that read a big file a piece at a time need this (step 27), and `vfs_read_file` is easy to build on top of it.
+- **Reading at an offset.** `read` takes an `offset` and a `length` instead of loading the whole file. Programs that read a big file a piece at a time need this (step 21), and `vfs_read_file` is easy to build on top of it.
 </Why>
 </CodeInfo>
 
@@ -267,7 +267,7 @@ uint8_t *vfs_read_file(const struct vfs_node *file) {
 </What>
 <Why>
 - **The VFS does the work every driver would repeat.** Splitting paths at `/`, handling `docs/x` without a leading slash, and checking that you do not read past the end of a file all happen once, here. A driver only has to find one name in one directory.
-- **A lock around every operation.** Drivers keep buffers and cached sectors in static variables. In step 27 user programs open files through system calls while the shell may be using files too, so only one file system operation may run at a time. The spinlock from step 19 turns interrupts off, so nothing can switch threads in the middle.
+- **A lock around every operation.** Drivers keep buffers and cached sectors in static variables. In step 21 user programs open files through system calls while the shell may be using files too, so only one file system operation may run at a time. The spinlock from step 14 turns interrupts off, so nothing can switch threads in the middle.
 - **`find_unlocked` and `vfs_find`.** `vfs_list` needs to find a directory and list it while holding the lock once. Taking a spinlock twice from the same thread would wait forever, so the lookup is a separate function that expects the caller to hold the lock already.
 </Why>
 </CodeInfo>
@@ -288,7 +288,7 @@ bool fat_init(void);
 extern const struct vfs_ops fat_ops;
 ```
 
-Then replace `fat.c`. Everything up to `format_name` is the same as in step 16. From `for_each_entry` down, the file is new or changed:
+Then replace `fat.c`. Everything up to `format_name` is the same as in step 12. From `for_each_entry` down, the file is new or changed:
 
 ```c title="src/fat.c"
 #include "fat.h"
@@ -513,7 +513,7 @@ const struct vfs_ops fat_ops = {
 - `fat_ops` is the driver's table of functions. `main.c` passes it to `vfs_mount`.
 </What>
 <Why>
-- **Skipping clusters means walking the chain.** In FAT, the only way to find a file's 10th cluster is to follow the chain through the first nine. That is why FAT is slow at jumping into the middle of big files, and one reason ext2 (step 25) stores a file's block numbers in a table instead.
+- **Skipping clusters means walking the chain.** In FAT, the only way to find a file's 10th cluster is to follow the chain through the first nine. That is why FAT is slow at jumping into the middle of big files, and one reason ext2 (step 19) stores a file's block numbers in a table instead.
 - **`const struct vfs_ops`.** The table never changes, so it can be `const`. Nothing can overwrite the function pointers by mistake.
 - **`.` and `..` are hidden.** The VFS walks paths by itself, so the drivers do not need to show these entries, and `ls` looks the same on every file system.
 </Why>
@@ -805,7 +805,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-24/src/shell.c" />
+<ExampleFile path="step-18/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -952,7 +952,7 @@ My thread id is 2
 [kernel] thread 2 exited with code 0
 ```
 
-Everything works as it did in step 23, which is the point: the shell no longer knows that the disk is FAT32.
+Everything works as it did in step 17, which is the point: the shell no longer knows that the disk is FAT32.
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
@@ -970,5 +970,5 @@ Everything works as it did in step 23, which is the point: the shell no longer k
 - The mount table maps paths to drivers; the longest matching mount wins.
 - The VFS does the shared work (splitting paths, checking sizes, locking), so drivers only answer simple questions.
 
-**Next:** [Step 25: Read an ext2 disk](/build/read-an-ext2-disk) adds a second disk and a second driver, and mounts ext2 at `/`.
+**Next:** [Step 19: Read an ext2 disk](/build/read-an-ext2-disk) adds a second disk and a second driver, and mounts ext2 at `/`.
 </Summary>

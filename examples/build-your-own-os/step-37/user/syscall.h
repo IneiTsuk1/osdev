@@ -17,7 +17,7 @@
 #define SYS_ARGS        9
 #define SYS_GETENV     10
 
-/* Every program starts with these three open (step 34). */
+/* Every program starts with these three open (step 28). */
 #define STDIN  0                    /* standard input: a pipe, or the keyboard */
 #define STDOUT 1                    /* standard output: the screen, or a pipe  */
 #define STDERR 2                    /* standard error: for error messages      */

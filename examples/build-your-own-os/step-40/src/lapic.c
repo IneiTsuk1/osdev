@@ -4,6 +4,7 @@
 #include "cpu.h"
 #include "timer.h"
 #include "print.h"
+#include "thread.h"
 
 /* Local APIC registers: offsets from its base address. Each is 32 bits,
    on a 16-byte boundary. Every CPU sees ITS OWN local APIC at the same address. */
@@ -60,6 +61,10 @@ void lapic_enable(void) {
     lapic_write(LAPIC_SPURIOUS, 0x100 | SPURIOUS_VECTOR);
 }
 
+void lapic_mask_lint0(void) {
+    lapic_write(LAPIC_LVT_LINT0, LVT_MASKED);
+}
+
 void lapic_eoi(void) {
     lapic_write(LAPIC_EOI, 0);
 }
@@ -91,6 +96,7 @@ void lapic_timer_start(void) {
 
 void lapic_timer_tick(void) {
     cpu_current()->timer_ticks++;
+    scheduler_tick_cpu();       /* this CPU's time slice (thread.c) */
     lapic_eoi();
 }
 
@@ -102,8 +108,10 @@ void lapic_send_ipi(uint32_t lapic_id, uint8_t vector) {
 }
 
 void ipi_received(void) {
+    /* Another CPU made a thread ready while we were idle (wake_a_cpu in
+       thread.c): look for it at the end of this interrupt. */
     struct cpu *c = cpu_current();
     c->ipis++;
-    kprintf("CPU %d: got an IPI\n", c->index);
+    c->need_switch = true;
     lapic_eoi();
 }

@@ -15,7 +15,7 @@ related:
   - gdt-and-tss
   - user-mode-and-system-calls
   - build-your-page-tables
-  - add-system-calls
+  - enter-user-mode-and-add-system-calls
 sources:
   - title: Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 3A, chapter 2 (System architecture overview)
     url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
@@ -171,7 +171,7 @@ static inline void wrmsr(uint32_t msr, uint64_t value) {
 
 `syscall` (from ring 3) does the following: saves `rip` in `rcx` and `RFLAGS` in `r11`, clears every `RFLAGS` bit that is set in `SFMASK`, loads `CS` from `STAR[47:32]` and `SS` from `STAR[47:32] + 8`, and jumps to `LSTAR`. It does **not** switch stacks: the entry code must do that itself, usually with `swapgs` to reach per-CPU data.
 
-`sysret` (64-bit operand size) returns: `rip` from `rcx`, `RFLAGS` from `r11`, `CS` from `STAR[63:48] + 16` and `SS` from `STAR[63:48] + 8`, both with RPL 3. So the GDT must hold the user data descriptor directly before the user code descriptor. The [system calls lesson](/learn/user-mode-and-system-calls) compares this with `int 0x80`, which the [build guide](/build/add-system-calls) uses.
+`sysret` (64-bit operand size) returns: `rip` from `rcx`, `RFLAGS` from `r11`, `CS` from `STAR[63:48] + 16` and `SS` from `STAR[63:48] + 8`, both with RPL 3. So the GDT must hold the user data descriptor directly before the user code descriptor. The [system calls lesson](/learn/user-mode-and-system-calls) compares this with `int 0x80`, which the [build guide](/build/enter-user-mode-and-add-system-calls#add-system-calls) uses.
 
 ## Reading CPU features
 

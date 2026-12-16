@@ -20,4 +20,5 @@ enter_user_mode:
     push 0x202              ; RFLAGS: bit 9 (IF) set, so interrupts stay on
     push USER_CODE          ; CS
     push rdi                ; RIP: where the user code starts
+    swapgs                  ; GS: the program's value; the kernel's waits in KERNEL_GS_BASE
     iretq                   ; pops all five and drops to ring 3

@@ -292,7 +292,7 @@ In a Makefile, every command line under a rule must start with a **tab** charact
 <What>
 The Makefile describes how each file is made from others, and `make` runs only the steps that are needed:
 
-1. Every `src/*.c` file is compiled to `build/name.c.o`, and every `src/*.asm` file assembled to `build/name.asm.o`. You will add `.asm` files in step 6; the rule is ready for them.
+1. Every `src/*.c` file is compiled to `build/name.c.o`, and every `src/*.asm` file assembled to `build/name.asm.o`. You will add `.asm` files in step 4; the rule is ready for them.
 2. All object files are linked into `build/kernel` using `linker.ld`.
 3. `myos.iso` is built: the kernel, `limine.conf` and Limine's files are copied into a folder called `iso_root`, `xorriso` turns that folder into a CD image that can boot on both older BIOS PCs and newer UEFI PCs, and `limine bios-install` adds the BIOS boot code.
 4. `make run` starts QEMU with that image. `make debug` does the same but also logs every interrupt and CPU reset, which you will need when something goes wrong. `make clean` deletes everything that was built.
@@ -304,7 +304,7 @@ The compiler flags matter most. Each one switches off something that would break
 - `-ffreestanding`: there is no C library, and `main` is not special.
 - `-fno-stack-protector`, `-fno-stack-check`: these features call helper functions from a C library you do not have.
 - `-fno-pic -fno-pie -mcmodel=kernel`: build ordinary code that runs at the fixed address from the linker script.
-- `-mno-red-zone`: by default, functions may use 128 bytes *below* the stack pointer without reserving them. Once you have interrupts (step 6), an interrupt would write over that area. This flag forbids it.
+- `-mno-red-zone`: by default, functions may use 128 bytes *below* the stack pointer without reserving them. Once you have interrupts (step 4), an interrupt would write over that area. This flag forbids it.
 - `-mno-80387 -mno-mmx -mno-sse -mno-sse2`: stop the compiler using floating-point and vector registers. The kernel would have to save and restore them on every interrupt, and you have not set them up.
 
 On the linker side, `-nostdlib -static` means "no system libraries", and `-z max-page-size=0x1000` keeps the file's layout aligned to 4 KiB pages. `$(wildcard src/*.c)` finds your source files automatically, so you will not need to edit the Makefile when you add files.
@@ -344,5 +344,5 @@ That blue screen is your code running. Nothing else is happening: the CPU is hal
 - Kernel code is compiled with flags that remove everything that depends on an operating system.
 - `make run` builds a bootable image and starts it in QEMU.
 
-**Next:** [Step 3: Print messages over serial](/build/print-to-serial).
+**Next:** [Step 3: Print to serial and the screen](/build/print-to-serial-and-screen).
 </Summary>

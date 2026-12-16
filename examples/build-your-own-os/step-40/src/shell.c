@@ -244,6 +244,7 @@ static void cmd_help(int argc, char **argv) {
         }
     }
     kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+    kprintf("Page Up and Page Down scroll through earlier output, a line at a time.\n");
     kprintf("Join commands: A && B, A || B, A ; B, A | B. Quote with \"...\".\n");
     kprintf("Redirect: A > FILE, A >> FILE, A < FILE, A 2> FILE, A 2>> FILE.\n");
     kprintf("Patterns: * and ? match names, {1..10} counts. Try: man ls\n");

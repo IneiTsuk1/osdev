@@ -1,10 +1,10 @@
 ---
-title: "Step 32: Chain and redirect"
+title: "Step 26: Chain and redirect"
 description: "Finish the shell's operators: || runs a command only when the one before failed, ; runs commands one after another whatever happens, < reads a command's input from a file, and 2> and 2>> send error messages into a file."
 type: guide
 difficulty: advanced
 category: unix-shell
-order: 32
+order: 26
 estimatedTime: 45
 architecture: x86-64
 prerequisites:
@@ -31,7 +31,7 @@ sources:
 
 ## Three ways to join commands
 
-Step 31 had one way to join two commands: `&&`. Unix shells have three. They all look at the **exit status** of the command before: 0 means it worked, anything else means it failed.
+Step 25 had one way to join two commands: `&&`. Unix shells have three. They all look at the **exit status** of the command before: 0 means it worked, anything else means it failed.
 
 | Operator | Runs the next command | Example |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ Every Unix program starts with three open files, numbered by convention:
 | 1 | standard output | the screen | `> file`, `>> file`, `\|` |
 | 2 | standard error | the screen | `2> file`, `2>> file` |
 
-The `2` in `2>` is literally the number of the stream. `>` is short for `1>`. Our commands are kernel functions rather than programs with file descriptors, but step 31 already gave them the same three streams: `kprintf` is output, `shell_error` is errors, and `shell_read_input` is input. So the new redirects only need to send each stream somewhere else:
+The `2` in `2>` is literally the number of the stream. `>` is short for `1>`. Our commands are kernel functions rather than programs with file descriptors, but step 25 already gave them the same three streams: `kprintf` is output, `shell_error` is errors, and `shell_read_input` is input. So the new redirects only need to send each stream somewhere else:
 
 - `< file` reads the file and hands it to the command as if it had come down a pipe.
 - `2> file` catches what the command prints with `shell_error`, the same way `> file` catches what it prints with `kprintf`.
@@ -82,7 +82,7 @@ The `2` in `2>` is literally the number of the stream. `>` is short for `1>`. Ou
 
 ## Catching errors too: src/print.h and src/print.c
 
-In step 31, `print_capture_start` took one buffer, for the output, and errors and questions both went to the screen through `kvprintf_screen`. Now it takes two buffers, one for the output and one for the errors, and errors get their own function, `kprintf_error`. Either buffer may be `NULL`, which means "leave that stream on the screen". Replace `print.h`:
+In step 25, `print_capture_start` took one buffer, for the output, and errors and questions both went to the screen through `kvprintf_screen`. Now it takes two buffers, one for the output and one for the errors, and errors get their own function, `kprintf_error`. Either buffer may be `NULL`, which means "leave that stream on the screen". Replace `print.h`:
 
 ```c title="src/print.h"
 #pragma once
@@ -1000,7 +1000,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-32/src/shell.c" />
+<ExampleFile path="step-26/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1089,5 +1089,5 @@ cat  copy  crash  hello  twins
 - Errors have their own stream so they are seen even when the output goes into a file, and so they can be saved on their own.
 - Questions for the user are neither output nor errors: they must always reach the screen.
 
-**Next:** [Step 33: Use variables](/build/use-variables) adds variables such as `$HOME` and `$?`, `export`, and quotes that decide where variables are filled in.
+**Next:** [Step 27: Use variables](/build/use-variables) adds variables such as `$HOME` and `$?`, `export`, and quotes that decide where variables are filled in.
 </Summary>

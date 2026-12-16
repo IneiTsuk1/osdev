@@ -1,15 +1,15 @@
 ---
-title: "Step 27: Let programs use files"
+title: "Step 21: Let programs use files"
 description: Give user programs open, read, write and close system calls with a table of open files per process, pass them arguments, and write cat and copy programs that run from the ext2 disk.
 type: guide
 difficulty: advanced
 category: file-systems
-order: 27
+order: 21
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
   - write-files-to-ext2
-  - add-system-calls
+  - enter-user-mode-and-add-system-calls
 related:
   - file-systems
   - user-mode-and-system-calls
@@ -50,7 +50,7 @@ The program only ever sees the small number. Everything else (the `vfs_node`, th
 />
 
 <Callout type="note" title="How Unix does it">
-In Unix, file descriptors 0, 1 and 2 are already open when a program starts: the keyboard (*standard input*), the screen (*standard output*) and the screen for errors (*standard error*). `write(1, "hi", 2)` prints, and the same `write` writes to files. Our `SYS_WRITE` from step 21 stays as "print", so the earlier programs keep working, and files get their own `write_file`. Making the screen a file is a good next exercise.
+In Unix, file descriptors 0, 1 and 2 are already open when a program starts: the keyboard (*standard input*), the screen (*standard output*) and the screen for errors (*standard error*). `write(1, "hi", 2)` prints, and the same `write` writes to files. Our `SYS_WRITE` from step 15 stays as "print", so the earlier programs keep working, and files get their own `write_file`. Making the screen a file is a good next exercise.
 </Callout>
 
 <LearnMore slugs={['file-systems', 'user-mode-and-system-calls']} />
@@ -205,7 +205,7 @@ bool vmm_is_user_page(uint64_t virt, bool writable) {
 
 <CodeInfo>
 <What>
-The walk through the page tables is the same as in step 21. With `writable` set, every level must also have the writable bit, or the answer is false.
+The walk through the page tables is the same as in step 15. With `writable` set, every level must also have the writable bit, or the answer is false.
 </What>
 <Why>
 **Every level counts.** A page can be written only if the writable bit is set in the PML4 entry, the PDPT entry, the page directory entry *and* the page table entry. One clear bit anywhere on the way makes the page read-only.
@@ -867,7 +867,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-27/src/shell.c" />
+<ExampleFile path="step-21/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -1148,5 +1148,5 @@ A program copied a file from the FAT32 disk to the ext2 disk through the VFS, th
 
 **Part 8 complete.** Your kernel has a virtual file system with two drivers, reads and writes a real ext2 disk that Linux's own tools agree with, and lets programs use files. From here, real systems add a file descriptor for the screen and keyboard, `fork` and `exec`, a block cache so the same block is not read from the disk again and again, and a journal for safe writes; the [file systems](/learn/file-systems) lesson covers them.
 
-Want a shell that feels like a real terminal? The first extra part starts with [Step 28: Edit the command line](/build/edit-the-command-line).
+Want a shell that feels like a real terminal? The first extra part starts with [Step 22: Edit the command line](/build/edit-the-command-line).
 </Summary>

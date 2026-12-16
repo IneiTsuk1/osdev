@@ -1,10 +1,10 @@
 ---
-title: "Step 16: Read files from a FAT32 disk"
+title: "Step 12: Read files from a FAT32 disk"
 description: Put real files on the disk with standard tools, then teach your kernel the FAT32 file system so the shell can list folders and print files.
 type: guide
 difficulty: advanced
 category: storage
-order: 16
+order: 12
 estimatedTime: 50
 architecture: x86-64
 prerequisites:
@@ -30,7 +30,7 @@ sources:
 
 ## From sectors to files
 
-Step 15 gave you numbered sectors. A **file system** is the set of rules that turns them into named files and folders: where each file's data is, what it is called, how big it is. We use **FAT32**, because it is simple, well documented, and every operating system can create and read it. Your kernel will read a disk that Linux tools made, which is a good test that it follows the rules exactly.
+Step 11 gave you numbered sectors. A **file system** is the set of rules that turns them into named files and folders: where each file's data is, what it is called, how big it is. We use **FAT32**, because it is simple, well documented, and every operating system can create and read it. Your kernel will read a disk that Linux tools made, which is a good test that it follows the rules exactly.
 
 A FAT32 disk has three areas:
 
@@ -79,7 +79,7 @@ disk.img: $(DISK_FILES)
 - `mcopy -s` copies the folder's contents, subfolders included, into the image's root (`::/`).
 </What>
 <Why>
-- **The image is rebuilt from scratch.** Anything your kernel wrote to it with `write` in step 15 is gone. That is what we want now: the step 15 test would have damaged the file system.
+- **The image is rebuilt from scratch.** Anything your kernel wrote to it with `write` in step 11 is gone. That is what we want now: the step 11 test would have damaged the file system.
 - **`-s 1`.** FAT32 needs at least 65,525 clusters. With 64 MiB and one 512-byte sector per cluster we have about 130,000. Larger clusters would make too few, and `mkfs.fat` would refuse.
 - **No partition table.** Real disks start with an MBR or GPT partition table, and the file system starts later. Our image is one file system from sector 0, which keeps the driver simpler. Reading a partition table is a good next exercise.
 - **File names without spaces.** `make` cannot handle spaces in file names, so use `-` or `_` instead.
@@ -555,7 +555,7 @@ void shell_run(bool have_disk, bool have_files) {
 - `cat FILE` finds the file, reads it into heap memory, prints it and frees the memory.
 </What>
 <Why>
-- **The heap at work.** A file can be any size, so its buffer comes from the `kmalloc` you wrote in step 10, and goes back with `kfree` once printed.
+- **The heap at work.** A file can be any size, so its buffer comes from the `kmalloc` you wrote in step 7, and goes back with `kfree` once printed.
 - **Adding a newline.** If a file does not end with one, the prompt would appear on the same line as its last line.
 </Why>
 </CodeInfo>
@@ -583,7 +583,7 @@ Only tries FAT32 if a disk was found, and tells the shell which commands will wo
 
 ## Build and run
 
-Delete the old blank `disk.img` from step 15 (or run `make disk.img`), then `make run`.
+Delete the old blank `disk.img` from step 11 (or run `make disk.img`), then `make run`.
 
 <Checkpoint>
 At boot: `FAT: volume MYOS, 512-byte clusters`. Then try the files:
@@ -611,7 +611,7 @@ Add a file to `disk/` and run `make run` again: it appears in `ls`.
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
-- **"the disk does not hold a FAT32 file system"**: `disk.img` is still the blank one from step 15. Delete it and run `make run`.
+- **"the disk does not hold a FAT32 file system"**: `disk.img` is still the blank one from step 11. Delete it and run `make run`.
 - **"mkfs.fat: command not found"** or **"mcopy: command not found"**: install `dosfstools` and `mtools`.
 - **"call to undeclared function 'kfree'"** (or `kmalloc`): `#include "heap.h"` is missing at the top of `shell.c` or `fat.c`.
 - **`ls` shows nothing, or garbage names**: check `data_start` includes *all* FAT copies (`fat_count * fat_size`), and the `- 2` in `cluster_to_sector`.
@@ -628,5 +628,5 @@ Add a file to `disk/` and run `make run` again: it appears in `ls`.
 
 **Part 5 complete.** Your kernel discovers its hardware, reads and writes a disk, and reads files and folders. Writing files means also updating the FAT and directory entries; the [file systems lesson](/learn/file-systems) explains how.
 
-**Next:** [Step 17: Create kernel threads](/build/create-kernel-threads).
+**Next:** [Step 13: Create and schedule kernel threads](/build/create-and-schedule-kernel-threads).
 </Summary>

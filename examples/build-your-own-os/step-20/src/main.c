@@ -19,6 +19,8 @@
 #include "pci.h"
 #include "ata.h"
 #include "fat.h"
+#include "ext2.h"
+#include "vfs.h"
 #include "thread.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
@@ -161,11 +163,24 @@ void kmain(void) {
 
     kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
 
-    bool have_disk = ata_init();
-    if (have_disk) {
-        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
+    bool have_disk = ata_init() > 0;
+    for (int d = ATA_MASTER; d <= ATA_SLAVE; d++) {
+        if (ata_present(d)) {
+            kprintf("Disk %d: %s, %lu MiB\n", d, ata_model(d), ata_sector_count(d) / 2048);
+        }
     }
-    bool have_files = have_disk && fat_init();
+    /* Disk 0 holds the ext2 root file system; disk 1 the old FAT32 disk. */
+    bool have_files = false;
+    if (ata_present(ATA_MASTER) && ext2_init(ATA_MASTER)) {
+        vfs_mount("/", &ext2_ops);
+        kprintf("VFS: mounted the ext2 disk at /\n");
+        have_files = true;
+    }
+    if (ata_present(ATA_SLAVE) && fat_init(ATA_SLAVE)) {
+        vfs_mount("/fat", &fat_ops);
+        kprintf("VFS: mounted the FAT32 disk at /fat\n");
+        have_files = true;
+    }
 
     threads_init();                     /* kmain becomes thread 0 */
 

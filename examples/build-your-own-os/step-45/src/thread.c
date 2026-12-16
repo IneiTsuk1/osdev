@@ -8,14 +8,16 @@
 #include "vmm.h"
 #include "cpu.h"
 #include "lapic.h"
+#include "kstack.h"
+#include "tlb.h"
 
-#define STACK_SIZE 16384
+#define STACK_SIZE KSTACK_SIZE        /* 16 KiB, with a guard page below (step 40) */
 #define TIME_SLICE 5            /* ticks: 50 ms at 100 Hz */
 
 /* In switch.asm. */
 void switch_context(uint64_t *old_rsp, uint64_t new_rsp);
 
-/* Two kinds of lock (step 42):
+/* Two kinds of lock (step 35):
 
    - Each CPU's run queue lock (cpus[n].queue.lock) guards that CPU's
      list of ready threads, AND the state of every thread whose `cpu` is
@@ -151,10 +153,10 @@ static void thread_entry(void) {
 /* Make a thread record and stack. Not in the list yet, and no id. */
 static struct thread *new_thread(const char *name, void (*entry)(void *), void *arg) {
     struct thread *t = kmalloc(sizeof(struct thread));
-    void *stack = kmalloc(STACK_SIZE);
+    void *stack = kstack_alloc();           /* not kmalloc: it has a guard page (step 40) */
     if (t == NULL || stack == NULL) {
         kfree(t);
-        kfree(stack);
+        kstack_free(stack);
         return NULL;
     }
     memset(t, 0, sizeof(*t));
@@ -259,10 +261,24 @@ int thread_create(const char *name, void (*entry)(void *), void *arg) {
 
 /* ---- Switching ---------------------------------------------------------- */
 
+/* The model-specific registers that hold a program's FS and GS bases (step 45). */
+#define MSR_FS_BASE        0xC0000100
+#define MSR_KERNEL_GS_BASE 0xC0000102   /* the program's GS base, while in the kernel */
+
+static uint64_t read_msr(uint32_t msr) {
+    uint32_t low, high;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+static void write_msr(uint32_t msr, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
+}
+
 /* Pick the next thread for this CPU and switch to it. Call with THIS CPU's
    queue lock held and interrupts off. It returns in the OLD thread, when
    some CPU switches back to it, holding THAT CPU's queue lock: the lock is
-   handed from thread to thread across the switch, as in step 41. */
+   handed from thread to thread across the switch, as in step 34. */
 static void schedule(void) {
     struct cpu *c = cpu_current();
     struct thread *old = c->current;
@@ -288,11 +304,15 @@ static void schedule(void) {
     /* If this thread is interrupted in user mode, this CPU will switch to
        the top of its own kernel stack. */
     if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
-    /* Load the next thread's address space, unless it is already loaded. */
-    uint64_t space = next->address_space ? next->address_space : vmm_kernel_space();
-    uint64_t loaded;
-    __asm__ volatile ("mov %%cr3, %0" : "=r"(loaded));
-    if (loaded != space) __asm__ volatile ("mov %0, %%cr3" : : "r"(space) : "memory");
+    /* Load the next thread's address space, with its PCID (step 44). */
+    tlb_switch_to(next);
+    /* With FSGSBASE, a program can change its FS and GS bases: they are
+       part of what we save and load for it (step 45). In the kernel the
+       program's GS base waits in MSR_KERNEL_GS_BASE (swapgs put it there). */
+    old->fs_base = read_msr(MSR_FS_BASE);
+    old->gs_base = read_msr(MSR_KERNEL_GS_BASE);
+    write_msr(MSR_FS_BASE, next->fs_base);
+    write_msr(MSR_KERNEL_GS_BASE, next->gs_base);
     switch_context(&old->rsp, next->rsp);
     /* Back in `old`, perhaps on another CPU: `c` may be the wrong CPU now. */
 }
@@ -376,7 +396,7 @@ void thread_unblock(struct thread *t) {
     if (t->state == THREAD_BLOCKED) {
         make_ready(t);
     } else if (t->state != THREAD_DEAD) {
-        /* It has not blocked yet: leave it a note (step 41). */
+        /* It has not blocked yet: leave it a note (step 34). */
         t->wakeup_pending = true;
     }
     lock_release(&q->lock);
@@ -444,9 +464,10 @@ static void reap_dead_threads(void) {
     while (dead) {
         struct thread *following = dead->next;
         if (dead->address_space) vmm_free_address_space(dead->address_space);
+        if (dead->pcid) pcid_free(dead->pcid);  /* step 44 */
         for (int i = 0; i < MAX_FILES; i++) kfree(dead->files[i]);   /* files left open */
         kfree(dead->input);                     /* piped input it did not read */
-        kfree(dead->stack);
+        kstack_free(dead->stack);
         kfree(dead);
         dead = following;
     }
@@ -468,7 +489,7 @@ static void idle_main(void *arg) {
 void thread_preempt(void) {
     struct cpu *c = cpu_current();
     if (c->current == NULL) return;
-    /* Killed while it could not stop (step 43): end it now, unless it
+    /* Killed while it could not stop (step 36): end it now, unless it
        holds a mutex, which nobody could ever unlock again. */
     if (c->current->kill_pending && c->current->mutexes_held == 0) thread_exit();
     if (c->need_switch) thread_yield();
@@ -499,11 +520,11 @@ bool thread_kill(int id) {
     bool killed = false;
     struct thread *t = first;
     do {
-        /* Only user programs, and not one inside a keyboard read (step 41). */
+        /* Only user programs, and not one inside a keyboard read (step 34). */
         if (t->id == id && t->address_space != 0 && !t->reading_keyboard) {
             struct run_queue *q = lock_home(t);
             if (t->state == THREAD_RUNNING || t->mutexes_held > 0 || t->waiting_for_mutex) {
-                /* Running on another CPU, holding a mutex (step 43), or in
+                /* Running on another CPU, holding a mutex (step 36), or in
                    a mutex's line of waiters: it cannot just vanish. It
                    ends itself at an interrupt once it holds no mutex. */
                 t->kill_pending = true;

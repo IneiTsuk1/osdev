@@ -1,10 +1,10 @@
 ---
-title: "Step 42: Give each CPU its own run queue"
+title: "Step 35: Give each CPU its own run queue"
 description: "Replace the one shared ready list with a run queue per CPU. Threads go back to the CPU whose caches hold their data, new threads go to the least busy CPU, and an idle CPU steals work from a busy one."
 type: guide
 difficulty: advanced
 category: smp
-order: 42
+order: 35
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -31,7 +31,7 @@ sources:
 
 ## The problem with one lock
 
-In step 41 every CPU shares one ring of threads, guarded by `sched_lock`. Every time slice, every sleep, every wake-up and every key press takes that lock. With four CPUs that is fine. With 64, the CPUs spend more time queueing for `sched_lock` than running threads: only one CPU at a time can be inside the scheduler.
+In step 34 every CPU shares one ring of threads, guarded by `sched_lock`. Every time slice, every sleep, every wake-up and every key press takes that lock. With four CPUs that is fine. With 64, the CPUs spend more time queueing for `sched_lock` than running threads: only one CPU at a time can be inside the scheduler.
 
 There is a second, quieter cost. A thread that ran on CPU 1 has its stack and data in CPU 1's caches. When it wakes up, the shared ring hands it to whichever CPU looks first, perhaps CPU 3, which must fetch everything from RAM again. Keeping a thread on the CPU it ran on is called **cache affinity**.
 
@@ -85,7 +85,7 @@ Replace `cpu.h`:
 
 struct thread;
 
-/* A CPU's own list of threads that are ready to run (step 42). */
+/* A CPU's own list of threads that are ready to run (step 35). */
 struct run_queue {
     struct lock lock;           /* guards the list, and the state of every thread whose cpu is this one */
     struct thread *head, *tail; /* run from the head, add at the tail */
@@ -97,23 +97,23 @@ struct run_queue {
 
 /* Everything the kernel keeps for one CPU. */
 struct cpu {
-    struct cpu *self;           /* points to itself: gs:0 reads it (step 39)   */
+    struct cpu *self;           /* points to itself: gs:0 reads it (step 32)   */
     uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
     int index;                  /* 0 is the CPU that booted, the BSP           */
     uint32_t lapic_id;          /* its local APIC's ID: how hardware names it  */
     volatile bool online;       /* has it started running our code?           */
-    uint64_t interrupts;        /* interrupts handled on this CPU (step 39)    */
-    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 40)      */
-    uint64_t ipis;              /* IPIs it has received (step 40)              */
-    /* The scheduler's per-CPU part (step 41). Only this CPU changes them;
-       current changes in schedule(), under this CPU's queue lock (step 42). */
+    uint64_t interrupts;        /* interrupts handled on this CPU (step 32)    */
+    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 33)      */
+    uint64_t ipis;              /* IPIs it has received (step 33)              */
+    /* The scheduler's per-CPU part (step 34). Only this CPU changes them;
+       current changes in schedule(), under this CPU's queue lock (step 35). */
     struct thread *current;     /* the thread running on this CPU              */
     struct thread *idle;        /* runs when there is nothing else to run      */
     int slice_left;             /* ticks left in current's time slice          */
     volatile bool need_switch;  /* switch threads at the end of this interrupt */
     uint64_t idle_ticks;        /* ticks spent in the idle thread              */
-    struct run_queue queue;     /* its ready threads (step 42)                 */
-    uint64_t steals;            /* threads it took from busier CPUs (step 42)  */
+    struct run_queue queue;     /* its ready threads (step 35)                 */
+    uint64_t steals;            /* threads it took from busier CPUs (step 35)  */
     uint64_t gdt[7];            /* its own GDT ...                             */
     struct tss tss;             /* ... and TSS                                  */
     uint8_t fault_stack[4096] __attribute__((aligned(16)));   /* for double faults */
@@ -157,8 +157,8 @@ void cpu_list(void);
 In `struct thread`, the `cpu` field changes meaning, and a link for the queue is added. Replace the `cpu` line with:
 
 ```c title="src/thread.h (in struct thread)"
-    int cpu;                    /* its CPU: where it runs, or whose queue it is on (step 42) */
-    struct thread *queue_next;  /* the next thread in that CPU's run queue (step 42) */
+    int cpu;                    /* its CPU: where it runs, or whose queue it is on (step 35) */
+    struct thread *queue_next;  /* the next thread in that CPU's run queue (step 35) */
 ```
 
 ## The scheduler with run queues: src/thread.c
@@ -183,7 +183,7 @@ Replace `thread.c`:
 /* In switch.asm. */
 void switch_context(uint64_t *old_rsp, uint64_t new_rsp);
 
-/* Two kinds of lock (step 42):
+/* Two kinds of lock (step 35):
 
    - Each CPU's run queue lock (cpus[n].queue.lock) guards that CPU's
      list of ready threads, AND the state of every thread whose `cpu` is
@@ -430,7 +430,7 @@ int thread_create(const char *name, void (*entry)(void *), void *arg) {
 /* Pick the next thread for this CPU and switch to it. Call with THIS CPU's
    queue lock held and interrupts off. It returns in the OLD thread, when
    some CPU switches back to it, holding THAT CPU's queue lock: the lock is
-   handed from thread to thread across the switch, as in step 41. */
+   handed from thread to thread across the switch, as in step 34. */
 static void schedule(void) {
     struct cpu *c = cpu_current();
     struct thread *old = c->current;
@@ -544,7 +544,7 @@ void thread_unblock(struct thread *t) {
     if (t->state == THREAD_BLOCKED) {
         make_ready(t);
     } else if (t->state != THREAD_DEAD) {
-        /* It has not blocked yet: leave it a note (step 41). */
+        /* It has not blocked yet: leave it a note (step 34). */
         t->wakeup_pending = true;
     }
     lock_release(&q->lock);
@@ -665,7 +665,7 @@ bool thread_kill(int id) {
     bool killed = false;
     struct thread *t = first;
     do {
-        /* Only user programs, and not one inside a keyboard read (step 41). */
+        /* Only user programs, and not one inside a keyboard read (step 34). */
         if (t->id == id && t->address_space != 0 && !t->reading_keyboard) {
             struct run_queue *q = lock_home(t);
             if (t->state == THREAD_RUNNING) {
@@ -725,7 +725,7 @@ void thread_running_on(int cpu, char *name) {
 }
 ```
 
-<ExampleFile path="step-42/src/thread.c" />
+<ExampleFile path="step-35/src/thread.c" />
 
 <CodeInfo>
 <What>
@@ -733,7 +733,7 @@ void thread_running_on(int cpu, char *name) {
 - **`lock_home(t)`** locks the queue that owns `t`, re-checking `t->cpu` after the lock is taken. Callers release it with `lock_release(&q->lock)`.
 - **`make_ready(t)`** puts a thread in its own CPU's queue: that is cache affinity. **`poke_cpu`** wakes that CPU if it is idle, with an IPI (or `need_switch` if it is this CPU).
 - **`thread_resume`** moves a NEW thread to **`least_busy_cpu()`**, counting both waiting threads and the one running.
-- **`schedule()`** works on this CPU's queue only. As in step 41, the lock is held across `switch_context` and released by the thread that is switched to, now with `unlock_my_queue`, which unlocks the queue of the CPU it is on **now**.
+- **`schedule()`** works on this CPU's queue only. As in step 34, the lock is held across `switch_context` and released by the thread that is switched to, now with `unlock_my_queue`, which unlocks the queue of the CPU it is on **now**.
 - **`steal_a_thread()`** runs only on an idle CPU. It finds the busiest queue, locks both queues in order, and moves that queue's tail thread over, changing its `cpu` while holding both locks.
 - **`idle_main`** reaps dead threads, then runs a thread if its own queue has one or it stole one, else halts until the next interrupt.
 - **`scheduler_tick`** wakes sleepers under `threads_lock` plus each sleeper's home lock: the order `threads_lock` first, then queue locks.
@@ -825,4 +825,4 @@ Start eight `spawn`s, then type `cpus` a few times while they run: the "waiting"
 - Code that needs two locks must always take them in the same order, or two CPUs can deadlock.
 </Summary>
 
-**Next:** [Step 43: Sleep while waiting for a lock](/build/sleep-while-waiting-for-a-lock) replaces the file system's spinlock with a mutex.
+**Next:** [Step 36: Sleep while waiting for a lock](/build/sleep-while-waiting-for-a-lock) replaces the file system's spinlock with a mutex.

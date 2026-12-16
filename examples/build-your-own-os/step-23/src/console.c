@@ -17,6 +17,8 @@ static struct limine_framebuffer *screen;
 static uint64_t columns, rows;      /* how many characters fit         */
 static uint64_t cursor_x, cursor_y; /* where the next character goes   */
 static bool ready = false;
+static bool cursor_wanted;          /* console_show_cursor(true) was called */
+static bool cursor_drawn;           /* the cursor's cell is inverted now    */
 
 /* Address of the first pixel of row y. */
 static uint32_t *pixel_row(uint64_t y) {
@@ -43,6 +45,30 @@ static void draw_char(char c, uint64_t cx, uint64_t cy) {
     }
 }
 
+/* Swap the two colours in the cell at (cx, cy). Doing it twice puts the
+   cell back exactly, so the cursor never needs to know which character
+   is under it. */
+static void invert_cell(uint64_t cx, uint64_t cy) {
+    for (uint64_t y = cy * CHAR_H; y < (cy + 1) * CHAR_H; y++) {
+        uint32_t *line = pixel_row(y);
+        for (uint64_t x = cx * CHAR_W; x < (cx + 1) * CHAR_W; x++) {
+            line[x] = line[x] == FOREGROUND ? BACKGROUND : FOREGROUND;
+        }
+    }
+}
+
+static void hide_cursor(void) {
+    if (cursor_drawn) invert_cell(cursor_x, cursor_y);
+    cursor_drawn = false;
+}
+
+static void draw_cursor(void) {
+    if (cursor_wanted && !cursor_drawn) {
+        invert_cell(cursor_x, cursor_y);
+        cursor_drawn = true;
+    }
+}
+
 /* Move every line of text up by one and clear the bottom line. */
 static void scroll(void) {
     uint64_t line_bytes = CHAR_H * screen->pitch;
@@ -60,8 +86,22 @@ static void new_line(void) {
 }
 
 void console_clear(void) {
+    if (!ready) return;
     fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
     cursor_x = cursor_y = 0;
+    cursor_drawn = false;
+    draw_cursor();
+}
+
+uint64_t console_columns(void) {
+    return ready ? columns : 80;
+}
+
+void console_show_cursor(bool show) {
+    if (!ready) return;
+    cursor_wanted = show;
+    if (show) draw_cursor();
+    else hide_cursor();
 }
 
 void console_init(struct limine_framebuffer *fb) {
@@ -74,8 +114,7 @@ void console_init(struct limine_framebuffer *fb) {
     console_clear();
 }
 
-void console_putc(char c) {
-    if (!ready) return;
+static void put(char c) {
     switch (c) {
     case '\n':
         new_line();
@@ -87,9 +126,16 @@ void console_putc(char c) {
         if (cursor_x > 0) cursor_x--;
         return;
     case '\t':
-        do console_putc(' '); while (cursor_x % 4 != 0);
+        do put(' '); while (cursor_x % 4 != 0);
         return;
     }
     draw_char(c, cursor_x, cursor_y);
     if (++cursor_x == columns) new_line();
+}
+
+void console_putc(char c) {
+    if (!ready) return;
+    hide_cursor();                   /* never draw over (or scroll) the cursor */
+    put(c);
+    draw_cursor();
 }

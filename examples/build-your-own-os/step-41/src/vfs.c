@@ -1,6 +1,6 @@
 #include "vfs.h"
 #include "heap.h"
-#include "lock.h"
+#include "mutex.h"
 #include "path.h"
 #include "print.h"
 #include "string.h"
@@ -18,8 +18,10 @@ static struct mount mounts[MAX_MOUNTS];
 static int mount_count;
 
 /* One file system operation at a time: the drivers keep shared buffers,
-   and the shell and user programs can both use files. */
-static struct lock fs_lock;
+   and the shell and user programs can both use files. A disk read can
+   take milliseconds, so this is a mutex (step 36): threads that wait for
+   it sleep, and interrupts stay on while it is held. */
+static struct mutex fs_lock;
 
 bool vfs_mount(const char *path, const struct vfs_ops *ops) {
     size_t length = strlen(path);
@@ -108,25 +110,25 @@ restart:;
 }
 
 bool vfs_find(const char *path, struct vfs_node *out) {
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     bool found = find_unlocked(path, out, true);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return found;
 }
 
 bool vfs_find_link(const char *path, struct vfs_node *out) {
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     bool found = find_unlocked(path, out, false);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return found;
 }
 
 bool vfs_list(const char *path, vfs_visit visit, void *context) {
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node dir;
     bool ok = find_unlocked(path, &dir, true) && dir.is_directory;
     if (ok) dir.ops->list(&dir, visit, context);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
@@ -134,9 +136,9 @@ int64_t vfs_read(const struct vfs_node *file, uint64_t offset, void *buffer, uin
     if (file->is_directory) return -1;
     if (offset >= file->size) return 0;                   /* past the end */
     if (length > file->size - offset) length = file->size - offset;
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     int64_t result = file->ops->read(file, offset, buffer, length);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return result;
 }
 
@@ -178,29 +180,29 @@ bool vfs_create(const char *path, bool directory, struct vfs_node *out) {
     size_t length = name_length(name);
     if (length == 0 || length >= VFS_NAME_MAX) return false;
 
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node parent, existing;
     bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
               parent.ops->create != NULL &&
               !parent.ops->lookup(&parent, name, length, &existing) &&
               parent.ops->create(&parent, name, length, directory, out);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
 int64_t vfs_write(struct vfs_node *file, uint64_t offset, const void *buffer, uint64_t length) {
     if (file->is_directory || file->ops->write == NULL) return -1;
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     int64_t result = file->ops->write(file, offset, buffer, length);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return result;
 }
 
 bool vfs_truncate(struct vfs_node *file) {
     if (file->is_directory || file->ops->truncate == NULL) return false;
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     bool ok = file->ops->truncate(file);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
@@ -211,7 +213,7 @@ bool vfs_remove(const char *path) {
     size_t length = name_length(name);
     if (length == 0) return false;                     /* "/" cannot be removed */
 
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node parent, target;
     bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
               parent.ops->remove != NULL &&
@@ -222,7 +224,7 @@ bool vfs_remove(const char *path) {
             path[mounts[i].length] == '\0' && mounts[i].length > 1) ok = false;
     }
     if (ok) ok = parent.ops->remove(&parent, name, length);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
@@ -238,7 +240,7 @@ bool vfs_rename(const char *from, const char *to) {
     size_t n = strlen(from);
     if (strncmp(to, from, n) == 0 && to[n] == '/') return false;
 
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node source_dir, target_dir, existing;
     bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
               find_unlocked(from_parent, &source_dir, true) &&
@@ -248,7 +250,7 @@ bool vfs_rename(const char *from, const char *to) {
               !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
               source_dir.ops->rename(&source_dir, from_name, from_length,
                                      &target_dir, to_name, to_length);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
@@ -260,13 +262,13 @@ bool vfs_symlink(const char *target, const char *path) {
     if (length == 0 || length >= VFS_NAME_MAX) return false;
     if (target_length == 0 || target_length >= PATH_MAX) return false;
 
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node parent, existing, made;
     bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
               parent.ops->symlink != NULL &&
               !parent.ops->lookup(&parent, name, length, &existing) &&
               parent.ops->symlink(&parent, name, length, target, &made);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
@@ -277,7 +279,7 @@ bool vfs_link(const char *existing, const char *path) {
     size_t length = name_length(name);
     if (length == 0 || length >= VFS_NAME_MAX) return false;
 
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node file, parent, taken;
     bool ok = find_unlocked(existing, &file, true) && !file.is_directory &&
               find_unlocked(parent_path, &parent, true) && parent.is_directory &&
@@ -285,18 +287,23 @@ bool vfs_link(const char *existing, const char *path) {
               parent.ops->link != NULL &&
               !parent.ops->lookup(&parent, name, length, &taken) &&
               parent.ops->link(&parent, name, length, &file);
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return ok;
 }
 
 int64_t vfs_readlink(const char *path, char *buffer, size_t size) {
-    lock_acquire(&fs_lock);
+    mutex_lock(&fs_lock);
     struct vfs_node link;
     int64_t result = -1;
     if (find_unlocked(path, &link, false) && vfs_is_link(&link) && link.size < size) {
         result = link.ops->read(&link, 0, buffer, link.size);
         if (result >= 0) buffer[result] = '\0';
     }
-    lock_release(&fs_lock);
+    mutex_unlock(&fs_lock);
     return result;
+}
+
+void vfs_lock_stats(uint64_t *taken, uint64_t *waited) {
+    *taken = fs_lock.taken;
+    *waited = fs_lock.waited;
 }

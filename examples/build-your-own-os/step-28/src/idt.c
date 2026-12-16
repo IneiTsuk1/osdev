@@ -95,15 +95,17 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
     /* An exception in user mode is the program's fault, not the kernel's:
        report it and end that thread, but keep the kernel running. */
     if ((frame->cs & 3) == 3) {
-        kprintf("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
+        /* As errors: if the program's output goes into a pipe, this
+           message should still reach the screen. */
+        kprintf_error("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
                 thread_current()->id, exception_names[frame->vector],
                 (void *)frame->rip, frame->error_code);
         if (frame->vector == 14) {
             uint64_t cr2;
             __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
-            kprintf("[user] it touched %p\n", (void *)cr2);
+            kprintf_error("[user] it touched %p\n", (void *)cr2);
         }
-        kprintf("[user] ending the thread.\n");
+        kprintf_error("[user] ending the thread.\n");
         thread_exit();
     }
 

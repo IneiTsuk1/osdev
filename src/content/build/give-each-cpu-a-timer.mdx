@@ -1,14 +1,14 @@
 ---
-title: "Step 40: Give each CPU a timer"
+title: "Step 33: Give each CPU a timer"
 description: "Every CPU has a timer of its own inside its local APIC. Measure its speed against the PIT, start it at 100 Hz on every CPU, and send inter-processor interrupts (IPIs) from one CPU to another with a new ipi command."
 type: guide
 difficulty: advanced
 category: smp
-order: 40
+order: 33
 estimatedTime: 60
 architecture: x86-64
 prerequisites:
-  - give-each-cpu-its-own-data
+  - wake-the-other-cpus
 related:
   - apic
   - timers
@@ -34,7 +34,7 @@ sources:
 
 ## One timer is not enough
 
-Since step 12 the PIT has raised IRQ 0 a hundred times a second. In step 11 we wired the PIC to the BSP's local APIC (its LINT0 pin) and nowhere else, so **only the BSP** hears the PIT and the keyboard. That is how we want it for the keyboard: one CPU should read each key. But in step 41 every CPU will run threads, and every CPU needs its own clock tick to know when the running thread's time slice is over.
+Since step 8 the PIT has raised IRQ 0 a hundred times a second. In step 8 we wired the PIC to the BSP's local APIC (its LINT0 pin) and nowhere else, so **only the BSP** hears the PIT and the keyboard. That is how we want it for the keyboard: one CPU should read each key. But in step 34 every CPU will run threads, and every CPU needs its own clock tick to know when the running thread's time slice is over.
 
 Every local APIC contains a **timer** for this. It counts down from a number we choose, raises an interrupt **on its own CPU only** when it reaches zero, and in **periodic** mode reloads and repeats, like the PIT. It is programmed through three registers:
 
@@ -67,7 +67,7 @@ All CPUs share one bus clock, so the BSP measures once and every AP uses the sam
 
 ## CPUs interrupting each other
 
-A local APIC can also **send** an interrupt to another CPU: an **inter-processor interrupt**, or IPI. Limine used INIT and STARTUP IPIs to start the APs. Kernels use ordinary "fixed" IPIs for messages such as "there is a thread ready for you, wake up" (step 41), "stop, the system is shutting down", or "flush that page from your TLB".
+A local APIC can also **send** an interrupt to another CPU: an **inter-processor interrupt**, or IPI. Limine used INIT and STARTUP IPIs to start the APs. Kernels use ordinary "fixed" IPIs for messages such as "there is a thread ready for you, wake up" (step 34), "stop, the system is shutting down", or "flush that page from your TLB".
 
 An IPI is sent through the two halves of the **interrupt command register** (ICR):
 
@@ -130,7 +130,7 @@ void ipi_received(void);
 <CodeInfo>
 <What>
 - The three new vectors, named so `idt.c` can use them.
-- `lapic_init_bsp` maps the local APIC and lets PIC interrupts in, as `irq.c` did since step 11.
+- `lapic_init_bsp` maps the local APIC and lets PIC interrupts in, as `irq.c` did since step 8.
 - `lapic_enable`, `lapic_eoi`, the timer functions and `lapic_send_ipi` work on **the CPU that calls them**: every CPU sees its own local APIC at the same address.
 </What>
 </CodeInfo>
@@ -251,7 +251,7 @@ void ipi_received(void) {
 }
 ```
 
-<ExampleFile path="step-40/src/lapic.c" />
+<ExampleFile path="step-33/src/lapic.c" />
 
 <CodeInfo>
 <What>
@@ -355,7 +355,7 @@ void irq_dispatch(uint8_t irq) {
 }
 ```
 
-<ExampleFile path="step-40/src/irq.c" />
+<ExampleFile path="step-33/src/irq.c" />
 
 <CodeInfo>
 <What>
@@ -409,7 +409,7 @@ In `idt_init`, before the system call entry, add them to the table:
 And in `interrupt_dispatch`, after the block for vectors 32-47, handle them:
 
 ```c title="src/idt.c (in interrupt_dispatch)"
-    /* The local APIC's own interrupts (step 40). A spurious interrupt must
+    /* The local APIC's own interrupts (step 33). A spurious interrupt must
        NOT get an EOI: the APIC did not count it as in service. */
     if (frame->vector == LAPIC_TIMER_VECTOR) {
         lapic_timer_tick();
@@ -425,7 +425,7 @@ And in `interrupt_dispatch`, after the block for vectors 32-47, handle them:
 <CodeInfo>
 <What>
 - The timer and IPI handlers send their own EOI (in `lapic.c`). The spurious vector does nothing at all.
-- Step 41 will add `thread_preempt()` after the timer, so it can end time slices.
+- Step 34 will add `thread_preempt()` after the timer, so it can end time slices.
 </What>
 </CodeInfo>
 
@@ -565,7 +565,7 @@ void cpu_list(void) {
 }
 ```
 
-<ExampleFile path="step-40/src/cpu.c" />
+<ExampleFile path="step-33/src/cpu.c" />
 
 <CodeInfo>
 <What>
@@ -577,8 +577,8 @@ void cpu_list(void) {
 Add the two new fields to `struct cpu` in `cpu.h`, after `interrupts`:
 
 ```c title="src/cpu.h (in struct cpu)"
-    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 40)      */
-    uint64_t ipis;              /* IPIs it has received (step 40)              */
+    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 33)      */
+    uint64_t ipis;              /* IPIs it has received (step 33)              */
 ```
 
 In `main.c`, include the header after `#include "cpu.h"`:
@@ -688,5 +688,5 @@ Every CPU's timer ticks at the same rate, which shows the calibration worked: 82
 - An IPI is sent by writing the destination to the ICR's high half, then the vector to its low half.
 - The timer and IPIs need an EOI; spurious interrupts must not get one.
 
-**Next:** [Step 41: Schedule threads on every CPU](/build/schedule-on-every-cpu) turns the four sleeping CPUs into four workers, with one scheduler they share safely.
+**Next:** [Step 34: Schedule threads on every CPU](/build/schedule-on-every-cpu) turns the four sleeping CPUs into four workers, with one scheduler they share safely.
 </Summary>

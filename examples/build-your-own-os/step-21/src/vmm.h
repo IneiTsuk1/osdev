@@ -19,8 +19,26 @@ void vmm_map(uint64_t virt, uint64_t phys, uint64_t flags);
 /* The physical address that `virt` is mapped to, or 0 if it is not mapped. */
 uint64_t vmm_translate(uint64_t virt);
 
-/* Is `virt` on a page that user mode may access? */
-bool vmm_is_user_page(uint64_t virt);
+/* Is `virt` on a page that user mode may access? With `writable`, the
+   page must also be one that user mode may write to. */
+bool vmm_is_user_page(uint64_t virt, bool writable);
+
+/* ---- Address spaces ----
+   An address space is named by the physical address of its top-level
+   table, the value that goes in CR3. */
+
+/* The kernel's own address space. */
+uint64_t vmm_kernel_space(void);
+
+/* A new address space: an empty user half and the shared kernel half. 0 if out of memory. */
+uint64_t vmm_create_address_space(void);
+
+/* Free an address space and every user page in it. It must not be loaded. */
+void vmm_free_address_space(uint64_t space);
+
+/* vmm_map and vmm_translate for a user address space. */
+void vmm_map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
+uint64_t vmm_translate_user(uint64_t space, uint64_t virt);
 
 /* Remove the mapping for one page. */
 void vmm_unmap(uint64_t virt);

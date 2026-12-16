@@ -12,8 +12,8 @@ prerequisites:
   - gdt-and-tss
 related:
   - gdt-and-tss
-  - load-your-own-gdt
-  - run-code-in-user-mode
+  - set-up-the-gdt-and-catch-exceptions
+  - enter-user-mode-and-add-system-calls
   - idt-and-exceptions
 sources:
   - title: Intel SDM Volume 3A, chapter 3 (Protected-mode memory management) and chapter 9 (Task management)
@@ -26,7 +26,7 @@ sources:
     url: https://wiki.osdev.org/Segment_Selector
 ---
 
-In 64-bit mode segmentation is mostly switched off, but the CPU still needs a **Global Descriptor Table** (GDT) to know which code runs in ring 0 or ring 3, and a **Task State Segment** (TSS) to find a kernel stack when an interrupt arrives from user mode. The [GDT and TSS lesson](/learn/gdt-and-tss) explains why; [build step 5](/build/load-your-own-gdt) loads a working table.
+In 64-bit mode segmentation is mostly switched off, but the CPU still needs a **Global Descriptor Table** (GDT) to know which code runs in ring 0 or ring 3, and a **Task State Segment** (TSS) to find a kernel stack when an interrupt arrives from user mode. The [GDT and TSS lesson](/learn/gdt-and-tss) explains why; [build step 4](/build/set-up-the-gdt-and-catch-exceptions) loads a working table.
 
 ## Segment selectors
 
@@ -96,7 +96,7 @@ In 64-bit mode the base and limit of `cs`, `ds`, `es` and `ss` are ignored (trea
 | `0x20` | User code | `0x00AFFA000000FFFF` | `0xFA`: as above, ring 3 | `0xA` |
 | `0x28` | TSS (16 bytes) | see below | `0x89` | – |
 
-User data comes before user code because `sysret` requires that order. Ring 3 code then uses selectors `0x23` (code) and `0x1B` (data), with RPL 3. This is the layout the [build guide](/build/load-your-own-gdt) uses.
+User data comes before user code because `sysret` requires that order. Ring 3 code then uses selectors `0x23` (code) and `0x1B` (data), with RPL 3. This is the layout the [build guide](/build/set-up-the-gdt-and-catch-exceptions) uses.
 
 ## TSS descriptor (16 bytes)
 
@@ -151,7 +151,7 @@ struct __attribute__((packed)) tss {
 _Static_assert(sizeof(struct tss) == 104, "TSS must be 104 bytes");
 ```
 
-- **RSP0** must be updated on every switch to a user thread, so each thread enters the kernel on its own kernel stack. See [build step 20](/build/run-code-in-user-mode).
+- **RSP0** must be updated on every switch to a user thread, so each thread enters the kernel on its own kernel stack. See [build step 15](/build/enter-user-mode-and-add-system-calls).
 - An **IST** entry is chosen in an IDT gate (bits 0–2 of byte 4). The CPU then always switches to that stack, even when already in ring 0. Use one for double faults and NMIs so a broken kernel stack can still be reported. See the [IDT reference](/reference/idt-and-exceptions).
 
 ## Loading the table

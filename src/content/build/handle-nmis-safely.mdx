@@ -1,15 +1,15 @@
 ---
-title: "Step 54: Handle NMIs safely"
+title: "Step 45: Handle NMIs safely"
 description: "Handle non-maskable interrupts with a paranoid entry that works out which GS base is loaded, on a stack of their own. Switch on FSGSBASE, save each program's FS and GS bases, and use NMIs to ask every CPU what it is doing, even one stuck with interrupts off."
 type: guide
 difficulty: advanced
 category: scale
-order: 54
+order: 45
 estimatedTime: 70
 architecture: x86-64
 prerequisites:
   - keep-the-tlb-warm-with-pcids
-  - give-each-cpu-its-own-data
+  - wake-the-other-cpus
 related:
   - idt-and-exceptions
   - apic
@@ -37,7 +37,7 @@ sources:
 
 `cli` holds back every interrupt except one: the **non-maskable interrupt** (NMI, vector 2). Hardware sends it for serious trouble (a memory parity error, a watchdog timer that went off), and one CPU can send it to another through the local APIC, with delivery mode 4. Linux uses NMIs for its hard-lockup detector, for the performance counters, and to make every CPU print a backtrace when the system hangs.
 
-Because `cli` does not stop it, an NMI can arrive **anywhere**, including the first instructions of another interrupt's entry. Step 39's stubs decide whether to `swapgs` by looking at the CS that the CPU pushed: "we came from user mode, so GS holds the program's value". An NMI that lands on the first instruction of `stub_128`, after the CPU entered the kernel but before its `swapgs`, sees a kernel CS, but the GS base is still the program's. If it trusted CS, its `cpu_current()` would read through the program's GS base. We caught exactly this in one of our runs:
+Because `cli` does not stop it, an NMI can arrive **anywhere**, including the first instructions of another interrupt's entry. Step 32's stubs decide whether to `swapgs` by looking at the CS that the CPU pushed: "we came from user mode, so GS holds the program's value". An NMI that lands on the first instruction of `stub_128`, after the CPU entered the kernel but before its `swapgs`, sees a kernel CS, but the GS base is still the program's. If it trusted CS, its `cpu_current()` would read through the program's GS base. We caught exactly this in one of our runs:
 
 ```text
   CPU 1: kernel at 0xffffffff8001f557, thread 2 (gsbase), interrupts OFF
@@ -67,7 +67,7 @@ To load the kernel's GS base without using GS, the entry needs another way to fi
 
 ## FSGSBASE
 
-Since step 39, the GS base has been set with `wrmsr` to `IA32_GS_BASE` (`0xC0000101`). MSR writes are slow, and only the kernel can make them. The **FSGSBASE** instructions (`rdfsbase`, `rdgsbase`, `wrfsbase`, `wrgsbase`) read and write the FS and GS bases directly, quickly, and also from user mode, which threading libraries use for thread-local storage. CPUID leaf 7 says whether the CPU has them (EBX bit 0); the kernel must switch them on with CR4 bit 16, or they are invalid instructions.
+Since step 32, the GS base has been set with `wrmsr` to `IA32_GS_BASE` (`0xC0000101`). MSR writes are slow, and only the kernel can make them. The **FSGSBASE** instructions (`rdfsbase`, `rdgsbase`, `wrfsbase`, `wrgsbase`) read and write the FS and GS bases directly, quickly, and also from user mode, which threading libraries use for thread-local storage. CPUID leaf 7 says whether the CPU has them (EBX bit 0); the kernel must switch them on with CR4 bit 16, or they are invalid instructions.
 
 Letting programs change their bases has a cost: they are now part of each program's state, so the scheduler must save and load them like registers. Otherwise one program's GS base would leak into the next one that runs on that CPU.
 
@@ -82,14 +82,14 @@ QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand,+fsgsbase -smp 4 -device edu
 In `struct cpu` (`src/cpu.h`), after `fault_stack`, add:
 
 ```c title="src/cpu.h (in struct cpu)"
-    uint8_t nmi_stack[4096] __attribute__((aligned(16)));     /* for NMIs: IST 2 (step 54) */
-    uint64_t nmis;              /* NMIs it has received (step 54)              */
+    uint8_t nmi_stack[4096] __attribute__((aligned(16)));     /* for NMIs: IST 2 (step 45) */
+    uint64_t nmis;              /* NMIs it has received (step 45)              */
 ```
 
 In `src/gdt.c`, after the line that sets `tss->ist[0]`, add:
 
 ```c title="src/gdt.c (in gdt_load)"
-    /* And one for NMIs (IST 2, step 54). Just above where it starts, we
+    /* And one for NMIs (IST 2, step 45). Just above where it starts, we
        keep a pointer to this CPU's struct cpu, for nmi_entry: it cannot
        trust GS. (The 16 bytes keep the stack 16-byte aligned.) */
     uint64_t nmi_top = (uint64_t)cpu->nmi_stack + sizeof(cpu->nmi_stack);
@@ -112,7 +112,7 @@ In `src/gdt.c`, after the line that sets `tss->ist[0]`, add:
 Create `src/nmi.asm`:
 
 ```nasm title="src/nmi.asm"
-; The entry point for non-maskable interrupts (vector 2), step 54.
+; The entry point for non-maskable interrupts (vector 2), step 45.
 ;
 ; An NMI can arrive anywhere: even in the first instructions of another
 ; interrupt stub, after the CPU entered the kernel but before its swapgs.
@@ -234,7 +234,7 @@ Create `src/nmi.h`:
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Non-maskable interrupts (step 54). */
+/* Non-maskable interrupts (step 45). */
 
 /* True if the CPUs have FSGSBASE and the kernel switched it on. */
 extern bool fsgsbase_on;
@@ -401,7 +401,7 @@ void nmi_report_all(bool hang) {
 }
 ```
 
-<ExampleFile path="step-54/src/nmi.c" />
+<ExampleFile path="step-45/src/nmi.c" />
 
 <CodeInfo>
 <What>
@@ -422,7 +422,7 @@ void nmi_report_all(bool hang) {
 In `src/lapic.h`, after `lapic_send_ipi`, add:
 
 ```c title="src/lapic.h"
-/* Send a non-maskable interrupt to one CPU (step 54). */
+/* Send a non-maskable interrupt to one CPU (step 45). */
 void lapic_send_nmi(uint32_t lapic_id);
 ```
 
@@ -443,14 +443,14 @@ void lapic_send_nmi(uint32_t lapic_id) {
 Declare the entry with the other stubs:
 
 ```c title="src/idt.c"
-extern char nmi_entry[];          /* NMIs, with a paranoid entry (step 54, nmi.asm) */
+extern char nmi_entry[];          /* NMIs, with a paranoid entry (step 45, nmi.asm) */
 ```
 
 And in `idt_init`, before the `LAPIC_TIMER_VECTOR` line, replace the ordinary vector 2 gate from the loop with this one:
 
 ```c title="src/idt.c (in idt_init)"
     /* NMIs (vector 2) get their own entry and their own stack, IST 2:
-       one can arrive while the kernel stack is not set up yet (step 54). */
+       one can arrive while the kernel stack is not set up yet (step 45). */
     idt_set(2, (uint64_t)nmi_entry, 2, INTERRUPT_GATE);
 ```
 
@@ -459,13 +459,13 @@ And in `idt_init`, before the `LAPIC_TIMER_VECTOR` line, replace the ordinary ve
 In `struct thread`, after `heap_pages`, add:
 
 ```c title="src/thread.h (in struct thread)"
-    uint64_t fs_base, gs_base;  /* its program's FS and GS bases (step 54) */
+    uint64_t fs_base, gs_base;  /* its program's FS and GS bases (step 45) */
 ```
 
 In `src/thread.c`, add these before the comment above `schedule`:
 
 ```c title="src/thread.c"
-/* The model-specific registers that hold a program's FS and GS bases (step 54). */
+/* The model-specific registers that hold a program's FS and GS bases (step 45). */
 #define MSR_FS_BASE        0xC0000100
 #define MSR_KERNEL_GS_BASE 0xC0000102   /* the program's GS base, while in the kernel */
 
@@ -484,7 +484,7 @@ And in `schedule`, after `tlb_switch_to(next);`:
 
 ```c title="src/thread.c (in schedule)"
     /* With FSGSBASE, a program can change its FS and GS bases: they are
-       part of what we save and load for it (step 54). In the kernel the
+       part of what we save and load for it (step 45). In the kernel the
        program's GS base waits in MSR_KERNEL_GS_BASE (swapgs put it there). */
     old->fs_base = read_msr(MSR_FS_BASE);
     old->gs_base = read_msr(MSR_KERNEL_GS_BASE);
@@ -505,14 +505,14 @@ And in `schedule`, after `tlb_switch_to(next);`:
 In `src/main.c`, add `#include "nmi.h"`, and after the SMEP and SMAP message:
 
 ```c title="src/main.c (in kmain)"
-    fsgsbase_init_cpu(true);                /* rdgsbase and friends, if the CPU has them (step 54) */
+    fsgsbase_init_cpu(true);                /* rdgsbase and friends, if the CPU has them (step 45) */
     kprintf("FSGSBASE %s.\n", fsgsbase_on ? "on" : "not supported");
 ```
 
 In `src/cpu.c`, add `#include "nmi.h"`, and in `ap_main`, after `tlb_init_cpu();`:
 
 ```c title="src/cpu.c (in ap_main)"
-    fsgsbase_init_cpu(fsgsbase_on);  /* the same FSGSBASE setting as the BSP (step 54) */
+    fsgsbase_init_cpu(fsgsbase_on);  /* the same FSGSBASE setting as the BSP (step 45) */
 ```
 
 ## The commands: src/cmd_system.c
@@ -520,7 +520,7 @@ In `src/cpu.c`, add `#include "nmi.h"`, and in `ap_main`, after `tlb_init_cpu();
 Add `#include "nmi.h"` and `#include "smpcall.h"`, and these before `cmd_reboot`:
 
 ```c title="src/cmd_system.c"
-/* nmi [hang]: send every other CPU an NMI and show where it was (step 54). */
+/* nmi [hang]: send every other CPU an NMI and show where it was (step 45). */
 static void cmd_nmi(int argc, char **argv) {
     bool hang = argc == 2 && strcmp(argv[1], "hang") == 0;
     if (argc > 2 || (argc == 2 && !hang)) {
@@ -534,7 +534,7 @@ static void cmd_nmi(int argc, char **argv) {
     nmi_report_all(hang);
 }
 
-/* fsgsbase [on|off]: show or switch the FSGSBASE instructions (step 54). */
+/* fsgsbase [on|off]: show or switch the FSGSBASE instructions (step 45). */
 static void set_fsgsbase(void *on) {
     fsgsbase_init_cpu(on != NULL);
 }
@@ -563,7 +563,7 @@ And their rows, after `tlb`:
 <CodeInfo>
 <What>
 - **`nmi`** asks every CPU; **`nmi hang`** first makes one CPU spin with interrupts off.
-- **`fsgsbase on|off`** changes CR4 on this CPU and, through `smp_call_others` (step 45), on every other one, so both kinds of paranoid entry can be tried.
+- **`fsgsbase on|off`** changes CR4 on this CPU and, through `smp_call_others` (step 38), on every other one, so both kinds of paranoid entry can be tried.
 </What>
 </CodeInfo>
 
@@ -571,7 +571,7 @@ And their rows, after `tlb`:
 
 ```c title="user/gsbase.c"
 /* gsbase: set this program's GS base with wrgsbase, then keep running
-   for a few seconds, so the nmi command can catch it (step 54).
+   for a few seconds, so the nmi command can catch it (step 45).
    With FSGSBASE off, wrgsbase is an invalid instruction. */
 #include "syscall.h"
 

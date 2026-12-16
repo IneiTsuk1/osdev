@@ -171,6 +171,7 @@ static void reap_dead_threads(void) {
             prev->next = following;             /* unlink it from the ring */
             if (last == t) last = prev;
             if (t->address_space) vmm_free_address_space(t->address_space);
+            for (int i = 0; i < MAX_FILES; i++) kfree(t->files[i]);   /* files left open */
             kfree(t->stack);
             kfree(t);
         } else {
@@ -210,6 +211,27 @@ bool thread_exists(int id) {
     } while (t != current);
     interrupts_restore(flags);
     return found;
+}
+
+bool thread_kill(int id) {
+    uint64_t flags = interrupts_off();
+    bool killed = false;
+    struct thread *t = current->next;            /* never the running thread */
+    while (t != current) {
+        /* Only user programs: kernel threads may be holding things that
+           would never be given back. A user thread that is not running is
+           ready, asleep in a system call, or waiting for its turn, and
+           holds no locks (spinlocks keep interrupts off), so it is safe
+           to stop it where it is. */
+        if (t->id == id && t->address_space != 0 && t->state != THREAD_DEAD) {
+            t->state = THREAD_DEAD;              /* the idle thread frees it */
+            killed = true;
+            break;
+        }
+        t = t->next;
+    }
+    interrupts_restore(flags);
+    return killed;
 }
 
 int threads_alive(void) {

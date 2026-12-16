@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0
+
+Review of the whole build guide, and fewer, longer steps (54 down to 45).
+
+- Nine pairs of short steps were combined into one page each: serial and screen output (now step 3), the GDT and exceptions (4), the memory map and frame allocator (5), hardware interrupts and the timer (8), kernel threads and the scheduler (13), user mode and system calls (15), waking the CPUs and per-CPU data (32), guard pages and canaries (40), and MSI and MSI-X (42). Each keeps a "Build and run so far" checkpoint halfway through. Every later step, link, example folder and code comment was renumbered; older entries below keep the old numbers
+- Links to the old pages redirect to the right section of the new one
+- Every example (steps 2 to 45) was rebuilt, booted and checked against its page. New BUGS.md lists one open bug, with steps to reproduce
+- Fixed checkpoints and wording: the edit-the-command-line output, the editor's save question (`y` then Enter), and a note that irqbalance's choice between equally idle CPUs varies
+
 ## 0.14.0
 
 Build your own OS: a new part, Advanced 3, scale to many CPUs (steps 50 to 54).

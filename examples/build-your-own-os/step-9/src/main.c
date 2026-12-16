@@ -10,6 +10,12 @@
 #include "memory.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "heap.h"
+#include "string.h"
+#include "irq.h"
+#include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -140,13 +146,16 @@ void kmain(void) {
     vmm_init(memmap_request.response, kernel_address_request.response);
     kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
 
-    /* Try it: map a fresh frame at an address of our choice and use it. */
-    uint64_t frame = pmm_alloc();
-    uint64_t *page = (uint64_t *)0x400000000;   /* 16 GiB: nothing was here */
-    vmm_map((uint64_t)page, frame, PTE_WRITABLE | PTE_NO_EXECUTE);
-    page[0] = 42;
-    kprintf("Mapped %p -> frame %p, wrote and read back %lu\n",
-            (void *)page, (void *)frame, page[0]);
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
+
+    shell_run();
 
     halt();
 }

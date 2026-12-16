@@ -14,7 +14,7 @@ static uint32_t ticks_per_second;
 
 static void timer_tick(void) {
     ticks++;
-    scheduler_tick();
+    scheduler_tick(ticks);
 }
 
 void timer_init(uint32_t hz) {

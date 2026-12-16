@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "path.h"
 
 #define MAX_FILES 8              /* open files per thread         */
 #define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
@@ -28,6 +29,7 @@ struct thread {
     void *stack;                /* its stack, from kmalloc */
     struct open_file *files[MAX_FILES];   /* a user program's open files */
     char args[ARGS_MAX];        /* the text after the program's name */
+    char cwd[PATH_MAX];         /* its working directory, for relative paths */
     struct thread *next;        /* all threads form a ring */
 };
 
@@ -67,6 +69,10 @@ void thread_preempt(void);
 
 /* Is the thread with this id still alive (not finished)? */
 bool thread_exists(int id);
+
+/* Stop the user program running in thread `id` (as Ctrl+C does).
+   False if there is no such user thread. */
+bool thread_kill(int id);
 
 /* How many threads have not finished yet. */
 int threads_alive(void);

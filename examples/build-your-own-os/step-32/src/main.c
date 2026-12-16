@@ -22,6 +22,7 @@
 #include "ext2.h"
 #include "vfs.h"
 #include "thread.h"
+#include "cpu.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -127,7 +128,8 @@ void kmain(void) {
     kprintf("Screen: %lu x %lu pixels\n", fb->width, fb->height);
     kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
 
-    gdt_init();
+    gdt_load(&cpus[0]);                     /* cpus[0] is the CPU we boot on */
+    cpu_init_bsp();                         /* ... and GS points at it */
     kprintf("GDT loaded.\n");
 
     idt_init();
@@ -160,6 +162,8 @@ void kmain(void) {
     kprintf("Timer started at 100 Hz.\n");
     keyboard_init();
     kprintf("Keyboard ready.\n");
+
+    smp_init();                             /* wake the other CPUs */
 
     kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
 

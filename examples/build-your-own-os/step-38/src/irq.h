@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 
 /* A function that handles one hardware interrupt line (IRQ 0-15). */
 typedef void (*irq_handler)(void);
@@ -12,3 +13,9 @@ void irq_register(uint8_t irq, irq_handler handler);
 
 /* Called from interrupt_dispatch for vectors 32-47. */
 void irq_dispatch(uint8_t irq);
+
+/* Send IRQ `irq` to CPU number `cpu` from now on (I/O APIC only, step 37). */
+bool irq_route(uint8_t irq, int cpu);
+
+/* Print where each IRQ in use goes, and how often it came. */
+void irq_list(void);

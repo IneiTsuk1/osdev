@@ -20,6 +20,12 @@ void gdt_load(struct cpu *cpu) {
     /* A known-good stack for double faults (IST 1), one per CPU: two CPUs
        faulting at once must not share it. */
     tss->ist[0] = (uint64_t)cpu->fault_stack + sizeof(cpu->fault_stack);
+    /* And one for NMIs (IST 2, step 45). Just above where it starts, we
+       keep a pointer to this CPU's struct cpu, for nmi_entry: it cannot
+       trust GS. (The 16 bytes keep the stack 16-byte aligned.) */
+    uint64_t nmi_top = (uint64_t)cpu->nmi_stack + sizeof(cpu->nmi_stack);
+    *(struct cpu **)(nmi_top - 16) = cpu;
+    tss->ist[1] = nmi_top - 16;
     tss->iopb_offset = sizeof(*tss);
 
     /* The TSS descriptor is 16 bytes, so it fills entries 5 and 6. */

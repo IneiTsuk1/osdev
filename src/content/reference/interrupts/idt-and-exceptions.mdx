@@ -12,8 +12,8 @@ prerequisites:
   - interrupts-and-exceptions
 related:
   - interrupts-and-exceptions
-  - catch-cpu-exceptions
-  - handle-hardware-interrupts
+  - set-up-the-gdt-and-catch-exceptions
+  - handle-interrupts-and-count-time
   - gdt-and-tss-layout
   - x86-64-paging
 sources:
@@ -27,7 +27,7 @@ sources:
     url: https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/trapnr.h
 ---
 
-The **Interrupt Descriptor Table** (IDT) tells the CPU which handler to run for each of the 256 interrupt vectors. Vectors 0–31 are reserved for CPU exceptions; 32–255 are free for hardware interrupts and software interrupts such as `int 0x80`. See the [interrupts lesson](/learn/interrupts-and-exceptions) for the concepts and [build step 6](/build/catch-cpu-exceptions) for a working table.
+The **Interrupt Descriptor Table** (IDT) tells the CPU which handler to run for each of the 256 interrupt vectors. Vectors 0–31 are reserved for CPU exceptions; 32–255 are free for hardware interrupts and software interrupts such as `int 0x80`. See the [interrupts lesson](/learn/interrupts-and-exceptions) for the concepts and [build step 4](/build/set-up-the-gdt-and-catch-exceptions#catch-cpu-exceptions) for a working table.
 
 ## IDTR
 

@@ -12,55 +12,61 @@
 /* One kprintf at a time, so lines from different threads do not mix. */
 static struct lock print_lock;
 
-/* Where a capturing thread's output goes, and which thread that is. */
+/* Where a capturing thread's output and errors go, and which thread
+   that is. */
 static struct captured *capture;
+static struct captured *error_capture;
 static struct thread *capture_thread;
-static bool to_screen;              /* print this one to the screen anyway */
 
-/* Add a character to the capture, growing it when it is full. */
-static void capture_char(char c) {
-    if (capture->length + 2 > capture->capacity) {
-        size_t capacity = capture->capacity ? capture->capacity * 2 : 256;
+/* What the kvprintf running now prints: set while holding print_lock. */
+enum stream { TO_OUTPUT, TO_ERRORS, TO_SCREEN };
+static enum stream printing_to;
+
+/* Add a character to a capture, growing it when it is full. */
+static void capture_char(struct captured *into, char c) {
+    if (into->length + 2 > into->capacity) {
+        size_t capacity = into->capacity ? into->capacity * 2 : 256;
         char *bigger = kmalloc(capacity);
         if (bigger == NULL) return;              /* out of memory: drop it */
-        if (capture->data) memcpy(bigger, capture->data, capture->length);
-        kfree(capture->data);
-        capture->data = bigger;
-        capture->capacity = capacity;
+        if (into->data) memcpy(bigger, into->data, into->length);
+        kfree(into->data);
+        into->data = bigger;
+        into->capacity = capacity;
     }
-    capture->data[capture->length++] = c;
-    capture->data[capture->length] = '\0';
+    into->data[into->length++] = c;
+    into->data[into->length] = '\0';
 }
 
 /* Every character the kernel prints goes through here. */
 static void put_char(char c) {
-    if (capture && !to_screen && thread_current() == capture_thread) {
-        capture_char(c);
-        return;
+    /* A program the shell is running prints as if it were the shell, so
+       "run cat x | wc" catches the program's output too. */
+    struct thread *t = thread_current();
+    if (t && t->prints_for) t = t->prints_for;
+    if (capture_thread && t == capture_thread && printing_to != TO_SCREEN) {
+        struct captured *into = printing_to == TO_ERRORS ? error_capture : capture;
+        if (into) {
+            capture_char(into, c);
+            return;
+        }
     }
     serial_putc(c);
     console_putc(c);
 }
 
-void print_capture_start(struct captured *into) {
+void print_capture_start(struct captured *output, struct captured *errors) {
+    capture = output;
+    error_capture = errors;
     capture_thread = thread_current();
-    capture = into;
 }
 
 void print_capture_stop(void) {
-    capture = NULL;
-}
-
-void kvprintf_screen(const char *format, va_list args) {
-    /* Only the capturing thread reads to_screen, so no lock is needed. */
-    bool was = to_screen;
-    to_screen = true;
-    kvprintf(format, args);
-    to_screen = was;
+    capture_thread = NULL;
+    capture = error_capture = NULL;
 }
 
 bool print_capturing(void) {
-    return capture && thread_current() == capture_thread;
+    return capture && capture_thread && thread_current() == capture_thread;
 }
 
 static void put_string(const char *s) {
@@ -90,8 +96,38 @@ void kprintf(const char *format, ...) {
     va_end(args);
 }
 
+void kprintf_error(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    kvprintf_error(format, args);
+    va_end(args);
+}
+
+static void kvprint(enum stream stream, const char *format, va_list args);
+
 void kvprintf(const char *format, va_list args) {
+    kvprint(TO_OUTPUT, format, args);
+}
+
+void kvprintf_error(const char *format, va_list args) {
+    kvprint(TO_ERRORS, format, args);
+}
+
+void kvprintf_screen(const char *format, va_list args) {
+    kvprint(TO_SCREEN, format, args);
+}
+
+void print_bytes(const char *data, size_t length, bool error) {
     lock_acquire(&print_lock);
+    printing_to = error ? TO_ERRORS : TO_OUTPUT;
+    for (size_t i = 0; i < length; i++) put_char(data[i]);
+    printing_to = TO_OUTPUT;
+    lock_release(&print_lock);
+}
+
+static void kvprint(enum stream stream, const char *format, va_list args) {
+    lock_acquire(&print_lock);
+    printing_to = stream;
 
     for (const char *p = format; *p != '\0'; p++) {
         if (*p != '%') {
@@ -145,5 +181,6 @@ void kvprintf(const char *format, va_list args) {
         }
     }
 
+    printing_to = TO_OUTPUT;
     lock_release(&print_lock);
 }

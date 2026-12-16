@@ -1,10 +1,10 @@
 ---
-title: "Step 36: Link files"
+title: "Step 30: Link files"
 description: "Give files more than one name. Symbolic links (ln -s) are small ext2 inodes holding a path, which the VFS follows while it walks a path; hard links (ln) are extra directory entries for the same inode. Add ln, readlink, ls -l arrows, loop detection, and keep rm and find from following links."
 type: guide
 difficulty: advanced
 category: bigger-tools
-order: 36
+order: 30
 estimatedTime: 60
 architecture: x86-64
 prerequisites:
@@ -34,7 +34,7 @@ sources:
 
 ## Names and inodes
 
-Since step 25 you have seen that an ext2 file is really two things: an **inode**, which holds the data and everything about the file except its name, and a **directory entry**, which joins a name to an inode number. `ls -l` has been showing a column we never used: the **link count**, how many directory entries point at the inode.
+Since step 19 you have seen that an ext2 file is really two things: an **inode**, which holds the data and everything about the file except its name, and a **directory entry**, which joins a name to an inode number. `ls -l` has been showing a column we never used: the **link count**, how many directory entries point at the inode.
 
 That design gives two ways to give a file another name:
 
@@ -554,7 +554,7 @@ int64_t vfs_readlink(const char *path, char *buffer, size_t size) {
 }
 ```
 
-<ExampleFile path="step-36/src/vfs.c" />
+<ExampleFile path="step-30/src/vfs.c" />
 
 <CodeInfo>
 <What>
@@ -727,7 +727,7 @@ const struct vfs_ops ext2_ops = {
 };
 ```
 
-<ExampleFile path="step-36/src/ext2.c" />
+<ExampleFile path="step-30/src/ext2.c" />
 
 <CodeInfo>
 <What>
@@ -922,7 +922,7 @@ const struct command file_commands[] = {
 };
 ```
 
-<ExampleFile path="step-36/src/cmd_files.c" />
+<ExampleFile path="step-30/src/cmd_files.c" />
 
 <CodeInfo>
 <What>
@@ -1006,5 +1006,5 @@ On your computer, `debugfs -R "stat /home/back" root.img` shows the inode Linux 
 - Some operations must not follow the last link: showing it, removing it, and walking a tree.
 - Hard links cannot cross disks or point at directories; symbolic links can, but can be left dangling.
 
-**Next:** [Step 37: Pack files with tar](/build/pack-files-with-tar) packs files, directories and links into one archive file.
+**Next:** [Step 31: Pack files with tar](/build/pack-files-with-tar) packs files, directories and links into one archive file.
 </Summary>

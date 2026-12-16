@@ -16,6 +16,7 @@ SECTIONS
 {
     /* The kernel lives in the top 2 GiB of the address space. */
     . = 0xffffffff80000000;
+    kernel_start = .;
 
     .limine_requests : {
         KEEP(*(.limine_requests_start))
@@ -24,16 +25,21 @@ SECTIONS
     } :limine_requests
 
     . = ALIGN(4096);
+    text_start = .;
     .text : {
         *(.text .text.*)
     } :text
 
     . = ALIGN(4096);
+    text_end = .;
+    rodata_start = .;
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
 
     . = ALIGN(4096);
+    rodata_end = .;
+    data_start = .;
     .data : {
         *(.data .data.*)
     } :data
@@ -42,6 +48,9 @@ SECTIONS
         *(.bss .bss.*)
         *(COMMON)
     } :data
+
+    . = ALIGN(4096);
+    kernel_end = .;
 
     /DISCARD/ : {
         *(.eh_frame*)

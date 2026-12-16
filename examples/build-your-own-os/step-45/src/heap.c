@@ -28,9 +28,9 @@ struct block {
 
 static struct block *first;      /* the lowest block */
 static uint64_t heap_end;        /* end of the mapped heap area */
-static uint64_t pages_returned;  /* pages given back by shrink() (step 45) */
+static uint64_t pages_returned;  /* pages given back by shrink() (step 38) */
 
-/* Step 45: when the end of the heap is free, give the pages back. */
+/* Step 38: when the end of the heap is free, give the pages back. */
 #define KEEP_FREE   (16 * 1024)       /* keep this much free at the end, for the next kmalloc */
 #define SHRINK_AT   (64 * 1024)       /* but only bother once 64 KiB more is free */
 #define BATCH_PAGES 64                /* unmap, shoot down and free this many at a time */

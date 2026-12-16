@@ -2,6 +2,7 @@
    Each one puts the call number in rax and the arguments in rdi and rsi,
    runs int 0x80, and returns what the kernel left in rax. */
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 
 #define SYS_EXIT    0
@@ -14,6 +15,12 @@
 #define SYS_WRITE_FILE  7
 #define SYS_CLOSE       8
 #define SYS_ARGS        9
+#define SYS_GETENV     10
+
+/* Every program starts with these three open (step 28). */
+#define STDIN  0                    /* standard input: a pipe, or the keyboard */
+#define STDOUT 1                    /* standard output: the screen, or a pipe  */
+#define STDERR 2                    /* standard error: for error messages      */
 
 #define OPEN_READ   0       /* read an existing file                      */
 #define OPEN_WRITE  1       /* write from the start: make it, or empty it */
@@ -79,6 +86,19 @@ static inline int close(int file) {
 /* Copy the program's arguments (the text after its name) into `buffer`. */
 static inline int64_t args(char *buffer, uint64_t size) {
     return syscall2(SYS_ARGS, (uint64_t)buffer, size);
+}
+
+/* Copy the value of exported variable `name` into `buffer`. -1 if there
+   is no such variable. getenv("", ...) gives all of them, one per line. */
+static inline int64_t getenv(const char *name, char *buffer, uint64_t size) {
+    return syscall3(SYS_GETENV, (uint64_t)name, (uint64_t)buffer, size);
+}
+
+/* An error message: to standard error, so it is not lost in a pipe. */
+static inline void print_error(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write_file(STDERR, text, length);
 }
 
 /* Two helpers built on write: print a string, and print a number. */

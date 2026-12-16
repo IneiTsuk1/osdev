@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-/* Every ACPI table starts with this header (step 44). */
+/* Every ACPI table starts with this header (step 37). */
 struct __attribute__((packed)) acpi_header {
     char signature[4];          /* "APIC" for the MADT, "XSDT", ...    */
     uint32_t length;            /* the whole table, header included    */

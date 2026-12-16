@@ -18,31 +18,32 @@ static bool header_ok(const struct elf_header *h, size_t size) {
 }
 
 /* Map fresh, zeroed user pages for [start, end) if they are not mapped yet. */
-static bool map_segment(uint64_t start, uint64_t end, uint64_t flags) {
+static bool map_segment(uint64_t space, uint64_t start, uint64_t end, uint64_t flags) {
     for (uint64_t page = align_down(start); page < end; page += PAGE_SIZE) {
-        if (vmm_translate(page)) continue;          /* shared with the previous segment */
+        if (vmm_translate_user(space, page)) continue;   /* shared with the previous segment */
         uint64_t frame = pmm_alloc();
         if (frame == 0) return false;
         memset(phys_to_virt(frame), 0, PAGE_SIZE);
-        vmm_map(page, frame, flags | PTE_USER);
+        vmm_map_user(space, page, frame, flags | PTE_USER);
     }
     return true;
 }
 
 /* Copy bytes into user pages through the HHDM, one page at a time.
-   (The pages may be read-only, so we cannot simply write to `virt`.) */
-static void copy_to_user(uint64_t virt, const uint8_t *source, uint64_t length) {
+   (The address space is not loaded, and the pages may be read-only,
+   so we cannot simply write to `virt`.) */
+static void copy_to_user(uint64_t space, uint64_t virt, const uint8_t *source, uint64_t length) {
     while (length > 0) {
         uint64_t in_page = PAGE_SIZE - (virt % PAGE_SIZE);
         uint64_t chunk = length < in_page ? length : in_page;
-        memcpy(phys_to_virt(vmm_translate(virt)), source, chunk);
+        memcpy(phys_to_virt(vmm_translate_user(space, virt)), source, chunk);
         virt += chunk;
         source += chunk;
         length -= chunk;
     }
 }
 
-bool elf_load(const uint8_t *file, size_t size, uint64_t *entry) {
+bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry) {
     const struct elf_header *h = (const struct elf_header *)file;
     if (!header_ok(h, size)) {
         kprintf("ELF: not an x86-64 executable\n");
@@ -65,12 +66,12 @@ bool elf_load(const uint8_t *file, size_t size, uint64_t *entry) {
         uint64_t flags = 0;
         if (p->flags & PF_W) flags |= PTE_WRITABLE;
         if (!(p->flags & PF_X)) flags |= PTE_NO_EXECUTE;
-        if (!map_segment(p->vaddr, p->vaddr + p->memsz, flags)) {
+        if (!map_segment(space, p->vaddr, p->vaddr + p->memsz, flags)) {
             kprintf("ELF: out of memory\n");
             return false;
         }
         /* The pages start zeroed, so the part after filesz (.bss) is already 0. */
-        copy_to_user(p->vaddr, file + p->offset, p->filesz);
+        copy_to_user(space, p->vaddr, file + p->offset, p->filesz);
     }
     *entry = h->entry;
     return true;

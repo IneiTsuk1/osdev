@@ -1,0 +1,655 @@
+---
+title: "Step 40: Guard kernel stacks"
+description: "Put an unmapped guard page under every kernel stack so an overflow faults at once, and compile with stack canaries so a buffer overflow is caught before the function returns."
+type: guide
+difficulty: advanced
+category: security
+order: 40
+estimatedTime: 105
+architecture: x86-64
+prerequisites:
+  - stop-the-kernel-using-user-memory
+related:
+  - security
+  - virtual-memory-manager
+  - interrupts-and-exceptions
+  - gdt-and-tss
+  - system-v-abi
+  - c-and-assembly-for-kernels
+sources:
+  - title: OSDev Wiki – Double Fault
+    url: https://wiki.osdev.org/Double_Fault#Double_Fault
+  - title: Linux kernel documentation – Kernel stacks on x86-64 (IST stacks, guard pages)
+    url: https://docs.kernel.org/arch/x86/kernel-stacks.html
+  - title: "LWN – Virtually mapped kernel stacks"
+    url: https://lwn.net/Articles/692208/
+  - title: OSDev Wiki – Stack Smashing Protector
+    url: https://wiki.osdev.org/Stack_Smashing_Protector
+  - title: Clang command line reference – -fstack-protector-strong, -mstack-protector-guard
+    url: https://clang.llvm.org/docs/ClangCommandLineReference.html
+  - title: Intel – RDRAND and the Digital Random Number Generator
+    url: https://www.intel.com/content/www/us/en/developer/articles/guide/intel-digital-random-number-generator-drng-software-implementation-guide.html
+---
+
+<LearningObjectives title="In this step you will">
+- See what a kernel stack overflow did until now: silently overwrite whatever was below the stack.
+- Give each kernel stack its own slot in a part of the address space kept for stacks, with an **unmapped guard page** below it.
+- Free stacks safely, with an unmap and a TLB shootdown.
+- Understand why an overflow arrives as a **double fault**, and why that handler needs its own stack (IST).
+- End the thread that overflowed, and test it with an `overflow` command.
+- See how a buffer overflow on the stack can overwrite a function's return address.
+- Let the compiler put a **canary** in each function that has arrays, and check it before returning.
+- Pick a random canary with the CPU's **RDRAND** instruction, before anything else runs.
+- Provide `__stack_chk_guard` and `__stack_chk_fail`, which the compiler's code expects.
+- Catch a real overflow with a `smash` command.
+</LearningObjectives>
+
+## What an overflow did until now
+
+Each kernel thread has a 16 KiB stack from `kmalloc`. A stack grows **down**. A thread that recurses too deeply, or keeps a large array in a local variable, runs off the bottom of its stack, into whatever `kmalloc` put just below: another thread's stack, a file buffer, a heap block header. Nothing stops it. The damage shows up later, somewhere else, as a mysterious crash. In a kernel under attack, a stack overflow that an attacker can trigger may let them overwrite exactly the data they want.
+
+The defence is old and simple: leave a **guard page** below every stack, a page that is never mapped. The first write past the bottom of the stack touches it, and the CPU raises a page fault at once, at the exact place the overflow happened.
+
+```text
+  KSTACK_AREA + 0x0000  guard page  (never mapped)
+  KSTACK_AREA + 0x1000  stack 0, 4 pages   ← grows down towards its guard
+  KSTACK_AREA + 0x5000  guard page  (never mapped)
+  KSTACK_AREA + 0x6000  stack 1, 4 pages
+  ...
+```
+
+The heap cannot give us that: it packs blocks next to each other. So stacks get their own part of the kernel's address space, `0xffffe00000000000`, cut into **slots** of one guard page plus four stack pages. Linux has done the same since version 4.9 (virtually mapped stacks, `CONFIG_VMAP_STACK`).
+
+<LearnMore slugs={['security', 'virtual-memory-manager']} />
+
+## Why it arrives as a double fault
+
+When the overflowing thread touches the guard page, the CPU starts to deliver a page fault. To do that it pushes the interrupt frame (RIP, CS, RFLAGS, RSP, SS and an error code) on **the current stack**, because the fault happened in ring 0 and the page fault gate does not ask for a stack switch. But the current stack pointer is in the guard page. The push faults too, and a fault while delivering a page fault is a **double fault** (vector 8).
+
+That is why step 4 gave the double fault handler its own **IST** (interrupt stack table) stack: the TSS from step 4 holds a known-good stack, and the CPU switches to it for vector 8 whatever state RSP is in. Our handler arrives there with CR2 still holding the guard page address. Each CPU has its own double fault stack (step 32); this step makes it 8 KiB, because the handler now prints and switches threads from it.
+
+## Kernel stacks: src/kstack.h and src/kstack.c
+
+Create `src/kstack.h`:
+
+```c title="src/kstack.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Kernel thread stacks with guard pages (step 40).
+   Each stack gets its own slot in a part of the address space kept for
+   stacks. The page just below each stack is never mapped: a thread that
+   runs off the bottom of its stack touches it and faults at once,
+   instead of quietly writing over whatever lies below. */
+
+#define KSTACK_SIZE 16384           /* 4 pages for each thread */
+
+/* Map a new stack. Returns its lowest address, or NULL if out of memory
+   or out of slots. The stack's top is that plus KSTACK_SIZE. */
+void *kstack_alloc(void);
+
+/* Unmap a stack and give its frames back. */
+void kstack_free(void *stack);
+
+/* Is `address` inside one of the guard pages? */
+bool kstack_is_guard(uint64_t address);
+```
+
+Create `src/kstack.c`:
+
+```c title="src/kstack.c"
+#include <stddef.h>
+#include "kstack.h"
+#include "lock.h"
+#include "memory.h"
+#include "vmm.h"
+#include "pmm.h"
+#include "tlb.h"
+
+/* The stacks' part of the kernel's address space, away from the heap
+   (0xffffc00000000000) and the TLB demo page (0xffffd00000000000). */
+#define KSTACK_AREA 0xffffe00000000000ull
+#define SLOT_SIZE   (PAGE_SIZE + KSTACK_SIZE)   /* the guard page, then the stack */
+#define MAX_STACKS  1024
+
+/* Slot n: the guard page at KSTACK_AREA + n * SLOT_SIZE, never mapped,
+   and the stack in the 4 pages above it. Below the guard is the end of
+   the stack before it, but a stack grows down, so running off its
+   bottom always lands in its own guard page first. */
+static bool in_use[MAX_STACKS];
+
+/* Guards in_use, and the page tables of this area: vmm_map may add a
+   page table, and two CPUs must not both add the same one. */
+static struct lock kstack_lock;
+
+static uint64_t slot_stack(int n) {
+    return KSTACK_AREA + (uint64_t)n * SLOT_SIZE + PAGE_SIZE;
+}
+
+/* Unmap the first `pages` pages of the stack in slot n, give their frames
+   back, and free the slot. */
+static void release(int n, uint64_t pages) {
+    uint64_t stack = slot_stack(n);
+    uint64_t frames[KSTACK_SIZE / PAGE_SIZE];
+    lock_acquire(&kstack_lock);
+    for (uint64_t i = 0; i < pages; i++) frames[i] = vmm_unmap(stack + i * PAGE_SIZE);
+    lock_release(&kstack_lock);
+    /* Every CPU must forget the old mappings before the frames, or the
+       slot, can be used again (step 38). */
+    tlb_shootdown(stack, stack + pages * PAGE_SIZE);
+    for (uint64_t i = 0; i < pages; i++) pmm_free(frames[i]);
+    lock_acquire(&kstack_lock);
+    in_use[n] = false;
+    lock_release(&kstack_lock);
+}
+
+void *kstack_alloc(void) {
+    lock_acquire(&kstack_lock);
+    int n = -1;
+    for (int i = 0; i < MAX_STACKS; i++) {
+        if (!in_use[i]) {
+            in_use[i] = true;
+            n = i;
+            break;
+        }
+    }
+    uint64_t mapped = 0;
+    if (n >= 0) {
+        uint64_t stack = slot_stack(n);
+        for (; mapped < KSTACK_SIZE / PAGE_SIZE; mapped++) {
+            uint64_t frame = pmm_alloc();
+            if (frame == 0) break;              /* out of memory */
+            vmm_map(stack + mapped * PAGE_SIZE, frame, PTE_WRITABLE | PTE_NO_EXECUTE);
+        }
+    }
+    lock_release(&kstack_lock);
+    if (n < 0) return NULL;                     /* every slot is in use */
+    if (mapped < KSTACK_SIZE / PAGE_SIZE) {     /* undo the part we mapped */
+        release(n, mapped);
+        return NULL;
+    }
+    return (void *)slot_stack(n);
+}
+
+void kstack_free(void *stack) {
+    if (stack == NULL) return;
+    release(((uint64_t)stack - KSTACK_AREA) / SLOT_SIZE, KSTACK_SIZE / PAGE_SIZE);
+}
+
+bool kstack_is_guard(uint64_t address) {
+    if (address < KSTACK_AREA || address >= KSTACK_AREA + (uint64_t)MAX_STACKS * SLOT_SIZE) {
+        return false;
+    }
+    return (address - KSTACK_AREA) % SLOT_SIZE < PAGE_SIZE;
+}
+```
+
+<CodeInfo>
+<What>
+- Slot n starts at `KSTACK_AREA + n * SLOT_SIZE`: one unmapped guard page, then `KSTACK_SIZE` (16 KiB) of stack. `in_use` records which slots are taken; there are 1024.
+- **`kstack_alloc`** picks a free slot and maps four fresh frames above its guard page, not executable. If memory runs out halfway, it undoes what it mapped.
+- **`release`** unmaps the pages, shoots them down on every CPU (step 38), and only then frees the frames and the slot.
+- **`kstack_lock`** guards `in_use` and the page tables of this area: `vmm_map` may create a new page table, and two CPUs must not both create the same one.
+- **`kstack_is_guard`** says whether an address lies in one of the guard pages.
+</What>
+<Why>
+**Why is one guard page enough?** It is, for a stack that runs off its bottom a little at a time, which is how a deep recursion overflows. A single function with a local array bigger than 4 KiB could step over the guard page entirely. Linux's compilers add **stack probes** for such functions (`-fstack-clash-protection`), which touch every page on the way down. Our kernel has no locals that large.
+</Why>
+</CodeInfo>
+
+## Threads use them: src/thread.c
+
+In `thread.c`, add `#include "kstack.h"`, and change the stack size:
+
+```c title="src/thread.c"
+#define STACK_SIZE KSTACK_SIZE        /* 16 KiB, with a guard page below (step 40) */
+```
+
+In `new_thread`, the stack now comes from `kstack_alloc`:
+
+```c title="src/thread.c (in new_thread)"
+    struct thread *t = kmalloc(sizeof(struct thread));
+    void *stack = kstack_alloc();           /* not kmalloc: it has a guard page (step 40) */
+    if (t == NULL || stack == NULL) {
+        kfree(t);
+        kstack_free(stack);
+        return NULL;
+    }
+    memset(t, 0, sizeof(*t));
+```
+
+And in `reap_dead_threads`, replace `kfree(dead->stack);` with:
+
+```c title="src/thread.c (in reap_dead_threads)"
+        kstack_free(dead->stack);
+```
+
+The `main` thread runs on the stack Limine gave us, and each AP's idle thread on the stack `smp_init` gave it, so those two kinds have no guard page. Every thread created with `thread_create` has one.
+
+## Catching the overflow: src/idt.c and src/cpu.h
+
+In `idt.c`, add `#include "kstack.h"`, and before the breakpoint case, after the SMEP/SMAP case from step 39, add:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    /* A double fault on a guard page (step 40): a kernel thread ran off the
+       bottom of its stack. Touching the guard page caused a page fault, but
+       the CPU could not push the page fault's frame onto the full stack, so
+       it gave up and raised a double fault instead, which runs on its own
+       known-good stack (IST 1). CR2 still holds the guard page address.
+       Linux stops the whole machine here; we end the thread, so that the
+       demo can carry on. */
+    if (frame->vector == 8) {
+        uint64_t cr2;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+        struct thread *t = thread_current();
+        if (kstack_is_guard(cr2) && t->stack != NULL && t->mutexes_held == 0) {
+            kprintf_error("\n[kernel] thread %d (%s): kernel stack overflow, it touched the guard page at %p\n",
+                          t->id, t->name, (void *)cr2);
+            kprintf_error("[kernel] ending the thread.\n");
+            thread_exit();
+        }
+    }
+```
+
+<CodeInfo>
+<What>
+- A double fault with CR2 in a guard page is a kernel stack overflow. The thread is ended with `thread_exit`, which switches to another thread from the double fault stack. The overflowed stack is never used again: the reaper unmaps it.
+- Any other double fault still panics.
+</What>
+<Why>
+**Why does Linux panic here when we do not?** A stack overflow can happen anywhere, in the middle of any kernel function, holding any lock, so Linux cannot know what is left half done, and stops. We end the thread so the demo can carry on; the `mutexes_held` check avoids the most obvious hang. A real kernel should prefer to stop.
+</Why>
+</CodeInfo>
+
+In `cpu.h`, the double fault stack grows to 8 KiB:
+
+```c title="src/cpu.h (in struct cpu)"
+    uint8_t fault_stack[8192] __attribute__((aligned(16)));   /* for double faults (8 KiB from step 40) */
+```
+
+## Something to overflow: src/cmd_system.c
+
+Add this before `cmd_protect`:
+
+```c title="src/cmd_system.c"
+/* overflow: a kernel thread that calls itself until its stack runs out
+   (step 40). Each call keeps 1 KiB of local data, so a 16 KiB stack lasts
+   about 15 calls. No printing inside: the thread must not die while it
+   holds the console lock. */
+static volatile int deepest;
+
+static int recurse(int depth) {
+    char data[1024];
+    data[0] = (char)depth;
+    /* Tell the compiler the array's address is used: it must keep all of it. */
+    __asm__ volatile ("" : : "r"(data) : "memory");
+    deepest = depth;
+    if (depth == 1000000) return 0;         /* never reached: the stack runs out first */
+    return recurse(depth + 1) + data[0];    /* work after the call: no tail call */
+}
+
+static void overflow_thread(void *arg) {
+    (void)arg;
+    recurse(1);
+}
+
+static void cmd_overflow(int argc, char **argv) {
+    (void)argc; (void)argv;
+    deepest = 0;
+    int id = thread_create("overflow", overflow_thread, NULL);
+    if (id < 0) return;
+    kprintf("Started thread %d, which calls itself forever...\n", id);
+    thread_sleep(500);
+    kprintf("It got %d calls deep before its stack ran out.\n", deepest);
+}
+```
+
+And its row, before `protect`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "overflow", "overflow",        "overflow a kernel thread's stack",         NEEDS_NOTHING, cmd_overflow },
+```
+
+<CodeInfo>
+<What>
+- **`recurse`** calls itself forever, keeping a 1 KiB array in each call. The empty `asm` statement tells the compiler the array's address is used, so it cannot shrink the array away. Adding `data[0]` after the call stops the compiler turning the recursion into a loop.
+- **`overflow_thread`** runs it in its own kernel thread, so only that thread dies.
+- **`cmd_overflow`** waits half a second and prints how deep it got.
+</What>
+<Why>
+**Why no printing inside `recurse`?** `kprintf` takes the console lock. If the overflow happened inside `kprintf`, the thread would die holding that lock, and every CPU would hang on the next print.
+</Why>
+</CodeInfo>
+
+## Build and run so far
+
+Run `make run`:
+
+<Checkpoint>
+```text
+root:/home> overflow
+Started thread 1, which calls itself forever...
+
+[kernel] thread 1 (overflow): kernel stack overflow, it touched the guard page at 0xffffe00000005ee8
+[kernel] ending the thread.
+It got 15 calls deep before its stack ran out.
+root:/home> overflow
+Started thread 2, which calls itself forever...
+
+[kernel] thread 2 (overflow): kernel stack overflow, it touched the guard page at 0xffffe00000005ee8
+[kernel] ending the thread.
+It got 15 calls deep before its stack ran out.
+root:/home> ps
+   0  running on CPU 0     13 ticks  main
+```
+
+Fifteen calls of about 1 KiB each fill the 16 KiB stack, and the sixteenth touches the guard page of slot 1 (`0xffffe00000005000` to `0xffffe00000005fff`; slot 0 belongs to the BSP's idle thread). The second run gets the same slot, because the reaper freed the first one. `spawn`, `readers` and programs all still work, on guarded stacks.
+</Checkpoint>
+
+<Callout type="tip" title="Try it">
+Go back to step 39's kernel, add the `overflow` command there, and run it. With `kmalloc` stacks there is no guard page: the overflow writes over the heap below, and the kernel crashes later, somewhere unrelated, or not at all.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **"KERNEL PANIC: Double fault" with a guard page address in CR2**: the check did not match. Print CR2 and check `kstack_is_guard`, and that `new_thread` uses `kstack_alloc`.
+- **The machine resets (a triple fault) on overflow**: the double fault has no IST stack, or the IST stack is too small for the handler. Check `tss->ist[0]` in `gdt.c` and the 8 KiB `fault_stack`.
+- **A page fault at a `0xffffe0...` address that is not a guard page**: a stack was used after it was freed. Only the reaper may call `kstack_free`, after the thread is dead.
+- **`overflow` reports a huge depth, such as 511**: the compiler shrank the array. Keep the `asm` statement that uses `data`.
+</Callout>
+
+## Catch stack smashing with canaries
+
+Guard pages catch a stack that grows too deep. A buffer overflow inside one frame is different: it writes over the return address without leaving the stack. Compile the kernel with stack protection, so a random canary sits between each function's arrays and its return address, and an overflow that runs over it is caught before the function returns.
+
+## Smashing the stack
+
+Here is a classic bug: copy a string into a fixed-size array without checking its length.
+
+```c
+char name[16];
+int i = 0;
+while (text[i] != '\0') { name[i] = text[i]; i++; }   /* no check */
+```
+
+Local arrays live in the function's stack frame, **below** the saved return address. The stack grows down, but an array fills up, towards higher addresses. Copy 40 bytes into `name` and the copy runs past its end, over the saved registers, and over the **return address**. When the function returns, `ret` jumps wherever the copied bytes say. If an attacker chose those bytes, they chose where the kernel goes next. This is "smashing the stack", the best-known exploit there is.
+
+A **stack canary** (named after the canaries miners took underground to warn of bad air) catches it. With `-fstack-protector-strong`, the compiler changes every function that has a local array, or takes the address of a local:
+
+1. On entry, it copies a secret value, the canary, into the frame, **between the locals and the return address**.
+2. Before returning, it compares that copy with the secret. If they differ, it calls `__stack_chk_fail` instead of returning.
+
+```text
+  higher addresses
+  ┌───────────────────────┐
+  │ return address        │  ← what the attacker wants
+  │ saved rbp             │
+  │ canary                │  ← an overflow must cross this first
+  │ name[15] ... name[0]  │  ← the copy starts here and goes up
+  └───────────────────────┘
+  lower addresses
+```
+
+An overflow from `name` must write over the canary before it reaches the return address. Unless the attacker knows the canary, the check catches it. So the canary must be **secret**: random, chosen at boot, and never printed.
+
+<LearnMore slugs={['security', 'system-v-abi']} />
+
+## Where the canary comes from
+
+By default, clang and gcc on x86-64 read the canary from `fs:0x28`, which is where a user-space C library keeps it. A kernel has no such thing. `-mstack-protector-guard=global` tells the compiler to read a global variable called `__stack_chk_guard` instead. We provide it, and the function the check calls, `__stack_chk_fail`.
+
+The value comes from **RDRAND**, an instruction that returns a random number from a hardware generator in the CPU. CPUID leaf 1, ECX bit 30 says whether the CPU has it. It can fail for a moment (the carry flag says whether it worked), so we try a few times. Without it we fall back to the time-stamp counter, which is weak: an attacker who knows roughly when the machine booted could guess it.
+
+The canary's lowest byte is always **zero**, as in Linux and glibc. It is the first byte an overflow from below reaches, and string functions stop at a zero byte, so a string copy cannot write the canary back intact, and a string read cannot leak it.
+
+## The canary: src/canary.h and src/canary.c
+
+Create `src/canary.h`:
+
+```c title="src/canary.h"
+#pragma once
+#include <stdint.h>
+
+/* Stack canaries (step 40). The compiler (-fstack-protector-strong) puts
+   a secret value, the canary, between a function's local arrays and its
+   saved return address, and checks it before the function returns. A
+   buffer overflow that reaches the return address must write over the
+   canary first, so the check catches it and calls __stack_chk_fail. */
+
+/* Pick a random canary. Call it first thing in kmain, before any other
+   function with a canary is running, and before the other CPUs start.
+   Returns where the random value came from, to print later: it runs too
+   early to print anything itself. */
+const char *canary_init(void);
+```
+
+Create `src/canary.c`:
+
+```c title="src/canary.c"
+#include <stdbool.h>
+#include "canary.h"
+#include "print.h"
+#include "thread.h"
+
+/* The value the compiler's checks compare against. Until canary_init runs
+   it is this fixed number, which an attacker could look up. */
+uint64_t __stack_chk_guard = 0x2f8a6c1d9e3b5a70;
+
+/* Does the CPU have RDRAND? CPUID leaf 1, ECX bit 30. */
+static bool have_rdrand(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    return ecx & (1u << 30);
+}
+
+/* RDRAND asks the CPU's own random number generator. It sets the carry
+   flag when it worked; it can fail for a moment, so try a few times. */
+static bool rdrand(uint64_t *value) {
+    for (int i = 0; i < 10; i++) {
+        bool ok;
+        __asm__ volatile ("rdrand %0" : "=r"(*value), "=@ccc"(ok));
+        if (ok) return true;
+    }
+    return false;
+}
+
+static uint64_t rdtsc(void) {
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+/* No canary in here: it changes the value a check would compare with. */
+__attribute__((no_stack_protector)) const char *canary_init(void) {
+    uint64_t value;
+    const char *source = "RDRAND";
+    if (!have_rdrand() || !rdrand(&value)) {
+        /* Weak fallback: the time-stamp counter, which an attacker could
+           guess roughly. Mixed so that nearby counts differ a lot. */
+        value = rdtsc() * 0x9E3779B97F4A7C15ull;
+        source = "the time-stamp counter (weak: no RDRAND on this CPU)";
+    }
+    /* Make the lowest byte zero, as Linux and glibc do. The canary is the
+       first byte an overflow upwards reaches, and string functions stop at
+       a zero byte, so a string copy can neither write the whole canary
+       back nor print it out. */
+    __stack_chk_guard = value & ~0xFFull;
+    return source;
+}
+
+/* Called by the compiler's check when a canary has changed: a buffer
+   overflow has written over this function's stack frame, perhaps its
+   return address too. Returning is not safe, so never return. */
+__attribute__((noreturn)) void __stack_chk_fail(void) {
+    struct thread *t = thread_current();
+    kprintf_error("\n[kernel] thread %d (%s): stack smashing detected, a canary was overwritten\n",
+                  t->id, t->name);
+    if (t->id > 0 && t->mutexes_held == 0) {     /* not main or an idle thread */
+        kprintf_error("[kernel] ending the thread.\n");
+        thread_exit();
+    }
+    kprintf_error("*** KERNEL PANIC: stack smashed in a thread we cannot end ***\nSystem halted.\n");
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+```
+
+<CodeInfo>
+<What>
+- **`__stack_chk_guard`** is the value every check compares with. It starts as a fixed number, until `canary_init` replaces it.
+- **`rdrand`** uses clang's `=@ccc` output, which turns the carry flag into a `bool`.
+- **`canary_init`** has `__attribute__((no_stack_protector))`: it changes the value a check would compare with, so it must not have a check itself. It returns where the value came from, for `kmain` to print once printing works.
+- **`__stack_chk_fail`** ends the thread whose stack was smashed, unless it is `main` or an idle thread (id 0 or less) or holds a mutex: then it stops the machine. It never returns, because the return address may be the attacker's.
+</What>
+<Why>
+**Why must `canary_init` run first in `kmain`?** Every protected function that is running when the value changes has the **old** value in its frame, and its check would fail when it returns. Only `kmain` is running at that point, and `kmain` never returns. The other CPUs start much later, and every thread after that.
+</Why>
+</CodeInfo>
+
+## Compile with it: the Makefile and src/main.c
+
+In the `Makefile`, replace `-fno-stack-protector` in `CFLAGS`:
+
+```makefile title="Makefile"
+CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -g \
+          -Wall -Wextra \
+          -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+          -fno-stack-check \
+          -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone \
+          -mno-80387 -mno-mmx -mno-sse -mno-sse2
+```
+
+And add RDRAND to QEMU's CPU:
+
+```makefile title="Makefile"
+QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand -smp 4 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+The user programs keep `-fno-stack-protector`: they have no `__stack_chk_guard`.
+
+In `main.c`, add `#include "canary.h"`, and make the start of `kmain`:
+
+```c title="src/main.c (in kmain)"
+void kmain(void) {
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        halt();
+    }
+
+    const char *canary_source = canary_init();   /* a random stack canary (step 40) */
+    serial_init();
+    kprintf("Hello from my kernel!\n");
+    kprintf("Stack canary: picked at random by %s.\n", canary_source);
+    kprintf("kmain is at %p\n", (void *)kmain);
+```
+
+## Something to smash: src/cmd_system.c
+
+Add this before `cmd_protect`:
+
+```c title="src/cmd_system.c"
+/* smash NAME: a kernel thread with a classic buffer overflow (step 40).
+   It copies NAME into a 16-byte array without checking the length. A long
+   NAME runs past the array, over the canary, towards the return address. */
+static char smash_text[LINE_MAX];
+
+static void greet_thread(void *arg) {
+    const char *text = arg;
+    char name[16];
+    int i = 0;
+    while (text[i] != '\0') {          /* bug: no check that it fits in name */
+        name[i] = text[i];
+        i++;
+    }
+    name[i] = '\0';
+    kprintf("Hello, %s!\n", name);
+}                                       /* the canary check runs here */
+
+static void cmd_smash(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    size_t length = strlen(argv[1]);
+    if (length >= sizeof(smash_text)) length = sizeof(smash_text) - 1;
+    memcpy(smash_text, argv[1], length);
+    smash_text[length] = '\0';
+    kprintf("Copying %lu bytes into a 16-byte array...\n", length + 1);
+    thread_create("greet", greet_thread, smash_text);
+    thread_sleep(200);
+}
+```
+
+And its row, before `protect`:
+
+```c title="src/cmd_system.c (in the command table)"
+    { "smash",  "smash NAME",        "overflow a buffer on a kernel stack",      NEEDS_NOTHING, cmd_smash },
+```
+
+<CodeInfo>
+<What>
+- **`greet_thread`** has the classic bug: it copies the text into `name[16]` without checking the length.
+- **`cmd_smash`** copies NAME into a static buffer (the thread may run after the command returns) and runs the greeting in its own kernel thread, so only that thread dies.
+</What>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`. Near the top of the boot messages:
+
+<Checkpoint>
+```text
+Hello from my kernel!
+Stack canary: picked at random by RDRAND.
+...
+root:/home> smash Ada
+Copying 4 bytes into a 16-byte array...
+Hello, Ada!
+root:/home> smash AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+Copying 41 bytes into a 16-byte array...
+Hello, AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!
+
+[kernel] thread 2 (greet): stack smashing detected, a canary was overwritten
+[kernel] ending the thread.
+root:/home> ps
+   0  running on CPU 0     16 ticks  main
+```
+
+The long name overflowed `name`, and the function still printed it: the damage is only noticed at the end, when the check runs. Instead of returning to an address made of `A`s (`0x4141414141414141`), the thread was ended.
+</Checkpoint>
+
+<Callout type="tip" title="Try it">
+Build with `-fno-stack-protector` again and run the long `smash`. Nothing checks the frame, the function returns to the address the `A`s wrote, and the kernel panics:
+
+```text
+*** KERNEL PANIC: General protection fault (vector 13) ***
+Error code: 0x0
+RIP=0x4141414141414141  RSP=0xffffe00000009ff0  RFLAGS=0x282
+```
+
+`0x4141414141414141` is not a canonical address, so the CPU refused to jump there. With a carefully chosen string, it would have jumped anywhere the attacker liked.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **The link fails with "undefined symbol: __stack_chk_guard"**: `canary.c` is not compiled, or the variable is `static`.
+- **Accesses through `%fs` and a crash at the first protected function**: `-mstack-protector-guard=global` is missing, so the compiler reads the canary from `fs:0x28`.
+- **"stack smashing detected" in the main thread right after boot**: some protected function was running when `canary_init` changed the value. Call it first in `kmain`, and keep `no_stack_protector` on it.
+- **`Stack canary: picked at random by the time-stamp counter`**: QEMU needs `+rdrand` in `-cpu`.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux keeps a separate canary for each task, and loads it on every context switch, so leaking one thread's canary does not reveal the others. Canaries only catch overflows that run **over** them. An attacker who can write to one chosen address, or who can read the canary first, gets past them: that is why they are one layer among several.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- Without a guard page, a kernel stack overflow silently overwrites the memory below the stack.
+- An unmapped page below each stack makes the overflow fault at the exact moment it happens.
+- The fault arrives as a double fault, because the CPU cannot push a page fault frame onto the full stack. Only an IST stack lets the handler run.
+- Stacks need their own part of the address space, and freeing one needs a TLB shootdown.
+- A buffer overflow in a stack frame can overwrite the return address and take control when the function returns.
+- `-fstack-protector-strong` puts a canary between the arrays and the return address, and checks it before returning.
+- The canary must be random and secret: we take it from RDRAND, and set its lowest byte to zero.
+- The kernel provides `__stack_chk_guard` and `__stack_chk_fail`, and must set the canary before any protected function that will return is running.
+</Summary>
+
+**Next:** [Step 41: Put each program's stack somewhere new](/build/randomise-the-user-stack) adds ASLR.

@@ -1,10 +1,10 @@
 ---
-title: "Step 10: Add a kernel heap"
+title: "Step 7: Add a kernel heap"
 description: Write kmalloc and kfree, so the kernel can ask for any number of bytes instead of whole 4 KiB frames.
 type: guide
 difficulty: intermediate
 category: memory
-order: 10
+order: 7
 estimatedTime: 35
 architecture: x86-64
 prerequisites:
@@ -24,7 +24,7 @@ sources:
 <LearningObjectives title="In this step you will">
 - Understand why a kernel needs a heap on top of the frame allocator.
 - Write a simple first-fit allocator with a header in front of every block.
-- Grow the heap by mapping new pages with the code from steps 8 and 9.
+- Grow the heap by mapping new pages with the code from steps 5 and 6.
 - Merge freed blocks so memory can be used again.
 </LearningObjectives>
 
@@ -302,5 +302,5 @@ From now on, anything the kernel needs at run time, such as buffers, lists and r
 
 **Part 3 complete.** Your kernel tracks every frame of RAM, owns its page tables and can allocate memory of any size.
 
-**Next:** [Step 11: Handle hardware interrupts](/build/handle-hardware-interrupts).
+**Next:** [Step 8: Handle hardware interrupts and count time](/build/handle-interrupts-and-count-time).
 </Summary>

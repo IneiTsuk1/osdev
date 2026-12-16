@@ -2,6 +2,7 @@
 #include "idt.h"
 #include "gdt.h"
 #include "print.h"
+#include "irq.h"
 
 /* One IDT entry: where a handler is and how to call it. 16 bytes. */
 struct __attribute__((packed)) idt_entry {
@@ -24,8 +25,8 @@ struct __attribute__((packed)) idt_pointer {
 
 static struct idt_entry idt[256];
 
-/* The 32 stub addresses from interrupts.asm. */
-extern uint64_t interrupt_stubs[32];
+/* The 48 stub addresses from interrupts.asm. */
+extern uint64_t interrupt_stubs[48];
 
 /* A separate stack for double faults, in case the normal stack is broken. */
 static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
@@ -56,7 +57,7 @@ static void idt_set(int vector, uint64_t handler, uint8_t ist) {
 void idt_init(void) {
     tss_set_ist(1, (uint64_t)double_fault_stack + sizeof(double_fault_stack));
 
-    for (int vector = 0; vector < 32; vector++) {
+    for (int vector = 0; vector < 48; vector++) {
         uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
         idt_set(vector, interrupt_stubs[vector], ist);
     }
@@ -71,8 +72,14 @@ static void halt_forever(void) {
     }
 }
 
-/* Called by common_stub in interrupts.asm for every exception. */
+/* Called by common_stub in interrupts.asm for every interrupt. */
 void interrupt_dispatch(struct interrupt_frame *frame) {
+    /* Vectors 32-47 are hardware interrupts, not errors. */
+    if (frame->vector >= 32 && frame->vector < 48) {
+        irq_dispatch(frame->vector - 32);
+        return;
+    }
+
     /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */
     if (frame->vector == 3) {
         kprintf("Breakpoint at %p, continuing.\n", (void *)frame->rip);

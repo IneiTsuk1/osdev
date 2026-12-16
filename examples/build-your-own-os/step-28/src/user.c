@@ -8,6 +8,8 @@
 #include "string.h"
 #include "print.h"
 #include "lock.h"
+#include "heap.h"
+#include "syscall.h"
 
 /* In usermode.asm. */
 void enter_user_mode(uint64_t rip, uint64_t rsp);
@@ -29,15 +31,28 @@ static void user_thread_entry(void *arg) {
     enter_user_mode(entry, USER_STACK_TOP);
 }
 
-int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args) {
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args,
+                     const char *cwd, const struct program_io *io) {
+    /* The program gets its own copy of the piped input: the shell frees
+       its copy as soon as the program has started. */
+    char *input = NULL;
+    if (io->input) {
+        input = kmalloc(io->input_length + 1);
+        if (input == NULL) return -1;
+        memcpy(input, io->input, io->input_length);
+    }
     /* Every program gets an address space of its own. */
     uint64_t space = vmm_create_address_space();
-    if (space == 0) return -1;
+    if (space == 0) {
+        kfree(input);
+        return -1;
+    }
 
     uint64_t entry;
     if (!elf_load(space, elf, size, &entry) ||
         !map_user_memory(space, USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_SIZE,
                          PTE_WRITABLE | PTE_NO_EXECUTE)) {
+        kfree(input);
         vmm_free_address_space(space);
         return -1;
     }
@@ -51,9 +66,22 @@ int user_run_program(const char *name, const uint8_t *elf, size_t size, const ch
         size_t length = strlen(args);
         if (length > ARGS_MAX - 1) length = ARGS_MAX - 1;
         memcpy(t->args, args, length);          /* thread_create zeroed the rest */
+        length = strlen(cwd);
+        if (length > PATH_MAX - 1) length = PATH_MAX - 1;
+        memcpy(t->cwd, cwd, length);
+        length = strlen(io->env);
+        if (length > ENV_MAX - 1) length = ENV_MAX - 1;
+        memcpy(t->env, io->env, length);
+        t->prints_for = io->prints_for;
+        t->input = input;
+        t->input_length = io->input_length;
+        t->keyboard_input = io->keyboard && input == NULL;
+        t->exit_code = io->exit_code;
+        if (!syscall_open_standard(t)) t->state = THREAD_DEAD;   /* out of memory */
     }
     interrupts_restore(flags);
     if (t == NULL) {
+        kfree(input);
         vmm_free_address_space(space);
         return -1;
     }

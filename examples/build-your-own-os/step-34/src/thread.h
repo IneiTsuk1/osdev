@@ -15,6 +15,7 @@ enum thread_state {
     THREAD_SLEEPING,    /* waiting for a time to pass      */
     THREAD_BLOCKED,     /* waiting for an event, such as a key press */
     THREAD_DEAD,        /* finished, waiting to be cleaned up */
+    THREAD_NEW,         /* created, but not allowed to run yet (step 34) */
 };
 
 struct thread {
@@ -23,6 +24,9 @@ struct thread {
     char name[16];
     enum thread_state state;
     uint64_t cpu_ticks;         /* timer ticks spent running */
+    int cpu;                    /* the CPU it runs (or last ran) on (step 34) */
+    bool wakeup_pending;        /* unblocked before it got to block (step 34) */
+    bool kill_pending;          /* killed while running on another CPU (step 34) */
     uint64_t wake_tick;         /* when a sleeping thread wakes up */
     uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
     void (*entry)(void *);      /* the function the thread runs */
@@ -31,7 +35,7 @@ struct thread {
     struct open_file *files[MAX_FILES];   /* a user program's open files */
     char args[ARGS_MAX];        /* the text after the program's name */
     char cwd[PATH_MAX];         /* its working directory, for relative paths */
-    /* Standard input and output, for a program the shell runs (step 34). */
+    /* Standard input and output, for a program the shell runs (step 28). */
     struct thread *prints_for;  /* print as this thread (the shell); NULL: screen */
     char *input;                /* what came down a pipe, from kmalloc, or NULL */
     uint64_t input_length, input_offset;
@@ -43,8 +47,12 @@ struct thread {
 };
 
 /* Turn the code that is running now (kmain) into thread 0, "main",
-   and start the idle thread. */
+   and give this CPU (the BSP) an idle thread. */
 void threads_init(void);
+
+/* On an AP: turn the code running now into this CPU's idle thread, and
+   start taking threads to run. Never returns. */
+__attribute__((noreturn)) void threads_run_ap(void);
 
 /* The thread that is running now. */
 struct thread *thread_current(void);
@@ -52,15 +60,29 @@ struct thread *thread_current(void);
 /* Let other threads run for at least `ms` milliseconds. */
 void thread_sleep(uint64_t ms);
 
-/* Stop running until thread_unblock is called. Call with interrupts off,
-   after recording somewhere that this thread is waiting. */
+/* Stop running until thread_unblock is called, after recording somewhere
+   that this thread is waiting. If thread_unblock already came (from another
+   CPU) since then, return at once. It can also return early, so call it in
+   a loop that checks what you are waiting for. */
 void thread_block(void);
 
 /* Make a blocked thread ready to run again. Safe to call from interrupts. */
 void thread_unblock(struct thread *t);
 
-/* Start a new thread that runs entry(arg). Returns NULL if out of memory. */
-struct thread *thread_create(const char *name, void (*entry)(void *), void *arg);
+/* Start a new thread that runs entry(arg). Returns its id, or -1 if out of
+   memory. (Not a pointer: on another CPU it may finish, and be freed,
+   before we even look at it.) */
+int thread_create(const char *name, void (*entry)(void *), void *arg);
+
+/* The same, but the thread does not run until thread_resume: fill in its
+   fields first. Returns NULL if out of memory. */
+struct thread *thread_create_paused(const char *name, void (*entry)(void *), void *arg);
+
+/* Let a paused thread run. */
+void thread_resume(struct thread *t);
+
+/* Throw away a paused thread instead (the idle thread frees it). */
+void thread_discard(struct thread *t);
 
 /* Give the CPU to the next ready thread. Returns when it is our turn again. */
 void thread_yield(void);
@@ -68,9 +90,12 @@ void thread_yield(void);
 /* End the running thread. Called automatically when its function returns. */
 __attribute__((noreturn)) void thread_exit(void);
 
-/* Called by the timer on every tick: counts CPU time and decides when
-   the running thread's time slice is used up. */
+/* Called by the PIT on every tick (only on the BSP): wakes sleeping threads. */
 void scheduler_tick(uint64_t now);
+
+/* Called by each CPU's own local APIC timer: counts CPU time and decides
+   when the running thread's time slice is used up. */
+void scheduler_tick_cpu(void);
 
 /* Called at the end of every hardware interrupt: switch threads if the
    time slice is used up. */
@@ -88,3 +113,6 @@ int threads_alive(void);
 
 /* Print a line for every thread. */
 void thread_list(void);
+
+/* Copy the name of the thread running on `cpu` into `name` (16 bytes). */
+void thread_running_on(int cpu, char *name);

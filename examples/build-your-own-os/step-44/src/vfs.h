@@ -137,5 +137,5 @@ int64_t vfs_readlink(const char *path, char *buffer, size_t size);
 bool vfs_rename(const char *from, const char *to);
 
 /* How often the file system mutex was taken, and how often a thread had
-   to sleep waiting for it (step 43). */
+   to sleep waiting for it (step 36). */
 void vfs_lock_stats(uint64_t *taken, uint64_t *waited);

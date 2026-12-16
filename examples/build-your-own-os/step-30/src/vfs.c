@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "heap.h"
 #include "lock.h"
+#include "path.h"
 #include "print.h"
 #include "string.h"
 
@@ -54,41 +55,68 @@ static struct mount *mount_for(const char *path) {
     return best;
 }
 
-static bool find_unlocked(const char *path, struct vfs_node *out) {
-    char full[256];
-    size_t length = strlen(path);
-    if (length + 2 > sizeof(full)) return false;
-    /* "docs/x" means "/docs/x". */
-    if (path[0] == '/') {
-        memcpy(full, path, length + 1);
-    } else {
-        full[0] = '/';
-        memcpy(full + 1, path, length + 1);
-    }
+/* Walk `path` one name at a time from the root of its mount. When a name
+   is a symbolic link, put the link's text in its place and start again,
+   unless it is the last name and `follow_last` is false. */
+static bool find_unlocked(const char *path, struct vfs_node *out, bool follow_last) {
+    char full[PATH_MAX];
+    /* "docs/x" means "/docs/x"; this also takes out "." and "..". */
+    if (!path_resolve("/", path, full)) return false;
 
+    int hops = 0;
+restart:;
     struct mount *m = mount_for(full);
     if (m == NULL) return false;
     m->ops->root(out);
 
-    /* Follow the rest of the path one name at a time. */
     const char *p = full + (m->length == 1 ? 0 : m->length);
     while (*p != '\0') {
         while (*p == '/') p++;
         if (*p == '\0') break;
+        const char *name = p;
         size_t name_length = 0;
         while (p[name_length] != '\0' && p[name_length] != '/') name_length++;
         if (!out->is_directory) return false;       /* "hello.txt/x" makes no sense */
         struct vfs_node next;
-        if (!out->ops->lookup(out, p, name_length, &next)) return false;
-        *out = next;
+        if (!out->ops->lookup(out, name, name_length, &next)) return false;
         p += name_length;
+
+        const char *rest = p;
+        while (*rest == '/') rest++;
+        bool last = *rest == '\0';
+        if (vfs_is_link(&next) && (!last || follow_last)) {
+            if (++hops > VFS_MAX_LINK_HOPS) return false;   /* a loop */
+            /* new path = the directory we are in + the link's text + the rest.
+               path_resolve keeps an absolute target as it is, and joins a
+               relative one onto the directory. */
+            char target[PATH_MAX], joined[PATH_MAX * 2], dir[PATH_MAX];
+            if (next.size == 0 || next.size >= sizeof(target) ||
+                next.ops->read(&next, 0, target, next.size) != (int64_t)next.size) return false;
+            target[next.size] = '\0';
+            size_t dir_length = name - full;            /* "/home/" for "/home/link" */
+            memcpy(dir, full, dir_length);
+            dir[dir_length] = '\0';
+            size_t target_length = next.size, rest_length = strlen(p);
+            memcpy(joined, target, target_length);
+            memcpy(joined + target_length, p, rest_length + 1);   /* p starts with '/' or is "" */
+            if (!path_resolve(dir_length ? dir : "/", joined, full)) return false;
+            goto restart;
+        }
+        *out = next;
     }
     return true;
 }
 
 bool vfs_find(const char *path, struct vfs_node *out) {
     lock_acquire(&fs_lock);
-    bool found = find_unlocked(path, out);
+    bool found = find_unlocked(path, out, true);
+    lock_release(&fs_lock);
+    return found;
+}
+
+bool vfs_find_link(const char *path, struct vfs_node *out) {
+    lock_acquire(&fs_lock);
+    bool found = find_unlocked(path, out, false);
     lock_release(&fs_lock);
     return found;
 }
@@ -96,7 +124,7 @@ bool vfs_find(const char *path, struct vfs_node *out) {
 bool vfs_list(const char *path, vfs_visit visit, void *context) {
     lock_acquire(&fs_lock);
     struct vfs_node dir;
-    bool ok = find_unlocked(path, &dir) && dir.is_directory;
+    bool ok = find_unlocked(path, &dir, true) && dir.is_directory;
     if (ok) dir.ops->list(&dir, visit, context);
     lock_release(&fs_lock);
     return ok;
@@ -152,7 +180,7 @@ bool vfs_create(const char *path, bool directory, struct vfs_node *out) {
 
     lock_acquire(&fs_lock);
     struct vfs_node parent, existing;
-    bool ok = find_unlocked(parent_path, &parent) && parent.is_directory &&
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
               parent.ops->create != NULL &&
               !parent.ops->lookup(&parent, name, length, &existing) &&
               parent.ops->create(&parent, name, length, directory, out);
@@ -185,7 +213,7 @@ bool vfs_remove(const char *path) {
 
     lock_acquire(&fs_lock);
     struct vfs_node parent, target;
-    bool ok = find_unlocked(parent_path, &parent) && parent.is_directory &&
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
               parent.ops->remove != NULL &&
               parent.ops->lookup(&parent, name, length, &target);
     /* A mount point, such as /fat, is not a file that can be deleted. */
@@ -213,8 +241,8 @@ bool vfs_rename(const char *from, const char *to) {
     lock_acquire(&fs_lock);
     struct vfs_node source_dir, target_dir, existing;
     bool ok = mount_for(from) == mount_for(to) &&          /* one file system */
-              find_unlocked(from_parent, &source_dir) &&
-              find_unlocked(to_parent, &target_dir) && target_dir.is_directory &&
+              find_unlocked(from_parent, &source_dir, true) &&
+              find_unlocked(to_parent, &target_dir, true) && target_dir.is_directory &&
               source_dir.ops->rename != NULL &&
               source_dir.ops->lookup(&source_dir, from_name, from_length, &existing) &&
               !target_dir.ops->lookup(&target_dir, to_name, to_length, &existing) &&
@@ -222,4 +250,53 @@ bool vfs_rename(const char *from, const char *to) {
                                      &target_dir, to_name, to_length);
     lock_release(&fs_lock);
     return ok;
+}
+
+bool vfs_symlink(const char *target, const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name), target_length = strlen(target);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+    if (target_length == 0 || target_length >= PATH_MAX) return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node parent, existing, made;
+    bool ok = find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              parent.ops->symlink != NULL &&
+              !parent.ops->lookup(&parent, name, length, &existing) &&
+              parent.ops->symlink(&parent, name, length, target, &made);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+bool vfs_link(const char *existing, const char *path) {
+    char parent_path[256];
+    const char *name = split_path(path, parent_path, sizeof(parent_path));
+    if (name == NULL) return false;
+    size_t length = name_length(name);
+    if (length == 0 || length >= VFS_NAME_MAX) return false;
+
+    lock_acquire(&fs_lock);
+    struct vfs_node file, parent, taken;
+    bool ok = find_unlocked(existing, &file, true) && !file.is_directory &&
+              find_unlocked(parent_path, &parent, true) && parent.is_directory &&
+              file.ops == parent.ops &&                  /* one file system */
+              parent.ops->link != NULL &&
+              !parent.ops->lookup(&parent, name, length, &taken) &&
+              parent.ops->link(&parent, name, length, &file);
+    lock_release(&fs_lock);
+    return ok;
+}
+
+int64_t vfs_readlink(const char *path, char *buffer, size_t size) {
+    lock_acquire(&fs_lock);
+    struct vfs_node link;
+    int64_t result = -1;
+    if (find_unlocked(path, &link, false) && vfs_is_link(&link) && link.size < size) {
+        result = link.ops->read(&link, 0, buffer, link.size);
+        if (result >= 0) buffer[result] = '\0';
+    }
+    lock_release(&fs_lock);
+    return result;
 }

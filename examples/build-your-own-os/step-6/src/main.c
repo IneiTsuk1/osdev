@@ -7,6 +7,9 @@
 #include "console.h"
 #include "gdt.h"
 #include "idt.h"
+#include "memory.h"
+#include "pmm.h"
+#include "vmm.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -21,12 +24,35 @@ static volatile struct limine_framebuffer_request framebuffer_request = {
     .revision = 0,
 };
 
+/* Ask for the memory map: which physical memory is free to use. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Ask where the higher half direct map (HHDM) starts. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Ask where in physical memory Limine loaded the kernel. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_address_request kernel_address_request = {
+    .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
+    .revision = 0,
+};
+
 /* Markers so Limine can find all our requests quickly. */
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
 __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
+
+uint64_t hhdm_offset;
 
 /* ---- Helpers ------------------------------------------------------------ */
 
@@ -36,6 +62,34 @@ static void halt(void) {
     for (;;) {
         __asm__ volatile ("hlt");
     }
+}
+
+/* A readable name for each kind of memory map entry. */
+static const char *memmap_type_name(uint64_t type) {
+    switch (type) {
+    case LIMINE_MEMMAP_USABLE:                 return "Usable";
+    case LIMINE_MEMMAP_RESERVED:               return "Reserved";
+    case LIMINE_MEMMAP_ACPI_RECLAIMABLE:       return "ACPI reclaimable";
+    case LIMINE_MEMMAP_ACPI_NVS:               return "ACPI NVS";
+    case LIMINE_MEMMAP_BAD_MEMORY:             return "Bad memory";
+    case LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE: return "Bootloader reclaimable";
+    case LIMINE_MEMMAP_EXECUTABLE_AND_MODULES: return "Kernel and modules";
+    case LIMINE_MEMMAP_FRAMEBUFFER:            return "Framebuffer";
+    case LIMINE_MEMMAP_RESERVED_MAPPED:        return "Reserved (mapped)";
+    default:                                   return "Other";
+    }
+}
+
+static void show_memory_map(struct limine_memmap_response *memmap) {
+    uint64_t usable = 0;
+    kprintf("\nMemory map (%lu entries):\n", memmap->entry_count);
+    for (uint64_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *e = memmap->entries[i];
+        kprintf("  %016lx - %016lx  %8lu KiB  %s\n",
+                e->base, e->base + e->length, e->length / 1024, memmap_type_name(e->type));
+        if (e->type == LIMINE_MEMMAP_USABLE) usable += e->length;
+    }
+    kprintf("Usable RAM: %lu MiB\n\n", usable / (1024 * 1024));
 }
 
 /* ---- Entry point -------------------------------------------------------- */
@@ -62,23 +116,37 @@ void kmain(void) {
     kprintf("Text:   %lu columns x %lu rows\n", fb->width / 16, fb->height / 16);
 
     gdt_init();
-    uint16_t cs, tr;
-    __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
-    __asm__ volatile ("str %0" : "=r"(tr));
-    kprintf("GDT loaded: CS = 0x%02x, TSS = 0x%02x\n", cs, tr);
+    kprintf("GDT loaded.\n");
 
     idt_init();
     kprintf("IDT loaded.\n");
 
-    /* Test 1: a breakpoint. The handler should print a message and return. */
-    __asm__ volatile ("int3");
-    kprintf("Back in kmain after the breakpoint.\n");
+    if (memmap_request.response == NULL || hhdm_request.response == NULL) {
+        kprintf("Limine did not give us a memory map.\n");
+        halt();
+    }
+    show_memory_map(memmap_request.response);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("HHDM starts at %p\n", (void *)hhdm_offset);
 
-    /* Test 2: read from address 0, which is not mapped. This page faults. */
-    volatile uint64_t *bad = (volatile uint64_t *)0;
-    kprintf("Reading %p...\n", (void *)bad);
-    uint64_t value = *bad;
-    kprintf("This line never prints (value %lu)\n", value);
+    pmm_init(memmap_request.response);
+
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
+
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    /* Try it: map a fresh frame at an address of our choice and use it. */
+    uint64_t frame = pmm_alloc();
+    uint64_t *page = (uint64_t *)0x400000000;   /* 16 GiB: nothing was here */
+    vmm_map((uint64_t)page, frame, PTE_WRITABLE | PTE_NO_EXECUTE);
+    page[0] = 42;
+    kprintf("Mapped %p -> frame %p, wrote and read back %lu\n",
+            (void *)page, (void *)frame, page[0]);
 
     halt();
 }

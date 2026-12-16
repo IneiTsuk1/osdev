@@ -4,6 +4,7 @@
 #include "print.h"
 #include "irq.h"
 #include "thread.h"
+#include "syscall.h"
 
 /* One IDT entry: where a handler is and how to call it. 16 bytes. */
 struct __attribute__((packed)) idt_entry {
@@ -23,11 +24,13 @@ struct __attribute__((packed)) idt_pointer {
 };
 
 #define INTERRUPT_GATE 0x8E  /* present, ring 0, interrupts off in the handler */
+#define SYSCALL_GATE   0xEE  /* the same, but user mode (ring 3) may use int on it */
 
 static struct idt_entry idt[256];
 
 /* The 48 stub addresses from interrupts.asm. */
 extern uint64_t interrupt_stubs[48];
+extern char stub_128[];          /* the system call entry */
 
 /* A separate stack for double faults, in case the normal stack is broken. */
 static uint8_t double_fault_stack[16384] __attribute__((aligned(16)));
@@ -43,12 +46,12 @@ static const char *exception_names[32] = {
     "Hypervisor injection exception", "VMM communication exception", "Security exception", "Reserved",
 };
 
-static void idt_set(int vector, uint64_t handler, uint8_t ist) {
+static void idt_set(int vector, uint64_t handler, uint8_t ist, uint8_t type) {
     idt[vector] = (struct idt_entry){
         .offset_low  = handler & 0xFFFF,
         .selector    = KERNEL_CODE,
         .ist         = ist,
-        .type_attr   = INTERRUPT_GATE,
+        .type_attr   = type,
         .offset_mid  = (handler >> 16) & 0xFFFF,
         .offset_high = handler >> 32,
         .reserved    = 0,
@@ -60,8 +63,9 @@ void idt_init(void) {
 
     for (int vector = 0; vector < 48; vector++) {
         uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
-        idt_set(vector, interrupt_stubs[vector], ist);
+        idt_set(vector, interrupt_stubs[vector], ist, INTERRUPT_GATE);
     }
+    idt_set(0x80, (uint64_t)stub_128, 0, SYSCALL_GATE);   /* system calls */
 
     struct idt_pointer pointer = { sizeof(idt) - 1, (uint64_t)idt };
     __asm__ volatile ("lidt %0" : : "m"(pointer));
@@ -80,6 +84,27 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
         irq_dispatch(frame->vector - 32);
         thread_preempt();       /* time slice used up? run another thread */
         return;
+    }
+
+    /* int 0x80: a user program asking the kernel for something. */
+    if (frame->vector == 0x80) {
+        syscall_dispatch(frame);
+        return;
+    }
+
+    /* An exception in user mode is the program's fault, not the kernel's:
+       report it and end that thread, but keep the kernel running. */
+    if ((frame->cs & 3) == 3) {
+        kprintf("\n[user] thread %d: %s at %p (error code 0x%lx)\n",
+                thread_current()->id, exception_names[frame->vector],
+                (void *)frame->rip, frame->error_code);
+        if (frame->vector == 14) {
+            uint64_t cr2;
+            __asm__ volatile ("mov %%cr2, %0" : "=r"(cr2));
+            kprintf("[user] it touched %p\n", (void *)cr2);
+        }
+        kprintf("[user] ending the thread.\n");
+        thread_exit();
     }
 
     /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */

@@ -1,6 +1,7 @@
 #include "timer.h"
 #include "io.h"
 #include "irq.h"
+#include "thread.h"
 
 /* The PIT (programmable interval timer) counts down from a number you choose,
    1,193,182 times per second, and raises IRQ 0 each time it reaches zero. */
@@ -13,6 +14,7 @@ static uint32_t ticks_per_second;
 
 static void timer_tick(void) {
     ticks++;
+    scheduler_tick();
 }
 
 void timer_init(uint32_t hz) {

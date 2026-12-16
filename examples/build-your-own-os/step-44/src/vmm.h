@@ -8,6 +8,7 @@
 #define PTE_WRITABLE   (1ull << 1)   /* writes are allowed               */
 #define PTE_USER       (1ull << 2)   /* user programs may use it         */
 #define PTE_NO_CACHE   (1ull << 4)   /* for device memory                */
+#define PTE_GLOBAL     (1ull << 8)   /* in every address space: kept in the TLB across CR3 loads (step 44) */
 #define PTE_NO_EXECUTE (1ull << 63)  /* code may not run from it         */
 
 void vmm_init(struct limine_memmap_response *memmap,
@@ -40,5 +41,12 @@ void vmm_free_address_space(uint64_t space);
 void vmm_map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
 uint64_t vmm_translate_user(uint64_t space, uint64_t virt);
 
-/* Remove the mapping for one page. */
-void vmm_unmap(uint64_t virt);
+/* Remove the mapping for one page, and return the physical address it
+   pointed to. Only this CPU's TLB forgets it: other CPUs need a TLB
+   shootdown (tlb.h, step 38). */
+uint64_t vmm_unmap(uint64_t virt);
+
+/* The same in a program's address space (step 44). No TLB flush: the
+   caller flushes once for all the pages it unmapped. Returns 0 if the
+   page was not mapped. */
+uint64_t vmm_unmap_user(uint64_t space, uint64_t virt);

@@ -19,6 +19,7 @@
 #include "pci.h"
 #include "ata.h"
 #include "fat.h"
+#include "vfs.h"
 #include "thread.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
@@ -166,6 +167,10 @@ void kmain(void) {
         kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
     }
     bool have_files = have_disk && fat_init();
+    if (have_files) {
+        vfs_mount("/", &fat_ops);           /* the FAT disk holds every path */
+        kprintf("VFS: mounted the FAT32 disk at /\n");
+    }
 
     threads_init();                     /* kmain becomes thread 0 */
 

@@ -9,6 +9,11 @@
 #include "idt.h"
 #include "memory.h"
 #include "pmm.h"
+#include "vmm.h"
+#include "heap.h"
+#include "string.h"
+#include "irq.h"
+#include "timer.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -34,6 +39,13 @@ static volatile struct limine_memmap_request memmap_request = {
 __attribute__((used, section(".limine_requests")))
 static volatile struct limine_hhdm_request hhdm_request = {
     .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Ask where in physical memory Limine loaded the kernel. */
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_executable_address_request kernel_address_request = {
+    .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
     .revision = 0,
 };
 
@@ -123,17 +135,28 @@ void kmain(void) {
 
     pmm_init(memmap_request.response);
 
-    /* Try it: take three frames, give one back, and take one again. */
-    uint64_t a = pmm_alloc(), b = pmm_alloc(), c = pmm_alloc();
-    kprintf("Allocated frames %p, %p, %p\n", (void *)a, (void *)b, (void *)c);
-    pmm_free(b);
-    uint64_t d = pmm_alloc();
-    kprintf("Freed %p, then allocated %p\n", (void *)b, (void *)d);
+    if (kernel_address_request.response == NULL) {
+        kprintf("Limine did not tell us where the kernel is.\n");
+        halt();
+    }
 
-    /* A frame is real memory: write to it through the HHDM and read it back. */
-    uint64_t *test = phys_to_virt(a);
-    *test = 0x1234567890ABCDEF;
-    kprintf("Frame %p holds %lx\n", (void *)a, *test);
+    uint64_t before = pmm_free_frames();
+    vmm_init(memmap_request.response, kernel_address_request.response);
+    kprintf("Page tables used %lu frames\n", before - pmm_free_frames());
+
+    heap_init();
+
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+
+    /* Count the seconds. "\r" goes back to the start of the line, so
+       each number is drawn over the last one. */
+    for (uint64_t seconds = 1; ; seconds++) {
+        timer_sleep(1000);
+        kprintf("\rUptime: %lu seconds (%lu ticks)", seconds, timer_ticks());
+    }
 
     halt();
 }

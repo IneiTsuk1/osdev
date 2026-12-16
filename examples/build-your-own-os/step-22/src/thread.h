@@ -2,6 +2,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define MAX_FILES 8              /* open files per thread         */
+#define ARGS_MAX  64             /* bytes of arguments, with '\0'  */
+
+struct open_file;                /* defined in syscall.c          */
+
 enum thread_state {
     THREAD_READY,       /* waiting for its turn on the CPU */
     THREAD_RUNNING,     /* on the CPU right now            */
@@ -17,9 +22,12 @@ struct thread {
     enum thread_state state;
     uint64_t cpu_ticks;         /* timer ticks spent running */
     uint64_t wake_tick;         /* when a sleeping thread wakes up */
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
     void (*entry)(void *);      /* the function the thread runs */
     void *arg;
     void *stack;                /* its stack, from kmalloc */
+    struct open_file *files[MAX_FILES];   /* a user program's open files */
+    char args[ARGS_MAX];        /* the text after the program's name */
     struct thread *next;        /* all threads form a ring */
 };
 
@@ -59,6 +67,10 @@ void thread_preempt(void);
 
 /* Is the thread with this id still alive (not finished)? */
 bool thread_exists(int id);
+
+/* Stop the user program running in thread `id` (as Ctrl+C does).
+   False if there is no such user thread. */
+bool thread_kill(int id);
 
 /* How many threads have not finished yet. */
 int threads_alive(void);

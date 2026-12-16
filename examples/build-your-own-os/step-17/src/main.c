@@ -74,15 +74,6 @@ static void halt(void) {
     }
 }
 
-/* The demo threads: each prints three lines, giving the CPU away after each. */
-static void say_hello(void *arg) {
-    const char *name = arg;
-    for (int i = 1; i <= 3; i++) {
-        kprintf("Thread %s: line %d\n", name, i);
-        thread_yield();
-    }
-}
-
 /* A readable name for each kind of memory map entry. */
 static const char *memmap_type_name(uint64_t type) {
     switch (type) {
@@ -176,13 +167,7 @@ void kmain(void) {
     }
     bool have_files = have_disk && fat_init();
 
-    threads_init();
-    thread_create("A", say_hello, "A");
-    thread_create("B", say_hello, "B");
-    while (threads_alive() > 1) {       /* wait until only main is left */
-        thread_yield();
-    }
-    kprintf("Threads A and B have finished.\n");
+    threads_init();                     /* kmain becomes thread 0 */
 
     shell_run(have_disk, have_files);
 

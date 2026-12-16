@@ -1,7 +1,6 @@
 #include "irq.h"
 #include "io.h"
-#include "memory.h"
-#include "vmm.h"
+#include "lapic.h"
 #include "print.h"
 
 /* The two 8259 PICs: a "master" for IRQ 0-7 and a "slave" for IRQ 8-15,
@@ -41,26 +40,9 @@ static void pic_remap(void) {
     outb(PIC2_DATA, 0xFF);
 }
 
-static uint64_t read_msr(uint32_t msr) {
-    uint32_t low, high;
-    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
-    return ((uint64_t)high << 32) | low;
-}
-
-/* Limine switches on the CPU's local APIC and masks its LINT0 input, which is
-   where the PIC is wired on PCs. Set LINT0 to "ExtINT" so PIC interrupts get through. */
-static void lapic_pass_through_pic(void) {
-    uint64_t lapic_phys = read_msr(0x1B) & 0xFFFFF000;   /* IA32_APIC_BASE */
-    uint64_t lapic_virt = lapic_phys + hhdm_offset;
-    vmm_map(lapic_virt, lapic_phys, PTE_WRITABLE | PTE_NO_CACHE | PTE_NO_EXECUTE);
-
-    volatile uint32_t *lint0 = (volatile uint32_t *)(lapic_virt + 0x350);
-    *lint0 = 0x700;   /* delivery mode ExtINT (bits 8-10 = 111), not masked */
-}
-
 void irq_init(void) {
     pic_remap();
-    lapic_pass_through_pic();
+    lapic_init_bsp();          /* lapic.c: lets PIC interrupts through */
 }
 
 void irq_register(uint8_t irq, irq_handler handler) {

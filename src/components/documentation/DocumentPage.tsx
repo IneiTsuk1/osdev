@@ -1,7 +1,8 @@
 import { MDXProvider } from '@mdx-js/react'
 import { useEffect, useState, type ComponentType } from 'react'
-import { Link, useLocation, useParams } from 'react-router'
+import { Link, Navigate, useLocation, useParams } from 'react-router'
 import { useProgress } from '@/app/providers/ProgressProvider'
+import { movedBuildSteps } from '@/config/redirects'
 import { mdxComponents } from '@/components/mdx'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { getEntry, loadDocument } from '@/lib/content'
@@ -43,6 +44,9 @@ export function DocumentPage({ section }: { section: Section }) {
   useEffect(() => {
     if (ready && hash) document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView()
   }, [ready, hash])
+
+  const moved = section === 'build' && slug ? movedBuildSteps[slug] : undefined
+  if (!valid && moved) return <Navigate to={`/build/${moved}`} replace />
 
   if (!valid) {
     return (

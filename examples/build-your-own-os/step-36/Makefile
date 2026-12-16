@@ -46,13 +46,13 @@ myos.iso: build/kernel limine.conf
 
 # Two disks on one IDE channel:
 #   disk 0 (master): root.img, a 32 MiB ext2 image of root/ plus the programs
-#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 16
+#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 12
 DISKFLAGS := -device piix3-ide,id=piix \
              -drive id=root,file=root.img,format=raw,if=none \
              -device ide-hd,drive=root,bus=piix.0,unit=0 \
              -drive id=disk,file=disk.img,format=raw,if=none \
              -device ide-hd,drive=disk,bus=piix.0,unit=1
-QEMUFLAGS := -M q35 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+QEMUFLAGS := -M q35 -smp 4 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
 
 # ---- User programs ----------------------------------------------------------
 # Each user/NAME.c becomes a separate program, user/build/NAME.elf, linked

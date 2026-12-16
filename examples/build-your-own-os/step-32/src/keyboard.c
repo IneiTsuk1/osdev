@@ -58,6 +58,7 @@ static const char shift_map[MAP_SIZE] = {
 #define EXTENDED    0xE0   /* prefix for extra keys such as the arrows */
 
 static bool shift_held, ctrl_held, caps_lock, extended;
+static volatile bool interrupted;   /* Ctrl+C was pressed */
 
 /* The second byte of each extended key we know, and the code we give it. */
 static int extended_key(uint8_t key) {
@@ -69,6 +70,8 @@ static int extended_key(uint8_t key) {
     case 0x47: return KEY_HOME;
     case 0x4F: return KEY_END;
     case 0x53: return KEY_DELETE;
+    case 0x49: return KEY_PAGE_UP;
+    case 0x51: return KEY_PAGE_DOWN;
     default:   return 0;
     }
 }
@@ -123,7 +126,16 @@ static void keyboard_irq(void) {
     else if (caps_lock && c >= 'A' && c <= 'Z') c += 32;
     /* Ctrl + letter: the letter's control code. */
     if (ctrl_held && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = CTRL(c);
+    if (c == CTRL('c')) interrupted = true;
     if (c) key_typed(c);
+}
+
+bool keyboard_interrupted(void) {
+    uint64_t flags = interrupts_off();
+    bool was = interrupted;
+    interrupted = false;
+    interrupts_restore(flags);
+    return was;
 }
 
 void keyboard_init(void) {

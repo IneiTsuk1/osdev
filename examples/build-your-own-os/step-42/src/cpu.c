@@ -8,6 +8,8 @@
 #include "timer.h"
 #include "lapic.h"
 #include "thread.h"
+#include "smpcall.h"
+#include "protect.h"
 
 struct cpu cpus[MAX_CPUS];
 int cpu_count;
@@ -45,6 +47,7 @@ void cpu_init_bsp(void) {
     c->online = true;
     cpu_count = 1;
     cpu_set_gs(c);
+    smp_calls_ready = true;     /* GS works: smp_call_poll may look for "this CPU" */
 }
 
 #define MSR_GS_BASE        0xC0000101   /* the GS base the CPU uses now          */
@@ -67,6 +70,7 @@ void ap_main(struct cpu *c) {
     gdt_load(c);
     cpu_set_gs(c);              /* after gdt_load, which loads a 0 selector into GS */
     idt_load();
+    protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 39) */
     lapic_enable();
     lapic_timer_start();        /* its own timer, 100 times a second */
     __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);

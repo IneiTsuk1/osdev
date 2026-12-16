@@ -1,10 +1,10 @@
 ---
-title: "Step 25: Read an ext2 disk"
+title: "Step 19: Read an ext2 disk"
 description: Add a second disk formatted with ext2, the classic Linux file system, and write a driver that reads its superblock, block groups, inodes and directories.
 type: guide
 difficulty: advanced
 category: file-systems
-order: 25
+order: 19
 estimatedTime: 60
 architecture: x86-64
 prerequisites:
@@ -80,7 +80,7 @@ The first 12 pointers name data blocks directly, so small files need no extra re
 A directory is a file whose data is a list of **directory entries**: an inode number, the entry's length, the name's length, a type, and the name. Entries vary in length, and each one's `rec_len` says where the next one starts. Every directory begins with `.` (itself) and `..` (its parent).
 
 <Callout type="note" title="ext2, ext3 and ext4">
-- **ext3** (2001) is ext2 plus a **journal**: before changing the disk, it writes what it is about to do in a log, so a crash in the middle can be repaired in seconds instead of checking the whole disk. The layout is otherwise the same, so an ext2 driver can read an ext3 disk. Writing to one without updating the journal is unsafe, so this driver reads it but does not write (step 26).
+- **ext3** (2001) is ext2 plus a **journal**: before changing the disk, it writes what it is about to do in a log, so a crash in the middle can be repaired in seconds instead of checking the whole disk. The layout is otherwise the same, so an ext2 driver can read an ext3 disk. Writing to one without updating the journal is unsafe, so this driver reads it but does not write (step 20).
 - **ext4** (2008) replaces the block pointers with **extents** ("blocks 5000 to 5999 belong to this file"), uses 64-bit block numbers, and adds checksums. Those are *incompatible* features: a driver that does not understand them would read garbage. The superblock lists them, and this driver refuses a disk that uses any it does not know.
 
 That is why the `Makefile` makes the disk with `mke2fs -t ext2`.
@@ -118,7 +118,7 @@ bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer);
 bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer);
 ```
 
-And replace `ata.c`. The register-level code is the same as in step 15; `identify` is the old body of `ata_init`, run once for each drive:
+And replace `ata.c`. The register-level code is the same as in step 11; `identify` is the old body of `ata_init`, run once for each drive:
 
 ```c title="src/ata.c"
 #include "ata.h"
@@ -678,7 +678,7 @@ C structures that match the bytes on the disk exactly: the start of the superblo
 </What>
 <Why>
 - **`packed`.** These structures must have no padding between fields, or they would not line up with the bytes on the disk. The `_Static_assert`s check the sizes when you compile, so a mistake fails the build instead of reading garbage.
-- **`sectors`, not blocks.** The inode's count of space used (`i_blocks` in the specification) is in 512-byte sectors, whatever the block size. It is a famous trap; step 26 has to keep it right.
+- **`sectors`, not blocks.** The inode's count of space used (`i_blocks` in the specification) is in 512-byte sectors, whatever the block size. It is a famous trap; step 20 has to keep it right.
 - **Only the classic 128 bytes of the inode.** Newer disks make each inode bigger (256 bytes here) to store extra fields, but the first 128 bytes are always the same. That is why the driver keeps `inode_size` separately.
 - **`name[]`.** A flexible array member: the name follows the header directly, and has no `'\0'` at the end.
 </Why>
@@ -967,7 +967,7 @@ const struct vfs_ops ext2_ops = {
 };
 ```
 
-<ExampleFile path="step-25/src/ext2.c" />
+<ExampleFile path="step-19/src/ext2.c" />
 
 <CodeInfo>
 <What>
@@ -1384,7 +1384,7 @@ void shell_run(bool have_disk, bool have_files) {
 }
 ```
 
-<ExampleFile path="step-25/src/shell.c" />
+<ExampleFile path="step-19/src/shell.c" />
 
 ## The new disk: root/ and the Makefile
 
@@ -1450,7 +1450,7 @@ myos.iso: build/kernel limine.conf
 
 # Two disks on one IDE channel:
 #   disk 0 (master): root.img, a 32 MiB ext2 image of root/ plus the programs
-#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 16
+#   disk 1 (slave):  disk.img, the 64 MiB FAT32 image of disk/ from step 12
 DISKFLAGS := -device piix3-ide,id=piix \
              -drive id=root,file=root.img,format=raw,if=none \
              -device ide-hd,drive=root,bus=piix.0,unit=0 \
@@ -1512,7 +1512,7 @@ clean:
 <Why>
 - **`mke2fs -d`** copies a folder into the new file system, with no need for root access or mounting. It needs e2fsprogs 1.43 or newer.
 - **`-t ext2 -b 1024`**: plain ext2 with 1 KiB blocks. Small blocks make the indirect pointers appear in files of just 12 KiB, so the `twins` program (about 13 KiB) already uses one.
-- **`-O ^dir_index`** turns off hashed directory indexes. They are a later addition that keeps old drivers working when *reading*, but writing (step 26) would have to update them, so we leave them out.
+- **`-O ^dir_index`** turns off hashed directory indexes. They are a later addition that keeps old drivers working when *reading*, but writing (step 20) would have to update them, so we leave them out.
 </Why>
 </CodeInfo>
 
@@ -1574,5 +1574,5 @@ Started twins as thread 3
 - ext3 adds a journal to the same layout; ext4 changes the layout with extents, so the superblock's feature flags let a driver know what it can safely read.
 - The VFS let us add a whole new file system without touching the code that uses files.
 
-**Next:** [Step 26: Write files to ext2](/build/write-files-to-ext2) teaches the driver to create, grow and delete files.
+**Next:** [Step 20: Write files to ext2](/build/write-files-to-ext2) teaches the driver to create, grow and delete files.
 </Summary>

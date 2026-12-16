@@ -27,8 +27,13 @@
 
 static uint16_t io_base;        /* the 8 task-file registers         */
 static uint16_t control_base;   /* alternate status / device control */
-static char model[41];
-static uint64_t sectors;
+/* What IDENTIFY told us about each drive. */
+struct drive_info {
+    bool present;
+    char model[41];
+    uint64_t sectors;
+};
+static struct drive_info drives[2];
 
 /* Reading the alternate status register 4 times takes about 400 ns:
    the time a drive needs before its status is valid after a change. */
@@ -75,16 +80,12 @@ static bool find_controller(void) {
     return true;
 }
 
-bool ata_init(void) {
-    if (!find_controller()) return false;
-
-    outb(control_base, 0x02);                      /* nIEN: no interrupts, we will poll */
-    outb(io_base + REG_DRIVE, 0xA0);               /* select the first ("master") drive */
+/* Ask one drive to describe itself. Fills in drives[drive]. */
+static bool identify(int drive) {
+    /* Drive select: 0xA0 for the master, 0xB0 for the slave. */
+    outb(io_base + REG_DRIVE, drive == ATA_MASTER ? 0xA0 : 0xB0);
     delay_400ns();
-    if (inb(io_base + REG_STATUS) == 0xFF) {       /* nothing is driving the bus */
-        kprintf("ATA: no drive on the primary channel\n");
-        return false;
-    }
+    if (inb(io_base + REG_STATUS) == 0xFF) return false;    /* nothing on the bus */
 
     /* IDENTIFY: the drive answers with 256 words describing itself. */
     outb(io_base + REG_SECTORS, 0);
@@ -93,41 +94,50 @@ bool ata_init(void) {
     outb(io_base + REG_LBA_HIGH, 0);
     outb(io_base + REG_COMMAND, CMD_IDENTIFY);
     delay_400ns();
-    if (inb(io_base + REG_STATUS) == 0) {
-        kprintf("ATA: no drive on the primary channel\n");
-        return false;
-    }
+    if (inb(io_base + REG_STATUS) == 0) return false;       /* no such drive */
     wait_not_busy();
     if (inb(io_base + REG_LBA_MID) || inb(io_base + REG_LBA_HIGH)) {
-        kprintf("ATA: the drive is not an ATA hard disk (a CD drive?)\n");
-        return false;
+        return false;                                       /* not a hard disk (a CD drive?) */
     }
-    if (!wait_data_ready()) {
-        kprintf("ATA: IDENTIFY failed\n");
-        return false;
-    }
+    if (!wait_data_ready()) return false;
     uint16_t id[256];
     for (int i = 0; i < 256; i++) id[i] = inw(io_base + REG_DATA);
 
+    struct drive_info *d = &drives[drive];
     /* Words 27-46: the model name, two characters per word, high byte first. */
     for (int i = 0; i < 20; i++) {
-        model[i * 2]     = id[27 + i] >> 8;
-        model[i * 2 + 1] = id[27 + i] & 0xFF;
+        d->model[i * 2]     = id[27 + i] >> 8;
+        d->model[i * 2 + 1] = id[27 + i] & 0xFF;
     }
-    for (int i = 39; i >= 0 && model[i] == ' '; i--) model[i] = '\0';   /* trim spaces */
+    for (int i = 39; i >= 0 && d->model[i] == ' '; i--) d->model[i] = '\0';   /* trim spaces */
 
     /* Words 60-61: how many sectors can be reached with 28-bit addresses. */
-    sectors = id[60] | ((uint32_t)id[61] << 16);
+    d->sectors = id[60] | ((uint32_t)id[61] << 16);
+    d->present = true;
     return true;
 }
 
-const char *ata_model(void) { return model; }
-uint64_t ata_sector_count(void) { return sectors; }
+int ata_init(void) {
+    if (!find_controller()) return 0;
+    outb(control_base, 0x02);                      /* nIEN: no interrupts, we will poll */
+    int found = 0;
+    for (int drive = ATA_MASTER; drive <= ATA_SLAVE; drive++) {
+        if (identify(drive)) found++;
+    }
+    if (found == 0) kprintf("ATA: no disks on the primary channel\n");
+    return found;
+}
+
+bool ata_present(int drive) { return (drive == ATA_MASTER || drive == ATA_SLAVE) && drives[drive].present; }
+const char *ata_model(int drive) { return drives[drive].model; }
+uint64_t ata_sector_count(int drive) { return drives[drive].sectors; }
 
 /* Tell the drive which sectors the next command is about (28-bit LBA). */
-static void select_sectors(uint32_t lba, uint8_t count) {
+static void select_sectors(int drive, uint32_t lba, uint8_t count) {
     wait_not_busy();
-    outb(io_base + REG_DRIVE, 0xE0 | ((lba >> 24) & 0x0F));   /* master, LBA mode */
+    /* 0xE0: master in LBA mode; 0xF0: slave in LBA mode. */
+    uint8_t select = drive == ATA_MASTER ? 0xE0 : 0xF0;
+    outb(io_base + REG_DRIVE, select | ((lba >> 24) & 0x0F));
     delay_400ns();
     outb(io_base + REG_SECTORS, count);
     outb(io_base + REG_LBA_LOW,  lba & 0xFF);
@@ -135,10 +145,10 @@ static void select_sectors(uint32_t lba, uint8_t count) {
     outb(io_base + REG_LBA_HIGH, (lba >> 16) & 0xFF);
 }
 
-bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
-    if (count == 0 || lba + count > sectors) return false;
+bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
+    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
     uint16_t *words = buffer;
-    select_sectors(lba, count);
+    select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
     for (int s = 0; s < count; s++) {
         delay_400ns();
@@ -148,10 +158,10 @@ bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
     return true;
 }
 
-bool ata_write(uint32_t lba, uint8_t count, const void *buffer) {
-    if (count == 0 || lba + count > sectors) return false;
+bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
+    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
     const uint16_t *words = buffer;
-    select_sectors(lba, count);
+    select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
     for (int s = 0; s < count; s++) {
         delay_400ns();

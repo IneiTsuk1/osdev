@@ -1,10 +1,10 @@
 ---
-title: "Step 14: Find devices on the PCI bus"
+title: "Step 10: Find devices on the PCI bus"
 description: Scan the PCI bus to discover every device in the machine, read what each one is, and add an lspci command to your shell.
 type: guide
 difficulty: intermediate
 category: storage
-order: 14
+order: 10
 estimatedTime: 30
 architecture: x86-64
 prerequisites:
@@ -367,5 +367,5 @@ These are the parts of QEMU's `q35` machine: Intel's (`8086`) Q35 chipset, QEMU'
 - A vendor ID of `0xFFFF` means the slot is empty; bit 7 of the header type means more functions to check.
 - Drivers find their hardware by class code, not by brand.
 
-**Next:** [Step 15: Read and write the disk](/build/read-and-write-the-disk).
+**Next:** [Step 11: Read and write the disk](/build/read-and-write-the-disk).
 </Summary>

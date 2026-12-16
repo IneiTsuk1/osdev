@@ -2,18 +2,44 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "gdt.h"
+#include "lock.h"
+
+struct thread;
+
+/* A CPU's own list of threads that are ready to run (step 35). */
+struct run_queue {
+    struct lock lock;           /* guards the list, and the state of every thread whose cpu is this one */
+    struct thread *head, *tail; /* run from the head, add at the tail */
+    int length;
+};
 
 #define MAX_CPUS       16
 #define CPU_STACK_SIZE 16384
 
 /* Everything the kernel keeps for one CPU. */
 struct cpu {
-    struct cpu *self;           /* points to itself: gs:0 reads it (step 39)   */
+    struct cpu *self;           /* points to itself: gs:0 reads it (step 32)   */
     uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
     int index;                  /* 0 is the CPU that booted, the BSP           */
     uint32_t lapic_id;          /* its local APIC's ID: how hardware names it  */
     volatile bool online;       /* has it started running our code?           */
-    uint64_t interrupts;        /* interrupts handled on this CPU (step 39)    */
+    uint64_t interrupts;        /* interrupts handled on this CPU (step 32)    */
+    uint64_t timer_ticks;       /* its local APIC timer's ticks (step 33)      */
+    uint64_t ipis;              /* IPIs it has received (step 33)              */
+    /* The scheduler's per-CPU part (step 34). Only this CPU changes them;
+       current changes in schedule(), under this CPU's queue lock (step 35). */
+    struct thread *current;     /* the thread running on this CPU              */
+    struct thread *idle;        /* runs when there is nothing else to run      */
+    int slice_left;             /* ticks left in current's time slice          */
+    volatile bool need_switch;  /* switch threads at the end of this interrupt */
+    uint64_t idle_ticks;        /* ticks spent in the idle thread              */
+    struct run_queue queue;     /* its ready threads (step 35)                 */
+    uint64_t steals;            /* threads it took from busier CPUs (step 35)  */
+    /* A function another CPU asked this one to run (step 38). */
+    void (*call_fn)(void *);
+    void *call_arg;
+    volatile bool call_pending;
+    uint64_t calls;             /* how many such calls it has run              */
     uint64_t gdt[7];            /* its own GDT ...                             */
     struct tss tss;             /* ... and TSS                                  */
     uint8_t fault_stack[4096] __attribute__((aligned(16)));   /* for double faults */

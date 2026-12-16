@@ -1,10 +1,10 @@
 ---
-title: "Step 23: Give each program its own memory"
+title: "Step 17: Give each program its own memory"
 description: Turn programs into processes by giving each one its own address space, switching page tables on every thread switch, and freeing everything when a program ends.
 type: guide
 difficulty: advanced
 category: user-mode
-order: 23
+order: 17
 estimatedTime: 45
 architecture: x86-64
 prerequisites:
@@ -30,7 +30,7 @@ sources:
 
 ## Every program at 0x400000
 
-Every program you build is linked to run at `0x400000`. In step 22 that meant only one program could exist at a time: two would need the same addresses. The answer is the reason paging exists: give each program its own **address space**, its own set of page tables. Then address `0x400000` can mean one frame for one program and a different frame for another.
+Every program you build is linked to run at `0x400000`. In step 16 that meant only one program could exist at a time: two would need the same addresses. The answer is the reason paging exists: give each program its own **address space**, its own set of page tables. Then address `0x400000` can mean one frame for one program and a different frame for another.
 
 A thread plus its own address space is what operating systems call a **process**. The kernel must be reachable from every process (system calls and interrupts run kernel code without changing page tables), so each address space has two halves:
 
@@ -281,7 +281,7 @@ void vmm_init(struct limine_memmap_response *memmap,
 <What>
 - `map_in` and `translate_in` are the old `vmm_map` and `vmm_translate`, taking the top-level table as a parameter. `vmm_map`/`vmm_translate` use the kernel's; `vmm_map_user`/`vmm_translate_user` use a process's.
 - `vmm_create_address_space` allocates a PML4, leaves the lower half empty and copies the kernel's 256 upper-half entries.
-- `vmm_free_address_space` frees every table and page in the lower half (with `free_table` from step 22), then the PML4.
+- `vmm_free_address_space` frees every table and page in the lower half (with `free_table` from step 16), then the PML4.
 - `vmm_is_user_page` now walks the address space that is loaded in `CR3`.
 - `vmm_init` creates all 256 upper-half PDPTs before switching.
 </What>
@@ -333,7 +333,7 @@ Before switching stacks, `thread_yield` puts the next thread's PML4 into `CR3`. 
 
 ## Load into a new address space: src/elf.c, src/elf.h and src/user.c
 
-In step 22 the loader always filled the address space that was loaded in `CR3`. Now it must fill a *new* address space, one that is not loaded yet, so every function in the loader takes the address space as its first argument. Replace `elf.h` with this (only the `elf_load` line and its comment change):
+In step 16 the loader always filled the address space that was loaded in `CR3`. Now it must fill a *new* address space, one that is not loaded yet, so every function in the loader takes the address space as its first argument. Replace `elf.h` with this (only the `elf_load` line and its comment change):
 
 ```c title="src/elf.h"
 #pragma once
@@ -382,14 +382,14 @@ bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry)
 
 <CodeInfo>
 <What>
-The header is the same as in step 22, except that `elf_load` now takes `space`: the physical address of the PML4 to load the program into, as returned by `vmm_create_address_space`.
+The header is the same as in step 16, except that `elf_load` now takes `space`: the physical address of the PML4 to load the program into, as returned by `vmm_create_address_space`.
 </What>
 <Why>
 **The caller chooses where the program goes.** The loader no longer assumes "the address space I am running in". That lets the shell, running in the kernel's address space, build a program's address space without ever switching to it.
 </Why>
 </CodeInfo>
 
-Then replace `elf.c`. Compared with step 22 there are six changed lines: `map_segment`, `copy_to_user` and `elf_load` each gain a `uint64_t space` parameter, `vmm_translate(...)` becomes `vmm_translate_user(space, ...)`, `vmm_map(...)` becomes `vmm_map_user(space, ...)`, and `elf_load` passes `space` on to the other two:
+Then replace `elf.c`. Compared with step 16 there are six changed lines: `map_segment`, `copy_to_user` and `elf_load` each gain a `uint64_t space` parameter, `vmm_translate(...)` becomes `vmm_translate_user(space, ...)`, `vmm_map(...)` becomes `vmm_map_user(space, ...)`, and `elf_load` passes `space` on to the other two:
 
 ```c title="src/elf.c"
 #include "elf.h"
@@ -605,7 +605,7 @@ In `run`, replace the `help` line and the `run` command with these, which add `s
         else run_program(line + 6, false);
 ```
 
-<ExampleFile path="step-23/src/shell.c" />
+<ExampleFile path="step-17/src/shell.c" />
 
 <CodeInfo>
 <What>
@@ -613,7 +613,7 @@ In `run`, replace the `help` line and the `run` command with these, which add `s
 - `start FILE` starts the program and gives you the prompt back at once, printing the thread id.
 </What>
 <Why>
-- **Background programs need address spaces.** In step 22 a second program would have overwritten the first at `0x400000`. Now each has its own, so several can run at the same time.
+- **Background programs need address spaces.** In step 16 a second program would have overwritten the first at `0x400000`. Now each has its own, so several can run at the same time.
 - **Waiting by sleeping.** `run` checks every 20 ms whether the thread still exists, and sleeps in between, so the shell uses no CPU while it waits.
 </Why>
 </CodeInfo>
@@ -710,5 +710,5 @@ Same address, different values: two processes. Run `mem` before and after a few 
 
 **Part 7 complete.** Your kernel loads programs from a disk and runs them as isolated processes in user mode, with system calls to ask the kernel for help. From here, a real OS adds a `fork` and `exec` style API, a file API for programs (`open`, `read`), and a faster entry with `syscall`; the [loading programs](/learn/loading-programs) and [user mode](/learn/user-mode-and-system-calls) lessons cover them.
 
-**Next:** [Step 24: Add a virtual file system](/build/add-a-virtual-file-system) starts Part 8, where the kernel gets a second, better file system.
+**Next:** [Step 18: Add a virtual file system](/build/add-a-virtual-file-system) starts Part 8, where the kernel gets a second, better file system.
 </Summary>

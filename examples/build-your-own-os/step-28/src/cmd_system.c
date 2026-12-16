@@ -15,6 +15,9 @@
 #include "lock.h"
 #include "user.h"
 #include "line.h"
+#include "path.h"
+#include "rtc.h"
+#include "vars.h"
 
 /* Read a decimal number. False if `text` is not one. */
 static bool parse_number(const char *text, uint32_t *out) {
@@ -26,9 +29,29 @@ static bool parse_number(const char *text, uint32_t *out) {
 }
 
 static void cmd_echo(int argc, char **argv) {
-    char text[LINE_MAX];
-    shell_join(argc, argv, 1, text, sizeof(text));
-    kprintf("%s\n", text);
+    /* Word by word, so a long list such as {001..100} is not cut short. */
+    for (int i = 1; i < argc; i++) kprintf(i + 1 < argc ? "%s " : "%s", argv[i]);
+    kprintf("\n");
+}
+
+static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+static const char *const month_names[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+
+static void cmd_date(int argc, char **argv) {
+    (void)argc; (void)argv;
+    uint32_t now = rtc_now();
+    struct date_time t;
+    unix_to_date(now, &t);
+    kprintf("%s %d %s %d %02d:%02d:%02d UTC\n", day_names[day_of_week(now)], t.day,
+            month_names[t.month - 1], t.year, t.hour, t.minute, t.second);
+}
+
+static void cmd_whoami(int argc, char **argv) {
+    (void)argc; (void)argv;
+    /* There are no user accounts yet: everything runs as the all-powerful
+       user that Unix calls root. (Changing $USER does not change that.) */
+    kprintf("root\n");
 }
 
 static void cmd_uptime(int argc, char **argv) {
@@ -64,7 +87,7 @@ static void cmd_sector(int argc, char **argv) {
     }
     uint8_t data[SECTOR_SIZE];
     if (!ata_read(ATA_MASTER, lba, 1, data)) {
-        kprintf("Could not read sector %u\n", lba);
+        shell_error("Could not read sector %u\n", lba);
         return;
     }
     for (int row = 0; row < SECTOR_SIZE; row += 16) {
@@ -90,7 +113,7 @@ static void cmd_write(int argc, char **argv) {
     uint8_t data[SECTOR_SIZE] = {0};
     for (int i = 0; text[i] != '\0' && i < SECTOR_SIZE; i++) data[i] = text[i];
     if (ata_write(ATA_MASTER, lba, 1, data)) kprintf("Wrote sector %u\n", lba);
-    else kprintf("Could not write sector %u\n", lba);
+    else shell_error("Could not write sector %u\n", lba);
 }
 
 static void cmd_ps(int argc, char **argv) {
@@ -118,7 +141,7 @@ static void cmd_spawn(int argc, char **argv) {
     (void)argc; (void)argv;
     struct thread *t = thread_create("primes", count_primes, NULL);
     if (t) kprintf("Started thread %d\n", t->id);
-    else kprintf("Out of memory\n");
+    else shell_error("Out of memory\n");
 }
 
 static void cmd_sleep(int argc, char **argv) {
@@ -171,45 +194,92 @@ static void cmd_race(int argc, char **argv) {
 /* Load a program from the disk and run it in user mode. argv[1] is its
    path; the words after it are its arguments. If `wait` is true, wait
    until it ends (Ctrl+C stops it); otherwise it runs in the background. */
+/* The exported variables as "NAME=value" lines, for a new program. */
+static char env_text[ENV_MAX];
+static size_t env_used;
+
+static void add_exported(const char *name, const char *value, bool exported) {
+    size_t n = strlen(name), v = strlen(value);
+    if (!exported || env_used + n + v + 3 > sizeof(env_text)) return;
+    memcpy(env_text + env_used, name, n);
+    env_text[env_used + n] = '=';
+    memcpy(env_text + env_used + n + 1, value, v);
+    env_used += n + v + 1;
+    env_text[env_used++] = '\n';
+    env_text[env_used] = '\0';
+}
+
+static const char *environment(void) {
+    env_used = 0;
+    env_text[0] = '\0';
+    var_each(add_exported);
+    return env_text;
+}
+
 static void run_program(int argc, char **argv, bool wait) {
     if (argc < 2) {
         shell_usage(argv[0]);
         return;
     }
-    const char *path = argv[1];
+    /* A name with no '/' in it, such as "cat", means a program in /bin. */
+    char path[PATH_MAX];
+    bool has_slash = false;
+    for (const char *p = argv[1]; *p; p++) if (*p == '/') has_slash = true;
+    if (has_slash) {
+        if (!shell_path(argv[1], path)) return;
+    } else {
+        if (strlen(argv[1]) + 6 > sizeof(path)) return;
+        memcpy(path, "/bin/", 5);
+        memcpy(path + 5, argv[1], strlen(argv[1]) + 1);
+    }
     char args[ARGS_MAX];
     shell_join(argc, argv, 2, args, sizeof(args));
 
     struct vfs_node file;
     if (!vfs_find(path, &file) || file.is_directory) {
-        kprintf("No such program: %s\n", path);
+        shell_error("No such program: %s\n", path);
         return;
     }
     uint8_t *data = vfs_read_file(&file);
     if (data == NULL) {
-        kprintf("Could not read %s\n", path);
+        shell_error("Could not read %s\n", path);
         return;
     }
-    int id = user_run_program(file.name, data, file.size, args);
+    /* Where its standard input and output go. A program run with "run"
+       prints as the shell does, so pipes and "> file" catch it; one run
+       with "start" prints on the screen and reads nothing. */
+    /* If the program crashes, exit() never runs and the code stays 139:
+       Unix shells report a crash as 128 + 11, the number of SIGSEGV. */
+    int exit_code = 139;
+    struct program_io io = { NULL, NULL, 0, false, environment(), wait ? &exit_code : NULL };
+    if (wait) {
+        io.prints_for = thread_current();
+        io.keyboard = !shell_piped_input(&io.input, &io.input_length);
+    }
+    keyboard_interrupted();                      /* forget an old Ctrl+C */
+    int id = user_run_program(file.name, data, file.size, args, shell_cwd(), &io);
     kfree(data);                    /* the program has been copied into place */
     if (id < 0) {
-        kprintf("Could not start %s\n", path);
+        shell_error("Could not start %s\n", path);
         return;
     }
     if (!wait) {
         kprintf("Started %s as thread %d\n", file.name, id);
         return;
     }
-    /* Wait for it without using the CPU, but look at the keyboard every
-       20 ms: Ctrl+C stops the program. Other keys are thrown away. */
+    /* Wait for it without using the CPU, checking for Ctrl+C every 20 ms.
+       The program may be reading the keyboard itself, so the shell must
+       not take keys: keyboard_interrupted only looks at a flag. */
     while (thread_exists(id)) {
-        if (keyboard_poll() == CTRL('c')) {
-            thread_kill(id);
-            kprintf("^C\n");
+        if (keyboard_interrupted() && thread_kill(id)) {
+            kprintf_error("^C\n");
+            exit_code = 130;                     /* what Unix shells report for Ctrl+C */
+            while (keyboard_poll() >= 0) { }     /* drop the ^C from the key buffer */
             break;
         }
         thread_sleep(20);
     }
+    if (exit_code != 0) shell_exit_status(exit_code);
 }
 
 static void cmd_run(int argc, char **argv) {
@@ -226,7 +296,7 @@ static void cmd_kill(int argc, char **argv) {
         shell_usage(argv[0]);
         return;
     }
-    if (!thread_kill(id)) kprintf("kill: no user program is running as thread %u\n", id);
+    if (!thread_kill(id)) shell_error("kill: no user program is running as thread %u\n", id);
 }
 
 static void cmd_reboot(int argc, char **argv) {
@@ -238,7 +308,9 @@ static void cmd_reboot(int argc, char **argv) {
 }
 
 const struct command system_commands[] = {
-    { "echo",   "echo TEXT",         "print TEXT",                               NEEDS_NOTHING, cmd_echo },
+    { "echo",   "echo TEXT...",      "print TEXT (echo TEXT > FILE saves it)", NEEDS_NOTHING, cmd_echo },
+    { "date",   "date",              "show the date and time (from the CMOS clock)", NEEDS_NOTHING, cmd_date },
+    { "whoami", "whoami",            "show which user you are",                  NEEDS_NOTHING, cmd_whoami },
     { "uptime", "uptime",            "how long since the kernel started",        NEEDS_NOTHING, cmd_uptime },
     { "mem",    "mem",               "how much RAM is free",                     NEEDS_NOTHING, cmd_mem },
     { "lspci",  "lspci",             "list the PCI devices",                     NEEDS_NOTHING, cmd_lspci },

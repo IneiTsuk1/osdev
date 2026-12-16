@@ -132,12 +132,14 @@ void vmm_free_address_space(uint64_t space) {
     pmm_free(space);
 }
 
-void vmm_unmap(uint64_t virt) {
+uint64_t vmm_unmap(uint64_t virt) {
     uint64_t *pdpt = next_table(pml4, (virt >> 39) & 511);
     uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
     uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    uint64_t old = pt[(virt >> 12) & 511];
     pt[(virt >> 12) & 511] = 0;
     __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
+    return old & PTE_ADDRESS_MASK;
 }
 
 /* Map the kernel's pages from `start` to `end` with the given rights. */

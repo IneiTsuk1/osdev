@@ -9,7 +9,7 @@
 #define TSS_SELECTOR 0x28
 
 /* The task state segment. In 64-bit mode it only holds stack pointers.
-   Every CPU needs its own (step 38): each one switches to its own stack
+   Every CPU needs its own (step 32): each one switches to its own stack
    when an interrupt arrives in user mode. */
 struct __attribute__((packed)) tss {
     uint32_t reserved0;

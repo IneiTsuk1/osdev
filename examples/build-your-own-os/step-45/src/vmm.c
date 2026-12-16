@@ -40,6 +40,10 @@ static void map_in(uint64_t *top, uint64_t virt, uint64_t phys, uint64_t flags) 
     uint64_t *pdpt = next_table(top, (virt >> 39) & 511);
     uint64_t *pd   = next_table(pdpt, (virt >> 30) & 511);
     uint64_t *pt   = next_table(pd,   (virt >> 21) & 511);
+    /* Kernel pages (the upper half) are the same in every address space,
+       so mark them global (step 44): a CR3 load does not drop them from
+       the TLB. Only invlpg, or switching CR4.PGE off and on, does. */
+    if (virt >> 63) flags |= PTE_GLOBAL;
     if (!(flags & PTE_NO_EXECUTE) || nx_flag) {
         pt[(virt >> 12) & 511] = (phys & PTE_ADDRESS_MASK) | flags | PTE_PRESENT;
     } else {
@@ -140,6 +144,18 @@ uint64_t vmm_unmap(uint64_t virt) {
     pt[(virt >> 12) & 511] = 0;
     __asm__ volatile ("invlpg (%0)" : : "r"(virt) : "memory");
     return old & PTE_ADDRESS_MASK;
+}
+
+uint64_t vmm_unmap_user(uint64_t space, uint64_t virt) {
+    uint64_t *table = phys_to_virt(space);
+    for (int shift = 39; shift > 12; shift -= 9) {          /* walk, but never create */
+        uint64_t entry = table[(virt >> shift) & 511];
+        if (!(entry & PTE_PRESENT)) return 0;
+        table = phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+    uint64_t old = table[(virt >> 12) & 511];
+    table[(virt >> 12) & 511] = 0;
+    return (old & PTE_PRESENT) ? (old & PTE_ADDRESS_MASK) : 0;
 }
 
 /* Map the kernel's pages from `start` to `end` with the given rights. */

@@ -29,7 +29,8 @@ static void user_thread_entry(void *arg) {
     enter_user_mode(entry, USER_STACK_TOP);
 }
 
-int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args) {
+int user_run_program(const char *name, const uint8_t *elf, size_t size, const char *args,
+                     const char *cwd) {
     /* Every program gets an address space of its own. */
     uint64_t space = vmm_create_address_space();
     if (space == 0) return -1;
@@ -51,6 +52,9 @@ int user_run_program(const char *name, const uint8_t *elf, size_t size, const ch
         size_t length = strlen(args);
         if (length > ARGS_MAX - 1) length = ARGS_MAX - 1;
         memcpy(t->args, args, length);          /* thread_create zeroed the rest */
+        length = strlen(cwd);
+        if (length > PATH_MAX - 1) length = PATH_MAX - 1;
+        memcpy(t->cwd, cwd, length);
     }
     interrupts_restore(flags);
     if (t == NULL) {

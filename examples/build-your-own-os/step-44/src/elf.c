@@ -58,7 +58,7 @@ bool elf_load(uint64_t space, const uint8_t *file, size_t size, uint64_t *entry)
         /* Never trust a file: check every number before using it. */
         if (p->memsz < p->filesz || p->offset > size || size - p->offset < p->filesz ||
             p->vaddr < USER_CODE_START || p->vaddr + p->memsz < p->vaddr ||
-            p->vaddr + p->memsz > USER_STACK_TOP - USER_STACK_SIZE) {
+            p->vaddr + p->memsz > USER_STACK_LOWEST) {        /* step 41 */
             kprintf("ELF: segment %d is invalid\n", i);
             return false;
         }

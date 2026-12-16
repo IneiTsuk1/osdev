@@ -12,6 +12,11 @@
 #include "vmm.h"
 #include "heap.h"
 #include "string.h"
+#include "irq.h"
+#include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "pci.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -144,21 +149,16 @@ void kmain(void) {
 
     heap_init();
 
-    /* Try it: allocate, free, and allocate again. */
-    char *greeting = kmalloc(32);
-    memcpy(greeting, "Hello from the heap!", 21);
-    kprintf("%s (at %p)\n", greeting, (void *)greeting);
+    irq_init();
+    timer_init(100);                        /* 100 ticks per second */
+    __asm__ volatile ("sti");               /* let interrupts in */
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
 
-    void *small = kmalloc(100);
-    void *big = kmalloc(10000);          /* bigger than a page: the heap grows */
-    kprintf("small at %p, big at %p\n", small, big);
-    kfree(small);
-    void *again = kmalloc(64);           /* fits in the space small left behind */
-    kprintf("After kfree(small), kmalloc(64) returned %p\n", again);
-    kfree(again);
-    kfree(big);
-    kfree(greeting);
-    kprintf("Free memory: %lu KiB\n", pmm_free_frames() * 4);
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    shell_run();
 
     halt();
 }

@@ -12,7 +12,7 @@ void mutex_lock(struct mutex *m) {
         /* Join the back of the line of waiters, and sleep until
            mutex_unlock hands the mutex to us. The guard must be let go
            while we sleep: mutex_unlock needs it. If the wake-up comes
-           before we block, thread_block returns at once (step 41), and
+           before we block, thread_block returns at once (step 34), and
            the loop checks again. */
         m->waited++;
         me->wait_next = NULL;

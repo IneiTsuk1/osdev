@@ -13,5 +13,5 @@ struct interrupt_frame {
 /* Fill in the IDT and load it on this CPU. */
 void idt_init(void);
 
-/* Load the IDT that idt_init made, on another CPU (step 38). */
+/* Load the IDT that idt_init made, on another CPU (step 32). */
 void idt_load(void);

@@ -1,8 +1,11 @@
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "keyboard.h"
 #include "io.h"
 #include "irq.h"
+#include "thread.h"
+#include "lock.h"
 
 #define KEYBOARD_DATA 0x60
 
@@ -36,6 +39,7 @@ static bool shift_held, caps_lock, extended;
 #define BUFFER_SIZE 128
 static char buffer[BUFFER_SIZE];
 static volatile uint32_t head, tail;
+static struct thread *waiting;     /* a thread blocked in keyboard_getchar */
 
 static void buffer_put(char c) {
     uint32_t next = (head + 1) % BUFFER_SIZE;
@@ -62,7 +66,13 @@ static void keyboard_irq(void) {
     /* Caps Lock flips the case of letters only. */
     if (caps_lock && c >= 'a' && c <= 'z') c -= 32;
     else if (caps_lock && c >= 'A' && c <= 'Z') c += 32;
-    if (c) buffer_put(c);
+    if (c) {
+        buffer_put(c);
+        if (waiting) {              /* someone is waiting for a key: wake them */
+            thread_unblock(waiting);
+            waiting = NULL;
+        }
+    }
 }
 
 void keyboard_init(void) {
@@ -71,10 +81,15 @@ void keyboard_init(void) {
 }
 
 char keyboard_getchar(void) {
+    /* Interrupts off, so a key cannot arrive between checking the buffer
+       and blocking: it would wake nobody and we would wait forever. */
+    uint64_t flags = interrupts_off();
     while (head == tail) {
-        __asm__ volatile ("hlt");   /* nothing typed yet: sleep until an interrupt */
+        waiting = thread_current();
+        thread_block();             /* the keyboard interrupt will wake us */
     }
     char c = buffer[tail];
     tail = (tail + 1) % BUFFER_SIZE;
+    interrupts_restore(flags);
     return c;
 }

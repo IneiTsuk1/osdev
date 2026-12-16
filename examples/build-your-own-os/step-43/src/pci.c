@@ -114,3 +114,42 @@ bool pci_find(uint8_t class_code, uint8_t subclass, struct pci_device *out) {
     }
     return false;
 }
+
+bool pci_find_id(uint16_t vendor_id, uint16_t device_id, struct pci_device *out) {
+    for (int i = 0; i < device_count; i++) {
+        if (devices[i].vendor_id == vendor_id && devices[i].device_id == device_id) {
+            *out = devices[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+#define PCI_STATUS_HAS_CAPABILITIES (1u << 20)  /* bit 4 of the status register at 0x06 */
+#define PCI_CAPABILITIES_POINTER    0x34
+
+uint8_t pci_find_capability(const struct pci_device *d, uint8_t id) {
+    if (!(pci_read32(d->bus, d->device, d->function, 0x04) & PCI_STATUS_HAS_CAPABILITIES)) {
+        return 0;
+    }
+    /* A linked list in configuration space: each capability starts with
+       its ID byte and the offset of the next one (0 ends the list). */
+    uint8_t at = pci_read32(d->bus, d->device, d->function, PCI_CAPABILITIES_POINTER) & 0xFC;
+    for (int guard = 0; at != 0 && guard < 48; guard++) {
+        uint32_t header = pci_read32(d->bus, d->device, d->function, at);
+        if ((header & 0xFF) == id) return at;
+        at = (header >> 8) & 0xFC;
+    }
+    return 0;
+}
+
+uint64_t pci_bar_address(const struct pci_device *d, int n) {
+    uint8_t offset = 0x10 + 4 * n;
+    uint32_t bar = pci_read32(d->bus, d->device, d->function, offset);
+    if (bar & 1) return 0;                          /* an I/O port BAR */
+    uint64_t address = bar & ~0xFull;
+    if (((bar >> 1) & 3) == 2) {                    /* 64-bit: the next BAR is the top half */
+        address |= (uint64_t)pci_read32(d->bus, d->device, d->function, offset + 4) << 32;
+    }
+    return address;
+}

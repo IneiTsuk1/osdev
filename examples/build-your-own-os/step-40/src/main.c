@@ -23,6 +23,8 @@
 #include "vfs.h"
 #include "thread.h"
 #include "cpu.h"
+#include "protect.h"
+#include "canary.h"
 #include "lapic.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
@@ -113,8 +115,10 @@ void kmain(void) {
         halt();
     }
 
+    const char *canary_source = canary_init();   /* a random stack canary (step 40) */
     serial_init();
     kprintf("Hello from my kernel!\n");
+    kprintf("Stack canary: picked at random by %s.\n", canary_source);
     kprintf("kmain is at %p\n", (void *)kmain);
 
     if (framebuffer_request.response == NULL ||
@@ -135,6 +139,10 @@ void kmain(void) {
 
     idt_init();
     kprintf("IDT loaded.\n");
+
+    protect_init_cpu();                     /* SMEP and SMAP (step 39) */
+    kprintf("SMEP %s, SMAP %s.\n", smep_supported ? "on" : "not supported",
+            smap_supported ? "on" : "not supported");
 
     if (memmap_request.response == NULL || hhdm_request.response == NULL) {
         kprintf("Limine did not give us a memory map.\n");
@@ -165,7 +173,8 @@ void kmain(void) {
     keyboard_init();
     kprintf("Keyboard ready.\n");
 
-    smp_init();                             /* wake the other CPUs */
+    threads_init();                         /* kmain becomes thread 0 */
+    smp_init();                             /* wake the other CPUs: they run threads too */
 
     kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
 
@@ -187,8 +196,6 @@ void kmain(void) {
         kprintf("VFS: mounted the FAT32 disk at /fat\n");
         have_files = true;
     }
-
-    threads_init();                     /* kmain becomes thread 0 */
 
     shell_run(have_disk, have_files);
 

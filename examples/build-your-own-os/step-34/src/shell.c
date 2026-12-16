@@ -215,7 +215,8 @@ static const struct command shell_commands[] = {
 
 /* Every table of commands, searched in this order. */
 static const struct command *const tables[] = {
-    shell_commands, system_commands, file_commands, text_commands,
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+    tar_commands,
 };
 #define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
 
@@ -243,6 +244,7 @@ static void cmd_help(int argc, char **argv) {
         }
     }
     kprintf("Keys: Up/Down history, Tab completes, Ctrl+R searches, Ctrl+C cancels.\n");
+    kprintf("Page Up and Page Down scroll through earlier output, a line at a time.\n");
     kprintf("Join commands: A && B, A || B, A ; B, A | B. Quote with \"...\".\n");
     kprintf("Redirect: A > FILE, A >> FILE, A < FILE, A 2> FILE, A 2>> FILE.\n");
     kprintf("Patterns: * and ? match names, {1..10} counts. Try: man ls\n");

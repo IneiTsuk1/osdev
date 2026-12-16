@@ -5,6 +5,9 @@
 #include "irq.h"
 #include "thread.h"
 #include "syscall.h"
+#include "cpu.h"
+#include "lapic.h"
+#include "smpcall.h"
 
 /* One IDT entry: where a handler is and how to call it. 16 bytes. */
 struct __attribute__((packed)) idt_entry {
@@ -31,6 +34,7 @@ static struct idt_entry idt[256];
 /* The 48 stub addresses from interrupts.asm. */
 extern uint64_t interrupt_stubs[48];
 extern char stub_128[];          /* the system call entry */
+extern char stub_48[], stub_49[], stub_50[], stub_255[];   /* from the local APIC */
 
 static const char *exception_names[32] = {
     "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
@@ -62,6 +66,10 @@ void idt_init(void) {
         uint8_t ist = (vector == 8) ? 1 : 0;   /* double fault: use IST 1 */
         idt_set(vector, interrupt_stubs[vector], ist, INTERRUPT_GATE);
     }
+    idt_set(LAPIC_TIMER_VECTOR, (uint64_t)stub_48, 0, INTERRUPT_GATE);
+    idt_set(IPI_VECTOR, (uint64_t)stub_49, 0, INTERRUPT_GATE);
+    idt_set(CALL_VECTOR, (uint64_t)stub_50, 0, INTERRUPT_GATE);
+    idt_set(SPURIOUS_VECTOR, (uint64_t)stub_255, 0, INTERRUPT_GATE);
     idt_set(0x80, (uint64_t)stub_128, 0, SYSCALL_GATE);   /* system calls */
     idt_load();
 }
@@ -80,12 +88,32 @@ static void halt_forever(void) {
 
 /* Called by common_stub in interrupts.asm for every interrupt. */
 void interrupt_dispatch(struct interrupt_frame *frame) {
+    cpu_current()->interrupts++;    /* only this CPU writes its own counter */
     /* Vectors 32-47 are hardware interrupts, not errors. */
     if (frame->vector >= 32 && frame->vector < 48) {
         irq_dispatch(frame->vector - 32);
         thread_preempt();       /* time slice used up? run another thread */
         return;
     }
+
+    /* The local APIC's own interrupts (step 33). A spurious interrupt must
+       NOT get an EOI: the APIC did not count it as in service. */
+    if (frame->vector == LAPIC_TIMER_VECTOR) {
+        lapic_timer_tick();
+        thread_preempt();       /* this CPU's time slice used up? */
+        return;
+    }
+    if (frame->vector == IPI_VECTOR) {
+        ipi_received();
+        thread_preempt();       /* run the thread we were woken for */
+        return;
+    }
+    if (frame->vector == CALL_VECTOR) {
+        smp_call_poll();        /* run what the other CPU asked for (step 38) */
+        lapic_eoi();
+        return;
+    }
+    if (frame->vector == SPURIOUS_VECTOR) return;
 
     /* int 0x80: a user program asking the kernel for something. */
     if (frame->vector == 0x80) {

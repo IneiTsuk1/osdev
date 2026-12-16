@@ -83,6 +83,9 @@ void console_putc(char c) {
     case '\r':
         cursor_x = 0;
         return;
+    case '\b':                       /* move back one character */
+        if (cursor_x > 0) cursor_x--;
+        return;
     case '\t':
         do console_putc(' '); while (cursor_x % 4 != 0);
         return;

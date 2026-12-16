@@ -13,7 +13,11 @@
 #include "heap.h"
 #include "string.h"
 #include "irq.h"
-#include "io.h"
+#include "timer.h"
+#include "keyboard.h"
+#include "shell.h"
+#include "pci.h"
+#include "ata.h"
 
 /* ---- Requests to the bootloader ---------------------------------------- */
 
@@ -96,12 +100,6 @@ static void show_memory_map(struct limine_memmap_response *memmap) {
     kprintf("Usable RAM: %lu MiB\n\n", usable / (1024 * 1024));
 }
 
-/* Runs every time the keyboard raises IRQ 1. */
-static void key_pressed(void) {
-    uint8_t scancode = inb(0x60);   /* reading the byte also tells the keyboard we got it */
-    kprintf("IRQ 1: scancode 0x%02x\n", scancode);
-}
-
 /* ---- Entry point -------------------------------------------------------- */
 
 void kmain(void) {
@@ -153,10 +151,20 @@ void kmain(void) {
     heap_init();
 
     irq_init();
-    irq_register(1, key_pressed);           /* IRQ 1 is the keyboard */
-    while (inb(0x64) & 1) inb(0x60);        /* throw away keys pressed during boot */
+    timer_init(100);                        /* 100 ticks per second */
     __asm__ volatile ("sti");               /* let interrupts in */
-    kprintf("Interrupts on. Press some keys!\n");
+    kprintf("Timer started at 100 Hz.\n");
+    keyboard_init();
+    kprintf("Keyboard ready.\n");
+
+    kprintf("PCI: found %d devices (type lspci to list them)\n", pci_scan());
+
+    bool have_disk = ata_init();
+    if (have_disk) {
+        kprintf("Disk: %s, %lu MiB\n", ata_model(), ata_sector_count() / 2048);
+    }
+
+    shell_run(have_disk);
 
     halt();
 }

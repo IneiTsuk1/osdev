@@ -16,12 +16,18 @@ static char *load_text(const char *command, const char *name) {
     struct vfs_node file;
     if (!shell_path(name, path)) return NULL;
     if (!vfs_find(path, &file) || file.is_directory) {
-        kprintf("%s: no such file: %s\n", command, name);
+        shell_error("%s: no such file: %s\n", command, name);
         return NULL;
     }
     char *text = (char *)vfs_read_file(&file);
-    if (text == NULL) kprintf("%s: could not read %s\n", command, name);
+    if (text == NULL) shell_error("%s: could not read %s\n", command, name);
     return text;
+}
+
+/* Text from a file, or, when `name` is NULL, the command's input: what
+   came down a pipe, or lines typed until Ctrl+D. NULL if there is none. */
+static char *load_input(const char *command, const char *name) {
+    return name ? load_text(command, name) : shell_read_input();
 }
 
 /* Print one line of `text` (up to, not including, its '\n'). */
@@ -56,13 +62,10 @@ static bool parse_count(int argc, char **argv, int *i, int *count) {
 static void cmd_cat(int argc, char **argv) {
     bool numbers = argc > 1 && strcmp(argv[1], "-n") == 0;
     int first = numbers ? 2 : 1;
-    if (first == argc) {
-        shell_usage(argv[0]);
-        return;
-    }
     int line_number = 1;                         /* cat -n counts across all the files */
-    for (int i = first; i < argc; i++) {         /* cat A B prints A, then B */
-        char *text = load_text(argv[0], argv[i]);
+    /* No files: read the input instead (i == argc names "no file"). */
+    for (int i = first; i < argc || i == first; i++) {   /* cat A B prints A, then B */
+        char *text = load_input(argv[0], i < argc ? argv[i] : NULL);
         if (text == NULL) continue;
         for (const char *p = text; *p; ) {
             size_t n = line_length(p);
@@ -83,13 +86,9 @@ static void head_or_tail(int argc, char **argv, bool tail) {
         shell_usage(argv[0]);
         return;
     }
-    if (i == argc) {
-        shell_usage(argv[0]);
-        return;
-    }
     bool several = argc - i > 1;
-    for (; i < argc; i++) {
-        char *text = load_text(argv[0], argv[i]);
+    for (int first = i; i < argc || i == first; i++) {   /* no files: the input */
+        char *text = load_input(argv[0], i < argc ? argv[i] : NULL);
         if (text == NULL) continue;
         if (several) kprintf("==> %s <==\n", argv[i]);   /* which file this is */
         const char *start = text;
@@ -153,19 +152,21 @@ static void cmd_grep(int argc, char **argv) {
             else { shell_usage(argv[0]); return; }
         }
     }
-    if (argc - i < 2) {
+    if (i == argc) {
         shell_usage(argv[0]);
         return;
     }
     const char *word = argv[i++];
     bool several = argc - i > 1;
-    for (; i < argc; i++) {
-        char *text = load_text(argv[0], argv[i]);
+    bool found = false;
+    for (int first = i; i < argc || i == first; i++) {   /* no files: the input */
+        char *text = load_input(argv[0], i < argc ? argv[i] : NULL);
         if (text == NULL) continue;
         int line_number = 1;
         for (const char *p = text; *p; line_number++) {
             size_t n = line_length(p);
             if (line_contains(p, n, word, any_case)) {
+                found = true;
                 if (several) kprintf("%s:", argv[i]);
                 if (numbers) kprintf("%d:", line_number);
                 print_line(p, n);
@@ -175,16 +176,57 @@ static void cmd_grep(int argc, char **argv) {
         }
         kfree(text);
     }
+    /* Finding nothing counts as failing, so "grep x f && echo yes" works. */
+    if (!found) shell_failed();
+}
+
+/* ---- wc ------------------------------------------------------------------- */
+
+/* Count the lines, words and bytes of `text`. */
+static void count_text(const char *text, size_t *lines, size_t *words, size_t *bytes) {
+    bool in_word = false;
+    *lines = *words = *bytes = 0;
+    for (const char *p = text; *p; p++) {
+        (*bytes)++;
+        if (*p == '\n') (*lines)++;
+        bool space = *p == ' ' || *p == '\n' || *p == '\t';
+        if (!space && !in_word) (*words)++;      /* a word starts here */
+        in_word = !space;
+    }
+}
+
+static void cmd_wc(int argc, char **argv) {
+    bool only_lines = argc > 1 && strcmp(argv[1], "-l") == 0;
+    int first = only_lines ? 2 : 1;
+    size_t total_lines = 0, total_words = 0, total_bytes = 0;
+    for (int i = first; i < argc || i == first; i++) {   /* no files: the input */
+        const char *name = i < argc ? argv[i] : NULL;
+        char *text = load_input(argv[0], name);
+        if (text == NULL) continue;
+        size_t lines, words, bytes;
+        count_text(text, &lines, &words, &bytes);
+        kfree(text);
+        if (only_lines) kprintf("%7lu", lines);
+        else kprintf("%7lu %7lu %7lu", lines, words, bytes);
+        kprintf(name ? " %s\n" : "\n", name);
+        total_lines += lines;
+        total_words += words;
+        total_bytes += bytes;
+    }
+    if (argc - first > 1) {                      /* several files: add them up */
+        if (only_lines) kprintf("%7lu total\n", total_lines);
+        else kprintf("%7lu %7lu %7lu total\n", total_lines, total_words, total_bytes);
+    }
 }
 
 /* ---- less ------------------------------------------------------------------ */
 
 static void cmd_less(int argc, char **argv) {
-    if (argc != 2) {
+    if (argc > 2) {
         shell_usage(argv[0]);
         return;
     }
-    char *text = load_text(argv[0], argv[1]);
+    char *text = load_input(argv[0], argc == 2 ? argv[1] : NULL);
     if (text == NULL) return;
     size_t columns = console_columns();
     size_t page = console_rows() - 1;            /* keep the last row for the prompt */
@@ -209,10 +251,11 @@ static void cmd_less(int argc, char **argv) {
 }
 
 const struct command text_commands[] = {
-    { "cat",  "cat [-n] FILE...",    "print files (-n numbers the lines)",       NEEDS_FILES, cmd_cat },
-    { "head", "head [-n N] FILE...", "print the first N lines (10 if not given)", NEEDS_FILES, cmd_head },
-    { "tail", "tail [-n N] FILE...", "print the last N lines (10 if not given)", NEEDS_FILES, cmd_tail },
-    { "grep", "grep [-in] WORD FILE...", "print the lines that contain WORD",   NEEDS_FILES, cmd_grep },
-    { "less", "less FILE",           "show a file a screen at a time",           NEEDS_FILES, cmd_less },
+    { "cat",  "cat [-n] [FILE...]",  "print files (-n numbers the lines)",       NEEDS_FILES, cmd_cat },
+    { "head", "head [-n N] [FILE...]", "print the first N lines (10 if not given)", NEEDS_FILES, cmd_head },
+    { "tail", "tail [-n N] [FILE...]", "print the last N lines (10 if not given)", NEEDS_FILES, cmd_tail },
+    { "grep", "grep [-in] WORD [FILE...]", "print the lines that contain WORD", NEEDS_FILES, cmd_grep },
+    { "wc",   "wc [-l] [FILE...]",   "count lines, words and bytes (-l: lines only)", NEEDS_FILES, cmd_wc },
+    { "less", "less [FILE]",         "show a file a screen at a time",           NEEDS_FILES, cmd_less },
     { NULL, NULL, NULL, NEEDS_FILES, NULL },
 };

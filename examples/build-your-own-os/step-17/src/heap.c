@@ -5,6 +5,10 @@
 #include "pmm.h"
 #include "vmm.h"
 #include "print.h"
+#include "lock.h"
+
+/* Threads share the heap: only one may change the block list at a time. */
+static struct lock heap_lock;
 
 /* The heap lives at its own virtual address, far from everything else,
    and grows upwards one page at a time. */
@@ -56,7 +60,7 @@ static void split(struct block *b, size_t size) {
     }
 }
 
-void *kmalloc(size_t size) {
+static void *kmalloc_unlocked(size_t size) {
     if (size == 0) return NULL;
     size = (size + 15) & ~(size_t)15;          /* keep every block 16-byte aligned */
 
@@ -88,8 +92,16 @@ void *kmalloc(size_t size) {
     }
 }
 
+void *kmalloc(size_t size) {
+    lock_acquire(&heap_lock);
+    void *result = kmalloc_unlocked(size);
+    lock_release(&heap_lock);
+    return result;
+}
+
 void kfree(void *pointer) {
     if (pointer == NULL) return;
+    lock_acquire(&heap_lock);
     struct block *b = (struct block *)((uint8_t *)pointer - HEADER_SIZE);
     b->free = true;
 
@@ -100,4 +112,5 @@ void kfree(void *pointer) {
             x->next = x->next->next;
         }
     }
+    lock_release(&heap_lock);
 }

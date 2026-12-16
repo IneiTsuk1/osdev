@@ -3,6 +3,7 @@
 #include "gdt.h"
 #include "print.h"
 #include "irq.h"
+#include "thread.h"
 
 /* One IDT entry: where a handler is and how to call it. 16 bytes. */
 struct __attribute__((packed)) idt_entry {
@@ -77,6 +78,7 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
     /* Vectors 32-47 are hardware interrupts, not errors. */
     if (frame->vector >= 32 && frame->vector < 48) {
         irq_dispatch(frame->vector - 32);
+        thread_preempt();       /* time slice used up? run another thread */
         return;
     }
 

@@ -6,6 +6,7 @@
 #include "vmm.h"
 #include "print.h"
 #include "lock.h"
+#include "tlb.h"
 
 /* Threads share the heap: only one may change the block list at a time. */
 static struct lock heap_lock;
@@ -27,6 +28,12 @@ struct block {
 
 static struct block *first;      /* the lowest block */
 static uint64_t heap_end;        /* end of the mapped heap area */
+static uint64_t pages_returned;  /* pages given back by shrink() (step 38) */
+
+/* Step 38: when the end of the heap is free, give the pages back. */
+#define KEEP_FREE   (16 * 1024)       /* keep this much free at the end, for the next kmalloc */
+#define SHRINK_AT   (64 * 1024)       /* but only bother once 64 KiB more is free */
+#define BATCH_PAGES 64                /* unmap, shoot down and free this many at a time */
 
 /* Map one more page at the end of the heap. Returns false if out of memory. */
 static bool grow_one_page(void) {
@@ -99,6 +106,40 @@ void *kmalloc(size_t size) {
     return result;
 }
 
+/* If the last block is free and large, unmap the pages at its end and
+   give their frames back to the PMM. Other CPUs may still have those
+   pages in their TLBs: the frames are freed only after a TLB shootdown,
+   or a CPU could write through a stale entry into a frame that already
+   belongs to someone else. */
+static void shrink(void) {
+    struct block *last = first;
+    while (last->next) last = last->next;
+    if (!last->free) return;
+    uint64_t keep_end = align_up((uint64_t)last + HEADER_SIZE + KEEP_FREE);
+    if (keep_end >= heap_end || heap_end - keep_end < SHRINK_AT) return;
+
+    last->size = keep_end - (uint64_t)last - HEADER_SIZE;
+    while (heap_end > keep_end) {
+        uint64_t frames[BATCH_PAGES];
+        int n = 0;
+        uint64_t end = heap_end;
+        while (n < BATCH_PAGES && heap_end > keep_end) {
+            heap_end -= PAGE_SIZE;
+            frames[n++] = vmm_unmap(heap_end);      /* this CPU forgets it at once */
+        }
+        tlb_shootdown(heap_end, end);               /* now every CPU has */
+        for (int i = 0; i < n; i++) pmm_free(frames[i]);
+        pages_returned += n;
+    }
+}
+
+void heap_stats(uint64_t *mapped, uint64_t *returned) {
+    lock_acquire(&heap_lock);
+    *mapped = heap_end - HEAP_START;
+    *returned = pages_returned;
+    lock_release(&heap_lock);
+}
+
 void kfree(void *pointer) {
     if (pointer == NULL) return;
     lock_acquire(&heap_lock);
@@ -112,5 +153,6 @@ void kfree(void *pointer) {
             x->next = x->next->next;
         }
     }
+    shrink();
     lock_release(&heap_lock);
 }

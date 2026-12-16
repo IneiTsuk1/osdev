@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 
 enum thread_state {
     THREAD_READY,       /* waiting for its turn on the CPU */
@@ -16,6 +17,7 @@ struct thread {
     enum thread_state state;
     uint64_t cpu_ticks;         /* timer ticks spent running */
     uint64_t wake_tick;         /* when a sleeping thread wakes up */
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
     void (*entry)(void *);      /* the function the thread runs */
     void *arg;
     void *stack;                /* its stack, from kmalloc */
@@ -55,6 +57,9 @@ void scheduler_tick(uint64_t now);
 /* Called at the end of every hardware interrupt: switch threads if the
    time slice is used up. */
 void thread_preempt(void);
+
+/* Is the thread with this id still alive (not finished)? */
+bool thread_exists(int id);
 
 /* How many threads have not finished yet. */
 int threads_alive(void);

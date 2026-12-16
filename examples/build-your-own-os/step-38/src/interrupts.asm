@@ -24,6 +24,14 @@ stub_%1:
 %endmacro
 
 common_stub:
+    ; Coming from user mode? Then GS holds the program's value: swap in the
+    ; kernel's, which points at this CPU's struct cpu. The CS the CPU pushed
+    ; is 3 slots up (above the vector, the error code and RIP); its low
+    ; two bits are the privilege level we came from.
+    test qword [rsp + 24], 3
+    jz .from_kernel
+    swapgs
+.from_kernel:
     ; Save every general-purpose register: the interrupted code expects
     ; to find them unchanged when it continues.
     push rax
@@ -62,6 +70,12 @@ common_stub:
     pop rbx
     pop rax
     add rsp, 16                    ; remove the vector number and error code
+    ; Going back to user mode? Give the program its GS back. (CS is now one
+    ; slot up, above RIP.)
+    test qword [rsp + 8], 3
+    jz .to_kernel
+    swapgs
+.to_kernel:
     iretq                          ; return to the interrupted code
 
 ; Vectors 8, 10-14, 17, 21, 29 and 30 come with an error code.
@@ -104,6 +118,15 @@ STUB_NO_ERROR 31
 STUB_NO_ERROR i
 %assign i i+1
 %endrep
+
+; Vectors 48, 49, 50 and 255 come from the local APIC (lapic.h): its timer,
+; IPIs from other CPUs (49 "wake up", 50 "run a function"), and spurious
+; interrupts.
+global stub_48, stub_49, stub_50, stub_255
+STUB_NO_ERROR 48
+STUB_NO_ERROR 49
+STUB_NO_ERROR 50
+STUB_NO_ERROR 255
 
 ; Vector 128 (0x80): system calls from user programs.
 global stub_128

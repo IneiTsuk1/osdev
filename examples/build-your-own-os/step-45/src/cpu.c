@@ -7,8 +7,11 @@
 #include "idt.h"
 #include "timer.h"
 #include "lapic.h"
+#include "tlb.h"
+#include "nmi.h"
 #include "thread.h"
 #include "smpcall.h"
+#include "protect.h"
 
 struct cpu cpus[MAX_CPUS];
 int cpu_count;
@@ -69,6 +72,9 @@ void ap_main(struct cpu *c) {
     gdt_load(c);
     cpu_set_gs(c);              /* after gdt_load, which loads a 0 selector into GS */
     idt_load();
+    protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 39) */
+    tlb_init_cpu();             /* global pages and PCIDs too (step 44) */
+    fsgsbase_init_cpu(fsgsbase_on);  /* the same FSGSBASE setting as the BSP (step 45) */
     lapic_enable();
     lapic_timer_start();        /* its own timer, 100 times a second */
     __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);

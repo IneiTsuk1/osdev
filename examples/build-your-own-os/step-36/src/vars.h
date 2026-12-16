@@ -3,7 +3,7 @@
 #include <stddef.h>
 
 /* Shell variables, such as HOME=/home. A variable that is "exported" is
-   also given to the programs the shell starts (step 34). */
+   also given to the programs the shell starts (step 28). */
 
 #define VAR_NAME_MAX  32            /* longest name, with the '\0'  */
 #define VAR_VALUE_MAX 128           /* longest value, with the '\0' */

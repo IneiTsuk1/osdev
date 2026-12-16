@@ -14,12 +14,21 @@
 #include "thread.h"
 #include "lock.h"
 #include "cpu.h"
+#include "memory.h"
+#include "vmm.h"
+#include "smpcall.h"
+#include "tlb.h"
 #include "irq.h"
 #include "user.h"
 #include "line.h"
 #include "path.h"
 #include "rtc.h"
 #include "vars.h"
+#include "protect.h"
+#include "edu.h"
+#include "msix.h"
+#include "balance.h"
+#include "lapic.h"
 
 /* Read a decimal number. False if `text` is not one. */
 static bool parse_number(const char *text, uint32_t *out) {
@@ -64,7 +73,11 @@ static void cmd_uptime(int argc, char **argv) {
 
 static void cmd_mem(int argc, char **argv) {
     (void)argc; (void)argv;
+    uint64_t mapped, returned;
+    heap_stats(&mapped, &returned);
     kprintf("%lu KiB of RAM free\n", pmm_free_frames() * 4);
+    kprintf("Heap: %lu KiB mapped, %lu pages given back, %lu TLB shootdowns\n",
+            mapped / 1024, returned, tlb_shootdown_count());
 }
 
 static void cmd_lspci(int argc, char **argv) {
@@ -310,7 +323,7 @@ static void cmd_cpus(int argc, char **argv) {
     cpu_list();
 }
 
-/* The mutex demo (step 43): four threads read the same file from the
+/* The mutex demo (step 36): four threads read the same file from the
    disk over and over, so they keep wanting the file system at once. */
 #define READER_ROUNDS 100
 static void reader(void *arg) {
@@ -356,6 +369,236 @@ static void cmd_irqs(int argc, char **argv) {
     kprintf("IRQ %u now goes to CPU %u\n", irq, cpu);
 }
 
+/* msi [CPU]: raise the edu card's MSI once on every CPU in turn, or send
+   it to one CPU (step 42). */
+static void cmd_msi(int argc, char **argv) {
+    if (!edu_present()) {
+        shell_error("msi: no edu card (QEMU needs -device edu)\n");
+        return;
+    }
+    uint32_t cpu;
+    if (argc == 2 && parse_number(argv[1], &cpu)) {
+        if (!edu_route(cpu)) {
+            shell_error("msi: there is no CPU %u\n", cpu);
+            return;
+        }
+        kprintf("The MSI now goes to CPU %u\n", cpu);
+        return;
+    }
+    if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    int keep = edu_target();
+    for (int i = 0; i < cpu_count; i++) {
+        if (!cpus[i].online) continue;
+        edu_route(i);
+        int got = edu_raise();
+        if (got < 0) kprintf("  sent to CPU %d: no interrupt came\n", i);
+        else kprintf("  sent to CPU %d: handled on CPU %d\n", i, got);
+    }
+    edu_route(keep);
+    for (int i = 0; i < cpu_count; i++) {
+        kprintf("  CPU %d has handled %lu MSIs\n", i, edu_count(i));
+    }
+}
+
+/* queues [QUEUE CPU]: raise each e1000e queue's MSI-X interrupt, or send
+   one queue's interrupt to another CPU (step 42). */
+static void cmd_queues(int argc, char **argv) {
+    if (!msix_present()) {
+        shell_error("queues: no e1000e card with MSI-X\n");
+        return;
+    }
+    uint32_t queue, cpu;
+    if (argc == 3 && parse_number(argv[1], &queue) && parse_number(argv[2], &cpu)) {
+        if (!msix_route(queue, cpu)) {
+            shell_error("queues: cannot send queue %u to CPU %u\n", queue, cpu);
+            return;
+        }
+        kprintf("Queue %u (%s) now interrupts CPU %u\n", queue, msix_queue_name(queue), cpu);
+        return;
+    }
+    if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    for (int q = 0; q < MSIX_QUEUES; q++) {
+        int got = msix_raise(q);
+        kprintf("  queue %d  vector %d  sent to CPU %d  ", q, MSIX_VECTOR_FIRST + q, msix_target(q));
+        if (got < 0) kprintf("no interrupt came");
+        else kprintf("handled on CPU %d", got);
+        kprintf("  (%s, %lu so far)\n", msix_queue_name(q), msix_count(q));
+    }
+}
+
+/* irqbalance [on|off]: show the interrupt balancer, or switch it (step 43). */
+static void cmd_irqbalance(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        balance_set(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    balance_show();
+}
+
+/* The heap demo (step 38): a big allocation makes the heap grow; freeing
+   it makes the heap shrink, which needs a TLB shootdown. */
+static void cmd_heapdemo(int argc, char **argv) {
+    (void)argc; (void)argv;
+    char *big = kmalloc(2 * 1024 * 1024);
+    if (big == NULL) {
+        shell_error("heapdemo: out of memory\n");
+        return;
+    }
+    memset(big, 1, 2 * 1024 * 1024);
+    cmd_mem(0, NULL);
+    kfree(big);
+    kprintf("Freed 2 MiB.\n");
+    cmd_mem(0, NULL);
+}
+
+/* The TLB demo (step 38): show a stale TLB entry on another CPU. */
+#define DEMO_ADDRESS 0xffffd00000000000ull   /* an unused kernel address */
+static void read_demo_byte(void *arg) {
+    *(char *)arg = *(volatile char *)DEMO_ADDRESS;
+}
+
+static void cmd_tlbdemo(int argc, char **argv) {
+    (void)argc; (void)argv;
+    int other = -1;
+    uint64_t flags = interrupts_off();
+    for (int i = 0; i < cpu_count; i++) {
+        if (cpus[i].online && &cpus[i] != cpu_current()) { other = i; break; }
+    }
+    int me = cpu_current()->index;
+    interrupts_restore(flags);
+    if (other < 0) {
+        shell_error("tlbdemo: needs a second CPU\n");
+        return;
+    }
+    uint64_t a = pmm_alloc(), b = pmm_alloc();
+    memset(phys_to_virt(a), 'A', PAGE_SIZE);
+    memset(phys_to_virt(b), 'B', PAGE_SIZE);
+    char seen;
+
+    vmm_map(DEMO_ADDRESS, a, PTE_WRITABLE | PTE_NO_EXECUTE);
+    smp_call(other, read_demo_byte, &seen);
+    kprintf("1. The address points at page A. CPU %d reads: %c\n", other, seen);
+
+    vmm_map(DEMO_ADDRESS, b, PTE_WRITABLE | PTE_NO_EXECUTE);   /* invlpg on this CPU only */
+    smp_call(me, read_demo_byte, &seen);
+    kprintf("2. Now it points at page B. CPU %d reads: %c\n", me, seen);
+    smp_call(other, read_demo_byte, &seen);
+    kprintf("   but CPU %d still reads: %c%s\n", other, seen,
+            seen == 'A' ? "  (a stale TLB entry!)" : "");
+
+    tlb_shootdown(DEMO_ADDRESS, DEMO_ADDRESS + PAGE_SIZE);
+    smp_call(other, read_demo_byte, &seen);
+    kprintf("3. After a TLB shootdown, CPU %d reads: %c\n", other, seen);
+
+    vmm_unmap(DEMO_ADDRESS);
+    tlb_shootdown(DEMO_ADDRESS, DEMO_ADDRESS + PAGE_SIZE);
+    pmm_free(a);
+    pmm_free(b);
+}
+
+/* overflow: a kernel thread that calls itself until its stack runs out
+   (step 40). Each call keeps 1 KiB of local data, so a 16 KiB stack lasts
+   about 15 calls. No printing inside: the thread must not die while it
+   holds the console lock. */
+static volatile int deepest;
+
+static int recurse(int depth) {
+    char data[1024];
+    data[0] = (char)depth;
+    /* Tell the compiler the array's address is used: it must keep all of it. */
+    __asm__ volatile ("" : : "r"(data) : "memory");
+    deepest = depth;
+    if (depth == 1000000) return 0;         /* never reached: the stack runs out first */
+    return recurse(depth + 1) + data[0];    /* work after the call: no tail call */
+}
+
+static void overflow_thread(void *arg) {
+    (void)arg;
+    recurse(1);
+}
+
+static void cmd_overflow(int argc, char **argv) {
+    (void)argc; (void)argv;
+    deepest = 0;
+    int id = thread_create("overflow", overflow_thread, NULL);
+    if (id < 0) return;
+    kprintf("Started thread %d, which calls itself forever...\n", id);
+    thread_sleep(500);
+    kprintf("It got %d calls deep before its stack ran out.\n", deepest);
+}
+
+/* smash NAME: a kernel thread with a classic buffer overflow (step 40).
+   It copies NAME into a 16-byte array without checking the length. A long
+   NAME runs past the array, over the canary, towards the return address. */
+static char smash_text[LINE_MAX];
+
+static void greet_thread(void *arg) {
+    const char *text = arg;
+    char name[16];
+    int i = 0;
+    while (text[i] != '\0') {          /* bug: no check that it fits in name */
+        name[i] = text[i];
+        i++;
+    }
+    name[i] = '\0';
+    kprintf("Hello, %s!\n", name);
+}                                       /* the canary check runs here */
+
+static void cmd_smash(int argc, char **argv) {
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    size_t length = strlen(argv[1]);
+    if (length >= sizeof(smash_text)) length = sizeof(smash_text) - 1;
+    memcpy(smash_text, argv[1], length);
+    smash_text[length] = '\0';
+    kprintf("Copying %lu bytes into a 16-byte array...\n", length + 1);
+    thread_create("greet", greet_thread, smash_text);
+    thread_sleep(200);
+}
+
+/* aslr [on|off]: show or switch stack randomisation (step 41). */
+static void cmd_aslr(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        user_set_aslr(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    kprintf("ASLR: %s\n", user_aslr() ? "on, each program gets its stack at a random place"
+                                       : "off, every program gets the same stack");
+}
+
+/* protect [on|off]: show SMEP and SMAP, or switch them on every CPU (step 39). */
+static void cmd_protect(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0)) {
+        protect_set(strcmp(argv[1], "on") == 0);
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    protect_status();
+}
+
+/* tlb: what the TLB code has done (step 44). */
+static void cmd_tlb(int argc, char **argv) {
+    if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    tlb_stats();
+    kprintf("Kernel TLB shootdowns (step 38): %lu\n", tlb_shootdown_count());
+}
+
 static void cmd_reboot(int argc, char **argv) {
     (void)argc; (void)argv;
     /* Ask the keyboard controller to pulse the CPU's reset line. */
@@ -385,6 +628,16 @@ const struct command system_commands[] = {
     { "readers", "readers",          "four threads read a file at once",         NEEDS_FILES,   cmd_readers },
     { "locks",  "locks",             "how busy the file system mutex is",        NEEDS_NOTHING, cmd_locks },
     { "irqs",   "irqs [IRQ CPU]",    "show IRQs, or send IRQ to another CPU",    NEEDS_NOTHING, cmd_irqs },
+    { "heapdemo", "heapdemo",        "grow and shrink the heap",                 NEEDS_NOTHING, cmd_heapdemo },
+    { "tlbdemo", "tlbdemo",          "show a stale TLB entry on another CPU",    NEEDS_NOTHING, cmd_tlbdemo },
+    { "overflow", "overflow",        "overflow a kernel thread's stack",         NEEDS_NOTHING, cmd_overflow },
+    { "smash",  "smash NAME",        "overflow a buffer on a kernel stack",      NEEDS_NOTHING, cmd_smash },
+    { "aslr",   "aslr [on|off]",     "show or switch stack randomisation",       NEEDS_NOTHING, cmd_aslr },
+    { "msi",    "msi [CPU]",         "raise the edu card's MSI on each CPU",     NEEDS_NOTHING, cmd_msi },
+    { "queues", "queues [QUEUE CPU]", "raise the network card's MSI-X interrupts", NEEDS_NOTHING, cmd_queues },
+    { "irqbalance", "irqbalance [on|off]", "spread interrupts over the CPUs",    NEEDS_NOTHING, cmd_irqbalance },
+    { "tlb",    "tlb",               "show PCID and TLB flush counts",           NEEDS_NOTHING, cmd_tlb },
+    { "protect", "protect [on|off]", "show or switch SMEP and SMAP",             NEEDS_NOTHING, cmd_protect },
     { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };

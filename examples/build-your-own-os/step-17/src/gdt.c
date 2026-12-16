@@ -68,3 +68,7 @@ void gdt_init(void) {
 void tss_set_ist(int index, uint64_t stack_top) {
     tss.ist[index - 1] = stack_top;
 }
+
+void tss_set_rsp0(uint64_t stack_top) {
+    tss.rsp[0] = stack_top;
+}

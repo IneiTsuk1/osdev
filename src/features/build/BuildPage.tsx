@@ -80,7 +80,7 @@ export default function BuildPage() {
 
       <h2 className="mt-14 text-2xl font-semibold tracking-tight">Advanced</h2>
       <p className="mt-2 max-w-2xl text-muted">
-        Harder topics that change how the kernel works inside. They build on the code from step 37, so do the extra features first.
+        Harder topics that change how the kernel works inside. They build on the code from step 31, so do the extra features first.
       </p>
       <ol className="mt-6 space-y-6">
         {buildParts.filter((p) => buildPartGroup(p) === 'advanced').map((part) => (

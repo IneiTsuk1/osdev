@@ -37,12 +37,27 @@ static bool have_piped_input;       /* is there a pipe into this command?   */
 static const char *piped_data;      /* what came down it (may be NULL)      */
 static size_t piped_length;
 
+static int command_status;          /* the running command's exit code */
+
 void shell_failed(void) {
     command_failed = true;
+    if (command_status == 0) command_status = 1;
+}
+
+void shell_exit_status(int code) {
+    command_status = code;
+    command_failed = code != 0;
+}
+
+bool shell_piped_input(const char **data, size_t *length) {
+    if (!have_piped_input) return false;
+    *data = piped_data ? piped_data : "";
+    *length = piped_length;
+    return true;
 }
 
 void shell_error(const char *format, ...) {
-    command_failed = true;
+    shell_failed();
     va_list args;
     va_start(args, format);
     kvprintf_error(format, args);
@@ -200,7 +215,8 @@ static const struct command shell_commands[] = {
 
 /* Every table of commands, searched in this order. */
 static const struct command *const tables[] = {
-    shell_commands, system_commands, file_commands, text_commands,
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+    tar_commands,
 };
 #define TABLE_COUNT (sizeof(tables) / sizeof(tables[0]))
 
@@ -344,7 +360,8 @@ struct sink {
     size_t size, used;
 };
 
-/* The result of the last command: 0 if it worked, 1 if it failed, as $?. */
+/* The result of the last command, as $?: 0 if it worked, otherwise the
+   program's exit code, or 1. */
 static int last_status;
 
 /* Add one character to the word being built. */
@@ -373,7 +390,13 @@ static bool add_variable(struct sink *s, const char **p) {
     const char *after = *p + 1;
     if (*after == '?') {
         *p = after + 1;
-        return add_char(s, '0' + last_status);
+        char digits[12];
+        int count = 0;
+        unsigned value = last_status < 0 ? -last_status : last_status;
+        do digits[count++] = '0' + value % 10; while ((value /= 10) > 0);
+        if (last_status < 0 && !add_char(s, '-')) return false;
+        while (count > 0) if (!add_char(s, digits[--count])) return false;
+        return true;
     }
     const char *name = after;
     size_t length = 0;
@@ -772,6 +795,7 @@ static bool run_stage(struct token *tokens, int count, const struct captured *in
     piped_data = input ? input->data : NULL;
     piped_length = input ? input->length : 0;
     command_failed = false;
+    command_status = 0;
 
     bool ok = run_words(&w);
 
@@ -827,7 +851,8 @@ static void run_line(const char *line) {
                    (before == TOKEN_OR && !worked);
         if (run) {
             worked = run_pipeline(tokens + start, end - start);
-            last_status = worked ? 0 : 1;           /* for $? */
+            /* For $?: 0, or the failed command's code (at least 1). */
+            last_status = worked ? 0 : command_status ? command_status : 1;
         }
         if (end == count) break;
         before = tokens[end].kind;

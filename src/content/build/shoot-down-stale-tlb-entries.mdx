@@ -1,10 +1,10 @@
 ---
-title: "Step 45: Shoot down stale TLB entries"
+title: "Step 38: Shoot down stale TLB entries"
 description: "Let one CPU ask the others to run a function, and use it to make every CPU forget a mapping that was removed. Then let the heap give memory back, and watch a stale TLB entry on a real second CPU."
 type: guide
 difficulty: advanced
 category: smp
-order: 45
+order: 38
 estimatedTime: 75
 architecture: x86-64
 prerequisites:
@@ -74,7 +74,7 @@ A shootdown is one case of a general tool: run a function on other CPUs. Linux c
 
 ## The deadlock, and its fix
 
-A CPU that holds a spinlock has interrupts off (step 19). Suppose CPU 1 is spinning, waiting for the heap lock, with interrupts off, and CPU 0 holds the heap lock and sends CPU 1 a shootdown. The IPI cannot get in while CPU 1's interrupts are off. CPU 0 waits for CPU 1 to answer, and CPU 1 waits for CPU 0 to release the lock. Both wait forever.
+A CPU that holds a spinlock has interrupts off (step 14). Suppose CPU 1 is spinning, waiting for the heap lock, with interrupts off, and CPU 0 holds the heap lock and sends CPU 1 a shootdown. The IPI cannot get in while CPU 1's interrupts are off. CPU 0 waits for CPU 1 to answer, and CPU 1 waits for CPU 0 to release the lock. Both wait forever.
 
 The fix: a CPU spinning for a lock also checks its mailbox. `spin_lock` calls `smp_call_poll()` on every turn of its loop, so a pending call is answered even with interrupts off. Linux avoids the problem with a rule instead: a CPU must not wait for a cross-CPU call while its own interrupts are off. Our heap shoots down pages while holding `heap_lock`, so we need the polling.
 
@@ -86,7 +86,7 @@ Create `src/smpcall.h`:
 #pragma once
 #include <stdbool.h>
 
-/* Run a function on other CPUs, and wait for it to finish (step 45).
+/* Run a function on other CPUs, and wait for it to finish (step 38).
    Linux calls this smp_call_function. It is built on an IPI: the other
    CPU runs `fn` in its interrupt handler, so `fn` must be short and must
    not sleep. */
@@ -179,7 +179,7 @@ void smp_call_others(void (*fn)(void *), void *arg) {
 In `struct cpu`, after `steals`, add:
 
 ```c title="src/cpu.h (in struct cpu)"
-    /* A function another CPU asked this one to run (step 45). */
+    /* A function another CPU asked this one to run (step 38). */
     void (*call_fn)(void *);
     void *call_arg;
     volatile bool call_pending;
@@ -221,7 +221,7 @@ struct lock {
     uint64_t flags;             /* the interrupt flag from before acquiring */
 };
 
-/* In smpcall.c (step 45). */
+/* In smpcall.c (step 38). */
 void smp_call_poll(void);
 
 /* Just the waiting part, for code that switches interrupts off itself. */
@@ -232,7 +232,7 @@ static inline void spin_lock(struct lock *lock) {
         __asm__ volatile ("pause");   /* tell the CPU we are spinning */
         /* Interrupts are off while we spin, so an IPI cannot reach us.
            If the lock's holder is waiting for us to answer one (a TLB
-           shootdown, step 45), we must answer here, or both CPUs wait
+           shootdown, step 38), we must answer here, or both CPUs wait
            for each other forever. */
         smp_call_poll();
     }
@@ -267,7 +267,7 @@ static inline void lock_release(struct lock *lock) {
 In `lapic.h`, after `IPI_VECTOR`:
 
 ```c title="src/lapic.h"
-#define CALL_VECTOR        50     /* "run this function for me" (step 45)    */
+#define CALL_VECTOR        50     /* "run this function for me" (step 38)    */
 ```
 
 In `interrupts.asm`, the local APIC stubs become:
@@ -297,7 +297,7 @@ And in `interrupt_dispatch`, after the `IPI_VECTOR` case:
 
 ```c title="src/idt.c (in interrupt_dispatch)"
     if (frame->vector == CALL_VECTOR) {
-        smp_call_poll();        /* run what the other CPU asked for (step 45) */
+        smp_call_poll();        /* run what the other CPU asked for (step 38) */
         lapic_eoi();
         return;
     }
@@ -312,7 +312,7 @@ Create `src/tlb.h`:
 #include <stdint.h>
 
 /* After changing or removing kernel mappings for [start, end), make every
-   CPU forget them: flush this CPU's TLB, then ask the others (step 45). */
+   CPU forget them: flush this CPU's TLB, then ask the others (step 38). */
 void tlb_shootdown(uint64_t start, uint64_t end);
 
 /* How many shootdowns have been sent. */
@@ -376,7 +376,7 @@ uint64_t tlb_shootdown_count(void) {
 ```c title="src/vmm.h"
 /* Remove the mapping for one page, and return the physical address it
    pointed to. Only this CPU's TLB forgets it: other CPUs need a TLB
-   shootdown (tlb.h, step 45). */
+   shootdown (tlb.h, step 38). */
 uint64_t vmm_unmap(uint64_t virt);
 ```
 
@@ -429,9 +429,9 @@ struct block {
 
 static struct block *first;      /* the lowest block */
 static uint64_t heap_end;        /* end of the mapped heap area */
-static uint64_t pages_returned;  /* pages given back by shrink() (step 45) */
+static uint64_t pages_returned;  /* pages given back by shrink() (step 38) */
 
-/* Step 45: when the end of the heap is free, give the pages back. */
+/* Step 38: when the end of the heap is free, give the pages back. */
 #define KEEP_FREE   (16 * 1024)       /* keep this much free at the end, for the next kmalloc */
 #define SHRINK_AT   (64 * 1024)       /* but only bother once 64 KiB more is free */
 #define BATCH_PAGES 64                /* unmap, shoot down and free this many at a time */
@@ -559,7 +559,7 @@ void kfree(void *pointer) {
 }
 ```
 
-<ExampleFile path="step-45/src/heap.c" />
+<ExampleFile path="step-38/src/heap.c" />
 
 <CodeInfo>
 <What>
@@ -576,7 +576,7 @@ In `heap.h`, add `#include <stdint.h>`, and at the end:
 
 ```c title="src/heap.h"
 /* How many bytes the heap has mapped now, and how many pages it has
-   given back to the PMM (step 45). */
+   given back to the PMM (step 38). */
 void heap_stats(uint64_t *mapped, uint64_t *returned);
 ```
 
@@ -607,7 +607,7 @@ static void cmd_mem(int argc, char **argv) {
 Add these two commands before `cmd_reboot`:
 
 ```c title="src/cmd_system.c"
-/* The heap demo (step 45): a big allocation makes the heap grow; freeing
+/* The heap demo (step 38): a big allocation makes the heap grow; freeing
    it makes the heap shrink, which needs a TLB shootdown. */
 static void cmd_heapdemo(int argc, char **argv) {
     (void)argc; (void)argv;
@@ -623,7 +623,7 @@ static void cmd_heapdemo(int argc, char **argv) {
     cmd_mem(0, NULL);
 }
 
-/* The TLB demo (step 45): show a stale TLB entry on another CPU. */
+/* The TLB demo (step 38): show a stale TLB entry on another CPU. */
 #define DEMO_ADDRESS 0xffffd00000000000ull   /* an unused kernel address */
 static void read_demo_byte(void *arg) {
     *(char *)arg = *(volatile char *)DEMO_ADDRESS;
@@ -720,7 +720,7 @@ Change `-smp 4` to `-smp 1` in the `Makefile`: `tlbdemo` says it needs a second 
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux batches shootdowns, skips CPUs that cannot hold the entry (a CPU that has never run a process cannot cache its user pages), and uses **PCIDs** to keep several address spaces in the TLB at once. Newer CPUs can even broadcast an invalidation without an IPI (AMD's `INVLPGB`). [Step 53](/build/keep-the-tlb-warm-with-pcids) adds global pages, PCIDs, and batched, lazy flushes that skip CPUs.
+Linux batches shootdowns, skips CPUs that cannot hold the entry (a CPU that has never run a process cannot cache its user pages), and uses **PCIDs** to keep several address spaces in the TLB at once. Newer CPUs can even broadcast an invalidation without an IPI (AMD's `INVLPGB`). [Step 44](/build/keep-the-tlb-warm-with-pcids) adds global pages, PCIDs, and batched, lazy flushes that skip CPUs.
 </Callout>
 
 ## What have we learned?
@@ -734,4 +734,4 @@ Linux batches shootdowns, skips CPUs that cannot hold the entry (a CPU that has 
 
 This is the end of Advanced 1. Your kernel now schedules, locks, routes interrupts and manages memory the way an SMP kernel must.
 
-**Next:** [Step 46: Stop the kernel using user memory](/build/stop-the-kernel-using-user-memory) starts Advanced 2, on protecting the kernel.
+**Next:** [Step 39: Stop the kernel using user memory](/build/stop-the-kernel-using-user-memory) starts Advanced 2, on protecting the kernel.

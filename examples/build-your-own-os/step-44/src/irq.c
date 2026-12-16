@@ -18,7 +18,7 @@
 
 static irq_handler handlers[16];
 
-/* Step 44: once the I/O APIC is working, the PICs are switched off and
+/* Step 37: once the I/O APIC is working, the PICs are switched off and
    each IRQ can go to any CPU. */
 static bool using_ioapic;
 static int target_cpu[16];          /* which CPU each IRQ is sent to */
@@ -127,4 +127,16 @@ void irq_list(void) {
         kprintf("  IRQ %2d  input %2u  CPU %d  %6lu times  %s\n", irq, ioapic_gsi_for(irq),
                 target_cpu[irq], counts[irq], names[irq] ? names[irq] : "");
     }
+}
+
+bool irq_balanceable(uint8_t irq) {
+    return using_ioapic && irq < 16 && handlers[irq] != NULL;
+}
+
+uint64_t irq_count(uint8_t irq) {
+    return __atomic_load_n(&counts[irq], __ATOMIC_RELAXED);
+}
+
+int irq_target(uint8_t irq) {
+    return target_cpu[irq];
 }
