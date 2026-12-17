@@ -403,6 +403,22 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['3.6.1 Sockets'] },
     { book: 'stallings', parts: ['17.3 Sockets', '17.4 Linux Networking'] },
   ],
+  'draw-fast-with-a-back-buffer': [
+    { book: 'ostep', parts: ['36.6 Methods Of Device Interaction (memory-mapped I/O)'] },
+    { book: 'osc', parts: ['13.2 I/O Hardware (the memory-mapped graphics controller)'] },
+    { book: 'stallings', parts: ['11.4 I/O Buffering (double buffering)'] },
+  ],
+  'add-a-mouse-pointer': [
+    { book: 'ostep', parts: ['36.4 Lowering CPU Overhead With Interrupts'] },
+    { book: 'osc', parts: ['13.2.2 Interrupts', '13.3.1 Block and Character Devices'] },
+    { book: 'stallings', parts: ['11.1 I/O Devices'] },
+  ],
+  'build-a-desktop-with-windows': [
+    { book: 'osc', parts: ['2.2.2 Graphical User Interfaces'] },
+  ],
+  'let-programs-open-windows': [
+    { book: 'osc', parts: ['2.2.2 Graphical User Interfaces', '13.3.4 Blocking and Nonblocking I/O'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

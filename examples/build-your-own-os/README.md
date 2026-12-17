@@ -55,8 +55,15 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-49` | Step 49: Serve web pages over TCP (`netstat`, a web server on port 80; `root/www` holds the pages) |
 | `step-50` | Step 50: Make TCP fast and complete (`fetch`; sliding window, congestion control, TIME_WAIT) |
 | `step-51` | Step 51: Give programs sockets (socket system calls; `httpd`, `get` and `nslookup` are user programs) |
+| `step-52` | Step 52: Draw fast with a back buffer (`gfx`, `gfx balls [N] [dirty]`) |
+| `step-53` | Step 53: Add a mouse pointer (PS/2 mouse on IRQ 12; `paint`) |
+| `step-54` | Step 54: Show pictures with transparency (BMP files, alpha; `view`; `root/pictures`) |
+| `step-55` | Step 55: Build a desktop with windows (`desktop`, `windows`; the shell in a terminal window) |
+| `step-56` | Step 56: Let programs open windows (window, draw and event system calls; `sketch` and `bounce`) |
 
 Step 1 only installs tools, so it has no folder.
+
+The pictures in `root/pictures` (steps 54 to 56) are drawn by `tools/make_pictures.py`; run `python3 tools/make_pictures.py OUTDIR` to make them again.
 
 ## Running a step
 

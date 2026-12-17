@@ -1,0 +1,456 @@
+---
+title: "Step 54: Show pictures with transparency"
+description: "Read .bmp files from the disk, checking every number in them, mix colours with an alpha channel so that parts of a picture are see-through, scale pictures up and down, and show them with a view command."
+type: guide
+difficulty: advanced
+category: graphics
+order: 54
+estimatedTime: 50
+architecture: x86-64
+prerequisites:
+  - add-a-mouse-pointer
+related:
+  - graphics
+  - file-systems
+sources:
+  - title: Microsoft – BITMAPFILEHEADER structure
+    url: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapfileheader
+  - title: Microsoft – Bitmap header types
+    url: https://learn.microsoft.com/en-us/windows/win32/gdi/bitmap-header-types
+  - title: Microsoft – BITMAPV4HEADER structure
+    url: https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapv4header
+  - title: Porter and Duff – Compositing Digital Images (SIGGRAPH 1984)
+    url: https://doi.org/10.1145/964965.808606
+---
+
+import viewScreenshot from '../../assets/build/view-step-54.png'
+
+<LearningObjectives title="In this step you will">
+- Read the **BMP** file format: a file header, an info header, and rows of pixels stored bottom-up.
+- Treat a file from the disk as **untrusted**: check every size and offset before using it.
+- Add an **alpha** channel: the top byte of a pixel says how much it covers what is behind it.
+- **Blend** colours with integer maths, rounding correctly.
+- **Scale** pictures by nearest neighbour.
+- Show pictures with a **`view`** command, one on top of another.
+</LearningObjectives>
+
+## Pictures in files
+
+So far everything on the screen was drawn by code. Real desktops also show **pictures**: icons, wallpapers, photos. They come from files, and a file format says how the pixels are stored in it. We use **BMP**, Windows' bitmap format, because it is simple: after two small headers come the pixels, uncompressed. (PNG, the usual format today, compresses its pixels with DEFLATE, which would take a whole decompressor first.)
+
+A BMP file looks like this:
+
+| Part | Size | What is in it |
+| --- | --- | --- |
+| File header | 14 bytes | `"BM"`, the file's size, and **where the pixels start** |
+| Info header | 40 bytes or more | its own size, width, height, bits per pixel, compression, and in newer versions colour masks |
+| Pixels | the rest | rows of pixels, each row padded to a multiple of 4 bytes |
+
+Some details catch everyone out the first time:
+
+- Rows are stored **bottom row first**, unless the height is negative, which means top row first.
+- A 24-bit pixel is 3 bytes in the order **blue, green, red**. A 32-bit pixel adds a fourth byte.
+- In a plain 32-bit file (compression 0) that fourth byte is **unused**: it is not alpha, and must be ignored. A 32-bit file with **bit fields** (compression 3) has **masks** saying which bits are red, green, blue and, in a 56-byte or longer header, alpha. Pictures with transparency are saved this way, usually with a 108-byte version 4 header.
+
+The pictures for this step are in the step's `root/pictures` folder: `sunset.bmp` (480 x 300, 24-bit) and `badge.bmp` (128 x 128, 32-bit with alpha, with a soft shadow). They were made by the script `tools/make_pictures.py` in the examples, which draws them with maths, so they are free to use. Copy the folder into your `root/`; the Makefile puts everything in `root/` on the disk.
+
+<LearnMore slugs={['file-systems']} />
+
+## Never trust a file
+
+A file on the disk can say anything. If a header claims the picture is a million pixels wide, or that the pixels start past the end of the file, code that believes it reads memory that is not part of the file, and in the kernel that can crash it or leak what is next to the file in memory. This is exactly how many real security holes in image libraries came about. So `bmp_load` checks every number before using it: the magic, the header's size, the bits, the compression, that the width and height are positive and not huge, and that all the rows really fit inside the file.
+
+## Loading BMP files: src/bmp.h and src/bmp.c
+
+Create `src/bmp.h`:
+
+```c title="src/bmp.h"
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "gfx.h"
+
+/* Turn the bytes of a .bmp file into a canvas of 0xAARRGGBB pixels, from
+   kmalloc (kfree out->pixels when done). Reads 24-bit files, and 32-bit
+   ones with or without an alpha channel; a pixel with no alpha is opaque
+   (alpha 255). Returns NULL, or what is wrong with the file. */
+const char *bmp_load(const uint8_t *file, size_t size, struct canvas *out);
+```
+
+Create `src/bmp.c`:
+
+```c title="src/bmp.c"
+#include "bmp.h"
+#include "heap.h"
+
+/* A .bmp file starts with a 14-byte file header, then an "info header"
+   that says how big the picture is and how its pixels are stored. All
+   numbers are little-endian, so we can read them straight from memory.
+   The structures are packed: no padding between fields, as in the file. */
+struct file_header {
+    char magic[2];                  /* "BM" */
+    uint32_t file_size;
+    uint32_t reserved;
+    uint32_t pixels_at;             /* where the pixel rows start */
+} __attribute__((packed));
+
+struct info_header {
+    uint32_t size;                  /* 40, or more for newer versions */
+    int32_t width;
+    int32_t height;                 /* negative: the top row comes first */
+    uint16_t planes;                /* always 1 */
+    uint16_t bits;                  /* bits per pixel */
+    uint32_t compression;           /* 0: plain; 3: bit fields (masks) */
+    uint32_t image_size, x_resolution, y_resolution, colours, important;
+    /* From here on only in newer headers, 52 bytes or more (the alpha
+       mask from 56), but see bmp_load for the masks: */
+    uint32_t red_mask, green_mask, blue_mask, alpha_mask;
+} __attribute__((packed));
+
+#define PLAIN      0
+#define BIT_FIELDS 3
+#define MAX_SIDE   4096             /* refuse anything bigger: 64 MiB of pixels */
+
+const char *bmp_load(const uint8_t *file, size_t size, struct canvas *out) {
+    const struct file_header *f = (const struct file_header *)file;
+    const struct info_header *h = (const struct info_header *)(file + sizeof(*f));
+
+    /* A file from the disk can say anything: check every number first. */
+    if (size < sizeof(*f) + 40 || f->magic[0] != 'B' || f->magic[1] != 'M') return "not a BMP file";
+    if (h->size < 40 || h->size > size - sizeof(*f)) return "damaged header";
+    if (h->planes != 1) return "damaged header";
+    if (h->bits != 24 && h->bits != 32) return "only 24- and 32-bit pictures are supported";
+    bool has_alpha = false;
+    if (h->compression == BIT_FIELDS && h->bits == 32) {
+        /* We only read the usual layout: bytes B, G, R and maybe A. */
+        /* The three masks follow the 40 bytes everyone has: inside a
+           newer, longer header, or (with a 40-byte header) just after it.
+           Either way they are where red_mask..blue_mask say. */
+        if (size < sizeof(*f) + 52) return "no colour masks";
+        if (h->red_mask != 0x00FF0000 || h->green_mask != 0x0000FF00 || h->blue_mask != 0x000000FF)
+            return "unusual colour masks";
+        has_alpha = h->size >= 56 && h->alpha_mask == 0xFF000000;
+    } else if (h->compression != PLAIN) {
+        return "compressed pictures are not supported";
+    }
+    bool top_down = h->height < 0;
+    int64_t width = h->width, height = top_down ? -(int64_t)h->height : h->height;
+    if (width <= 0 || height <= 0 || width > MAX_SIDE || height > MAX_SIDE) return "bad size";
+
+    /* Each row is padded to a multiple of 4 bytes. */
+    uint64_t bytes_per_pixel = h->bits / 8;
+    uint64_t row_bytes = (width * bytes_per_pixel + 3) & ~3ull;
+    if (f->pixels_at > size || size - f->pixels_at < row_bytes * height) return "file too short";
+
+    uint32_t *pixels = kmalloc(width * height * 4);
+    if (pixels == NULL) return "not enough memory";
+    for (int64_t y = 0; y < height; y++) {
+        /* Rows are stored bottom row first, unless the height was negative. */
+        const uint8_t *row = file + f->pixels_at + row_bytes * (top_down ? y : height - 1 - y);
+        uint32_t *to = pixels + y * width;
+        for (int64_t x = 0; x < width; x++) {
+            const uint8_t *p = row + x * bytes_per_pixel;
+            uint32_t alpha = has_alpha ? p[3] : 255;
+            to[x] = alpha << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0];
+        }
+    }
+    out->pixels = pixels;
+    out->width = (int)width;
+    out->height = (int)height;
+    out->pitch = (int)width;
+    return NULL;
+}
+```
+
+<CodeInfo>
+<What>
+- **`struct file_header`** and **`struct info_header`** match the file byte for byte. `__attribute__((packed))` stops the compiler adding padding, which it otherwise would after `magic` to align the next field.
+- The first checks look at the magic, the header's own size, planes and bits. Then the compression: plain, or bit fields with the usual B, G, R(, A) masks; anything else is refused with a reason.
+- **`top_down`** is true for a negative height. The width and height must be 1 to 4096.
+- **`row_bytes`** rounds a row up to a multiple of 4. The check `size - pixels_at < row_bytes * height` makes sure every row is inside the file. It is written as a subtraction from `size` (after checking `pixels_at <= size`), so that it cannot overflow.
+- The loop turns each pixel into `0xAARRGGBB`, with alpha 255 (opaque) when the file has none, and puts the rows in top-down order.
+</What>
+<Why>
+**Why are the masks read even with a 40-byte header?** The oldest header with bit fields is the 40-byte one, and then the three masks follow straight after it, *outside* the header. Newer headers put them inside, at the same place. So in both cases they are at bytes 40 to 51 of the info header, where `red_mask` to `blue_mask` are; we only check that the file is long enough. The alpha mask only exists in headers of 56 bytes or more.
+
+**Why 4096 at most?** A 4096 x 4096 picture already takes 64 MiB of RAM. Our heap could not give much more, and nothing on our screen needs it. A limit also keeps `width * height * 4` far from overflowing.
+
+**Why is reading the headers straight from memory safe?** We checked that the file is at least 14 + 40 bytes before touching `h`, and the masks are only read after checking 14 + 52. The numbers are little-endian, like x86, so no byte swapping is needed.
+</Why>
+</CodeInfo>
+
+## Alpha: colours you can see through
+
+Until now a pixel covered what was behind it completely. To draw a shadow, a glass-like bar or a round icon on any background, a pixel needs to say **how much** it covers. That is its **alpha**: 255 covers completely, 0 is invisible, and 128 is half and half. We keep it in the top byte of the pixel, which was unused: `0xAARRGGBB`.
+
+Drawing a pixel with alpha *a* over what is already there mixes each colour channel:
+
+*result = (over × a + under × (255 − a)) / 255*
+
+This is the "over" operation from Porter and Duff's 1984 paper on compositing, the basis of all modern compositing, written for straight (not premultiplied) alpha and an opaque background. With integers, `/ 255` rounds down; adding 127 first rounds to the nearest whole number, so that mixing white over white at any alpha still gives exactly white.
+
+## Blending and scaling: src/gfx.h and src/gfx.c
+
+Add to `src/gfx.h`, after `gfx_blit`:
+
+```c title="src/gfx.h"
+/* Step 54: colours you can see through. The top byte of a pixel is its
+   alpha: 255 covers what is behind, 0 is invisible, 128 is half and half. */
+#define ARGB(a, r, g, b) ((uint32_t)(a) << 24 | RGB(r, g, b))
+
+/* Fill a rectangle with `colour`, letting (255 - alpha) of what is behind
+   show through. */
+void gfx_fill_alpha(struct canvas *c, int x, int y, int w, int h, uint32_t colour, int alpha);
+
+/* Draw `from` scaled to w x h at (x, y), mixing each pixel with what is
+   behind by its alpha. With w and h the picture's own size it is 1:1. */
+void gfx_image(struct canvas *to, int x, int y, int w, int h, const struct canvas *from);
+```
+
+Add to `src/gfx.c`, after `gfx_blit`:
+
+```c title="src/gfx.c"
+/* ---- Alpha (step 54) ---------------------------------------------------- */
+
+/* Mix one channel: `alpha` parts of `over` and 255 - alpha parts of
+   `under`. Adding 127 before dividing rounds to the nearest whole number. */
+static inline uint32_t mix(uint32_t over, uint32_t under, uint32_t alpha) {
+    return (over * alpha + under * (255 - alpha) + 127) / 255;
+}
+
+/* `over` on top of `under`, with `alpha` from 0 (only under) to 255 (only over). */
+static uint32_t blend(uint32_t over, uint32_t under, uint32_t alpha) {
+    if (alpha == 255) return over & 0xFFFFFF;
+    if (alpha == 0) return under;
+    return mix(over >> 16 & 0xFF, under >> 16 & 0xFF, alpha) << 16 |
+           mix(over >> 8 & 0xFF, under >> 8 & 0xFF, alpha) << 8 |
+           mix(over & 0xFF, under & 0xFF, alpha);
+}
+
+void gfx_fill_alpha(struct canvas *c, int x, int y, int w, int h, uint32_t colour, int alpha) {
+    if (!clip(c, &x, &y, &w, &h)) return;
+    for (int row = y; row < y + h; row++) {
+        uint32_t *p = c->pixels + (size_t)row * c->pitch + x;
+        for (int i = 0; i < w; i++) p[i] = blend(colour, p[i], (uint32_t)alpha);
+    }
+}
+
+/* Scaling by "nearest neighbour": for each pixel we draw, take the source
+   pixel that lands there. Pixel (i, j) of the w x h result comes from
+   (i * width / w, j * height / h) of the picture. */
+void gfx_image(struct canvas *to, int x, int y, int w, int h, const struct canvas *from) {
+    if (w <= 0 || h <= 0) return;
+    int cx = x, cy = y, cw = w, ch = h;
+    if (!clip(to, &cx, &cy, &cw, &ch)) return;
+    for (int row = cy; row < cy + ch; row++) {
+        const uint32_t *source = from->pixels +
+            (size_t)((int64_t)(row - y) * from->height / h) * from->pitch;
+        uint32_t *p = to->pixels + (size_t)row * to->pitch;
+        for (int col = cx; col < cx + cw; col++) {
+            uint32_t pixel = source[(int64_t)(col - x) * from->width / w];
+            p[col] = blend(pixel, p[col], pixel >> 24);
+```
+```c title="src/gfx.c"
+        }
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- **`mix`** blends one channel with rounding. **`blend`** does all three, and takes shortcuts for the two common cases: fully opaque (just the new colour) and fully transparent (keep the old one).
+- **`gfx_fill_alpha`** blends one colour over a clipped rectangle, with one alpha for all of it.
+- **`gfx_image`** draws a picture at any size. For each pixel it draws, it picks the picture's pixel that lands there (**nearest neighbour**), and blends it by that pixel's own alpha.
+- The source coordinates come from the *unclipped* position (`row - y`, `col - x`), so a picture that hangs off an edge shows the right part, not a squashed whole.
+</What>
+<Why>
+**Why do the background pixels keep alpha 0?** The screen has no use for alpha: whatever is on the screen is what you see. `blend` returns only the 24 colour bits, so pixels on the screen and the back buffer stay `0x00RRGGBB`, as the framebuffer expects.
+
+**Why nearest neighbour?** It is the simplest scaling, and for whole-number zooms of small pictures it gives crisp pixels, as in the screenshot below. When shrinking, or zooming by fractions, it looks blocky or loses detail; better filters (bilinear, or averaging boxes of pixels) mix neighbouring pixels, at more cost per pixel.
+
+**Why `int64_t` in the index maths?** `(row - y) * from->height` can be 4096 × 4096 = 16 million, which fits in an `int`, but a bigger zoom would not. 64 bits costs nothing here and removes the question.
+</Why>
+</CodeInfo>
+
+## Showing pictures: src/cmd_gfx.c
+
+Add the includes at the top of `src/cmd_gfx.c`:
+
+```c title="src/cmd_gfx.c"
+#include "mouse.h"
+#include "bmp.h"
+#include "heap.h"
+#include "vfs.h"
+#include "path.h"
+```
+
+Add the `view` command before the table:
+
+```c title="src/cmd_gfx.c"
+/* ---- view: show pictures (step 54) -------------------------------------- */
+
+#define MAX_PICTURES 4
+
+/* Read a .bmp file into a canvas. Prints why not, and returns false. */
+static bool load_picture(const char *name, struct canvas *out) {
+    char path[PATH_MAX];
+    struct vfs_node node;
+    if (!shell_path(name, path)) return false;
+    if (!vfs_find(path, &node) || node.is_directory) {
+        shell_error("view: %s: no such file\n", name);
+        return false;
+    }
+    uint8_t *file = vfs_read_file(&node);
+    if (file == NULL) {
+        shell_error("view: %s: cannot read it\n", name);
+        return false;
+    }
+    const char *problem = bmp_load(file, node.size, out);
+    kfree(file);
+    if (problem) shell_error("view: %s: %s\n", name, problem);
+    return problem == NULL;
+}
+
+/* Add `text` at caption[at], cut short to fit `size` bytes with its '\0'.
+   Returns where the next text goes. */
+static size_t append(char *caption, size_t size, size_t at, const char *text) {
+    while (*text && at + 1 < size) caption[at++] = *text++;
+    caption[at] = '\0';
+    return at;
+}
+
+/* view FILE...: show each picture in the middle of the screen, the later
+   ones on top of the earlier ones, mixed by their alpha. */
+static void cmd_view(int argc, char **argv) {
+    if (argc < 2 || argc > 1 + MAX_PICTURES) {
+        shell_usage(argv[0]);
+        return;
+    }
+    struct canvas pictures[MAX_PICTURES];
+    int count = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!load_picture(argv[i], &pictures[count])) break;
+        count++;
+    }
+    struct canvas *c = count == argc - 1 ? gfx_begin() : NULL;
+    if (c != NULL) {
+        /* A grey chequerboard, as paint programs use, shows where a
+           picture is see-through. */
+        for (int y = 0; y < c->height; y += 16) {
+            for (int x = 0; x < c->width; x += 16) {
+                bool dark = ((x + y) / 16) % 2;
+                gfx_fill(c, x, y, 16, 16, dark ? RGB(90, 90, 90) : RGB(130, 130, 130));
+            }
+        }
+        /* Make the first picture as big as fits, up to 4 times; the
+           others get the same zoom, so their sizes still compare. */
+        int room_w = c->width - 80, room_h = c->height - 120, zoom = 4;
+        while (zoom > 1 && (pictures[0].width * zoom > room_w || pictures[0].height * zoom > room_h)) zoom--;
+        for (int i = 0; i < count; i++) {
+            int w = pictures[i].width * zoom, h = pictures[i].height * zoom;
+            if (w > room_w) { h = (int)((int64_t)h * room_w / w); w = room_w; }   /* still too big: shrink */
+            if (h > room_h) { w = (int)((int64_t)w * room_h / h); h = room_h; }
+            gfx_image(c, (c->width - w) / 2, (c->height - 40 - h) / 2, w, h, &pictures[i]);
+        }
+        /* A caption on a see-through black bar. */
+        char caption[100];
+        size_t at = 0;
+        for (int i = 1; i < argc; i++) {
+            at = append(caption, sizeof(caption), at, argv[i]);
+            at = append(caption, sizeof(caption), at, "  ");
+        }
+        if (zoom > 1) {
+            char shown[] = "shown 2x   ";
+            shown[6] = (char)('0' + zoom);
+            at = append(caption, sizeof(caption), at, shown);
+        }
+        append(caption, sizeof(caption), at, "Esc: back");
+        gfx_fill_alpha(c, 0, c->height - 40, c->width, 40, RGB(0, 0, 0), 160);
+        gfx_text(c, 16, c->height - 28, caption, RGB(255, 255, 255), 2);
+        gfx_present_all();
+        while (keyboard_poll() != 27) thread_sleep(20);
+        gfx_end();
+    } else if (count == argc - 1) {
+        shell_error("view: no screen, or it is in use\n");
+    }
+    for (int i = 0; i < count; i++) kfree(pictures[i].pixels);
+```
+```c title="src/cmd_gfx.c"
+}
+```
+
+and add it to the table, after `paint`:
+
+```c title="src/cmd_gfx.c"
+    { "view",  "view FILE...",      "show .bmp pictures, one on top of another", NEEDS_FILES,  cmd_view },
+```
+
+<CodeInfo>
+<What>
+- **`load_picture`** turns the name into a full path with `shell_path` (relative to the current directory, step 23), reads the whole file through the VFS, and hands it to `bmp_load`. It prints the reason if anything fails.
+- **`cmd_view`** loads up to four pictures, and only takes the screen if all of them loaded. It draws a grey **chequerboard**, then the pictures centred, each over the last, then a caption on a black bar with alpha 160, and waits for Esc.
+- The **zoom** is the biggest whole number up to 4 at which the first picture fits. The other pictures get the same zoom, so their sizes still compare.
+- **`append`** adds text to the caption and never writes past its end.
+</What>
+<Why>
+**Why a chequerboard?** It is how image editors show "nothing here". Where a picture is see-through, the squares show through it, so you can see the alpha at a glance.
+
+**Why `NEEDS_FILES`?** The command reads from the disk, and the shell refuses it with a clear message if no file system is mounted (step 22).
+</Why>
+</CodeInfo>
+
+## Build and run
+
+The new files in `root/pictures` make the Makefile build `root.img` again. Run `make run`, then:
+
+```text
+root:/home> ls /pictures
+badge.bmp  sunset.bmp
+root:/home> view /pictures/sunset.bmp /pictures/badge.bmp
+```
+
+<img src={viewScreenshot} alt="The sunset picture shown at twice its size on a chequerboard, with the round badge drawn over it; the badge's soft shadow darkens the sunset behind it" style={{ width: "100%", borderRadius: "6px" }} />
+
+The sunset is 24-bit, so it covers the chequerboard completely. The badge's corners are see-through, and its shadow is half see-through: you see the sunset darkened under it, not a grey box. The caption bar lets the chequerboard show through too. Press Esc, and try the badge alone, and some files that are not pictures:
+
+<Checkpoint>
+```text
+root:/home> view /pictures/badge.bmp
+root:/home> view /home/welcome.txt
+view: /home/welcome.txt: not a BMP file
+root:/home> view /nope.bmp
+view: /nope.bmp: no such file
+root:/home> view
+Usage: view FILE...
+```
+- The badge alone is shown 4 times its size, with the chequerboard showing round its edge and through its shadow.
+</Checkpoint>
+
+<Callout type="tip" title="Try it: your own pictures">
+Most image editors save BMP. In GIMP, choose **File, Export As**, name the file `.bmp`, and under **Advanced Options** pick 24 bits (R8 G8 B8), or 32 bits (A8 R8 G8 B8) to keep transparency. ImageMagick can convert too: `convert photo.png -resize 640x400 BMP3:photo.bmp` writes a 24-bit file with the classic 40-byte header. Put the file in `root/` and rebuild the disk.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **The picture is upside down**: rows are stored bottom first when the height is positive. Use `height - 1 - y` for those.
+- **The picture slants, each row a little more**: the row padding is missing. Every row is rounded up to a multiple of 4 bytes.
+- **Red and blue are swapped**: BMP stores blue, green, red. Byte 2 of each pixel is red.
+- **A 32-bit picture is invisible, or all black**: it is a plain 32-bit file (compression 0), whose fourth byte is not alpha and is often 0. Only take alpha from a bit-field file with an alpha mask.
+- **The header's fields have strange values**: the structures are not packed, so the compiler moved the fields. Check `__attribute__((packed))`.
+- **White over white comes out grey**: the blend rounds down. Add 127 before dividing by 255.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Kernels themselves rarely decode pictures: that is the job of libraries in user mode, such as libpng and libjpeg, so that a bug in a decoder cannot take over the kernel. (A boot splash or a crash screen is the exception.) Those libraries are fuzzed constantly, because image files arrive from anywhere. Graphics libraries usually keep **premultiplied alpha**, colours already multiplied by alpha, which makes blending one multiply cheaper and scaling correct. They also pay attention to **colour spaces** (sRGB's gamma curve: mixing in linear light looks more natural) and use the GPU, or SIMD instructions on the CPU, to blend many pixels at once.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A BMP file is two headers and uncompressed rows of pixels: bottom-up unless the height is negative, in blue-green-red order, each row padded to 4 bytes.
+- A file from the disk is untrusted input: check every size and offset before using it, and write the checks so that they cannot overflow.
+- In a 32-bit BMP, alpha only exists with bit fields and an alpha mask; a plain 32-bit pixel's fourth byte is unused.
+- Alpha says how much a pixel covers what is behind it; "over" mixes each channel as over × a + under × (255 − a), divided by 255 with rounding.
+- Nearest-neighbour scaling picks one source pixel for each pixel drawn: simple, crisp at whole zooms, blocky otherwise.
+</Summary>
+
+Next, in [step 55](/build/build-a-desktop-with-windows), you will put all of this together into a desktop with windows you can drag about.

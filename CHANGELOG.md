@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.0
+
+Advanced 5, draw graphics and windows: five new steps (52 to 56), each built and tested in QEMU, with screenshots.
+
+- Step 52, draw fast with a back buffer: `gfx.c` with clipped rectangles, Bresenham lines, midpoint circles, scaled text and blits; a back buffer presented whole or by rectangles; the console pauses while graphics own the screen. `gfx` and `gfx balls [N] [dirty]` (whole screen about 430 frames a second, dirty rectangles about 5,300 in QEMU)
+- Step 53, add a mouse pointer: the 8042's second port, 3-byte packets with 9-bit movements, the keyboard leaves mouse bytes alone (status bit 5), a software pointer drawn only on the screen, and `paint`
+- Step 54, show pictures with transparency: a BMP loader that checks every number (24-bit, and 32-bit with bit fields and alpha), alpha blending with rounding, nearest-neighbour scaling, and `view`
+- Step 55, build a desktop with windows: a compositor thread with damage tracking, windows with shadows, title bars and close boxes, dragging and raising, a clock window, and the shell in a terminal window; keys go to the window on top. `desktop` and `windows`
+- Step 56, let programs open windows: `window`, `draw` and `event` system calls (22 to 24), a window as a file descriptor, an event queue per window, mouse capture, and the user programs `sketch` and `bounce`
+- `tools/make_pictures.py` draws the example pictures
+
 ## 0.18.2
 
 Fixes from a second external code review. As before, each finding was checked against the code; the real ones are fixed where the code first appears and carried through to step 51, with the pages updated (BUGS.md 12 to 17).

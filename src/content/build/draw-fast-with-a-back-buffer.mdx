@@ -1,0 +1,635 @@
+---
+title: "Step 52: Draw fast with a back buffer"
+description: "Start the graphics part: a drawing library that fills rectangles, draws lines, circles and text with clipping, draws into a back buffer in RAM and copies it to the screen in one go, and copies only what changed when that is faster."
+type: guide
+difficulty: advanced
+category: graphics
+order: 52
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - give-programs-sockets
+related:
+  - graphics
+  - basic-output
+sources:
+  - title: OSDev Wiki – Drawing In a Linear Framebuffer
+    url: https://wiki.osdev.org/Drawing_In_a_Linear_Framebuffer
+  - title: OSDev Wiki – Double Buffering
+    url: https://wiki.osdev.org/Double_Buffering
+  - title: Limine boot protocol – Framebuffer feature
+    url: https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md
+  - title: Intel SDM Volume 2 – REP MOVS and REP STOS
+    url: https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html
+---
+
+import gfxScreenshot from '../../assets/build/gfx-step-52.png'
+
+<LearningObjectives title="In this step you will">
+- Write a small **drawing library**: rectangles, lines, circles and text, all **clipped** to the edges of what you draw on.
+- Draw into a **back buffer** in RAM and **present** it to the screen in one copy, so the screen never shows a half-drawn picture.
+- Fill and copy pixels with **`rep stosl`** and **`rep movsl`**, one instruction for a whole row.
+- **Pause the text console** while graphics own the screen, and give the screen back afterwards.
+- Measure the difference between copying the whole screen each frame and copying **only what changed**.
+</LearningObjectives>
+
+## Why a graphics part?
+
+Since [step 3](/build/print-to-serial-and-screen) the console has drawn every character as pixels on the framebuffer that Limine set up for us. The framebuffer is a big array of 32-bit pixels: write `0x00RRGGBB` to the right place and that dot on the monitor changes colour. That is all a graphical system needs from the hardware. Everything else, from a mouse pointer to overlapping windows, is software drawing into that array.
+
+This part builds that software in five steps:
+
+| Step | What you add |
+| --- | --- |
+| 52 | Drawing shapes and text, and a back buffer to draw in |
+| 53 | The PS/2 mouse, and a pointer on the screen |
+| 54 | Pictures from `.bmp` files, and colours you can see through |
+| 55 | A desktop: windows you can drag, and a compositor that draws them |
+| 56 | System calls so that user programs open windows and draw in them |
+
+<LearnMore slugs={['graphics']} />
+
+## Why draw in a back buffer?
+
+If you draw straight onto the screen, the monitor shows every stage: the background is cleared, then shape one appears, then shape two. When the picture changes many times a second the eye sees this as **flicker**. To animate a ball you would erase it and draw it again, and for a moment it is not there at all.
+
+The cure is **double buffering**. We draw the whole picture in a **back buffer**, a block of RAM the size of the screen, which nobody sees. When the picture is finished, we copy it to the framebuffer in one go. The screen only ever goes from one finished picture to the next.
+
+<Diagram caption="Draw in RAM, then present: copy to the framebuffer." chart={`
+flowchart LR
+  D[Drawing code] -->|fill, line, circle, text| B[Back buffer in RAM]
+  B -->|gfx_present: copy rows| F[Framebuffer]
+  F --> M[Monitor]
+`} />
+
+There is a second reason. Framebuffer memory sits on the graphics card (or a part of RAM that the display reads), and on real hardware **reading** from it is very slow. Drawing often has to read, for example to mix a colour with what is behind it (step 54). In the back buffer those reads are ordinary memory reads. We only ever **write** to the framebuffer.
+
+A copy is not free either: the screen here is 1280 x 800 pixels at 4 bytes each, 4 MB. Copying all of it for every frame costs a lot, so `gfx_present` can copy just a rectangle. Copying only the parts that changed is called **dirty rectangles** (or damage tracking), and you will measure what it saves at the end of this step.
+
+<Callout type="note" title="This is not quite page flipping">
+Graphics cards can also **flip**: keep two buffers in video memory and tell the card which one to show, which costs no copy at all, and do it during the **vertical blank** between two screen refreshes, so that a picture is never shown half old and half new ("tearing"). The framebuffer Limine gives us has no such controls: it is one buffer, always shown. So we copy, and we may tear a little. The [Graphics lesson](/learn/graphics) explains flipping and vsync.
+</Callout>
+
+## A canvas
+
+Everything we draw on is a **canvas**: a pointer to pixels, a width, a height, and a **pitch**, the number of pixels from the start of one row to the start of the next. The pitch matters because the framebuffer's rows can be longer than the visible width (Limine tells us its pitch in bytes). With a pitch, a canvas can also be a rectangle *inside* another one, sharing its pixels, which steps 53 and 55 use.
+
+Every drawing function **clips**: it cuts what it draws to the canvas, so a shape may hang over an edge, or lie completely outside, and nothing is written outside the canvas. Without clipping, a ball that bounces a pixel too far would write into whatever memory follows the back buffer.
+
+## The drawing library: src/gfx.h and src/gfx.c
+
+Create `src/gfx.h`:
+
+```c title="src/gfx.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "limine.h"
+
+/* A rectangle of 32-bit pixels, 0x00RRGGBB, that we can draw into: the
+   screen itself, the back buffer, or (later) a window. `pitch` is how many
+   pixels one row takes in memory, which can be more than `width`. */
+struct canvas {
+    uint32_t *pixels;
+    int width, height;
+    int pitch;
+};
+
+#define RGB(r, g, b) ((uint32_t)(r) << 16 | (uint32_t)(g) << 8 | (uint32_t)(b))
+
+/* ---- Drawing on any canvas. Everything is clipped to the canvas, so a
+   shape may hang over the edges, or lie wholly outside. ---------------- */
+
+void gfx_fill(struct canvas *c, int x, int y, int w, int h, uint32_t colour);
+void gfx_pixel(struct canvas *c, int x, int y, uint32_t colour);
+void gfx_line(struct canvas *c, int x0, int y0, int x1, int y1, uint32_t colour);
+void gfx_circle(struct canvas *c, int cx, int cy, int r, uint32_t colour, bool filled);
+
+/* Text in the 8x8 font, each font pixel drawn as a scale x scale square.
+   Only the letters are drawn: what is behind them shows through. */
+void gfx_text(struct canvas *c, int x, int y, const char *text, uint32_t colour, int scale);
+int gfx_text_width(const char *text, int scale);
+
+/* Copy all of `from` to (x, y) on `to`. */
+void gfx_blit(struct canvas *to, int x, int y, const struct canvas *from);
+
+/* ---- The screen --------------------------------------------------------- */
+
+/* Remember Limine's framebuffer. Draws nothing yet. */
+void gfx_init(struct limine_framebuffer *fb);
+
+/* Take over the screen: the text console stops drawing (it still keeps
+   what is printed), and we get the back buffer, a canvas in RAM the size
+   of the screen. NULL if there is no screen, someone else has it, or there
+   is no memory for the back buffer. */
+struct canvas *gfx_begin(void);
+
+/* Copy a rectangle of the back buffer to the screen, or all of it. */
+void gfx_present(int x, int y, int w, int h);
+void gfx_present_all(void);
+
+/* Give the screen back to the console, which draws its text again. */
+void gfx_end(void);
+```
+
+Create `src/gfx.c`:
+
+```c title="src/gfx.c"
+#include "gfx.h"
+#include "console.h"
+#include "heap.h"
+#include "string.h"
+
+/* The font is defined in font8x8_basic.h, which console.c includes. A
+   second #include would make a second copy, and the linker refuses two. */
+extern char font8x8_basic[128][8];
+
+static struct canvas screen;        /* the framebuffer: what the monitor shows */
+static struct canvas back;          /* the back buffer: in RAM, same size     */
+static bool have_screen;
+static bool in_use;                 /* someone has taken over the screen     */
+
+/* Fill or copy `count` pixels with one instruction each: `rep stosl`
+   stores EAX count times, `rep movsl` copies count 4-byte values. Our
+   memset and memcpy go a byte at a time, which is four times the work. */
+static inline void fill_pixels(uint32_t *to, uint32_t colour, size_t count) {
+    __asm__ volatile ("rep stosl" : "+D"(to), "+c"(count) : "a"(colour) : "memory");
+}
+
+static inline void copy_pixels(uint32_t *to, const uint32_t *from, size_t count) {
+    __asm__ volatile ("rep movsl" : "+D"(to), "+S"(from), "+c"(count) : : "memory");
+}
+
+/* Cut the rectangle (*x, *y, *w, *h) down to the part inside the canvas.
+   Returns false if nothing is left. */
+static bool clip(const struct canvas *c, int *x, int *y, int *w, int *h) {
+    if (*x < 0) { *w += *x; *x = 0; }
+    if (*y < 0) { *h += *y; *y = 0; }
+    if (*x + *w > c->width)  *w = c->width - *x;
+    if (*y + *h > c->height) *h = c->height - *y;
+    return *w > 0 && *h > 0;
+}
+
+void gfx_fill(struct canvas *c, int x, int y, int w, int h, uint32_t colour) {
+    if (!clip(c, &x, &y, &w, &h)) return;
+    for (int row = y; row < y + h; row++) {
+        fill_pixels(c->pixels + (size_t)row * c->pitch + x, colour, (size_t)w);
+    }
+}
+
+void gfx_pixel(struct canvas *c, int x, int y, uint32_t colour) {
+    if (x >= 0 && y >= 0 && x < c->width && y < c->height) {
+        c->pixels[(size_t)y * c->pitch + x] = colour;
+    }
+}
+
+/* Bresenham's line: step one pixel at a time along the longer direction,
+   and keep an error term that says when to step along the shorter one.
+   Only adds and compares, no division. */
+void gfx_line(struct canvas *c, int x0, int y0, int x1, int y1, uint32_t colour) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+    int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;   /* dy is negative */
+    int error = dx + dy;
+    for (;;) {
+        gfx_pixel(c, x0, y0, colour);
+        if (x0 == x1 && y0 == y1) break;
+        int twice = 2 * error;
+        if (twice >= dy) { error += dy; x0 += sx; }
+        if (twice <= dx) { error += dx; y0 += sy; }
+    }
+}
+
+/* The midpoint circle: work out one eighth of the circle, from the top
+   going right, and mirror it eight ways. A filled circle draws a
+   horizontal line between each pair of mirrored points instead. */
+void gfx_circle(struct canvas *c, int cx, int cy, int r, uint32_t colour, bool filled) {
+    int x = r, y = 0, error = 1 - r;
+    while (x >= y) {
+        if (filled) {
+            gfx_fill(c, cx - x, cy + y, 2 * x + 1, 1, colour);
+            gfx_fill(c, cx - x, cy - y, 2 * x + 1, 1, colour);
+            gfx_fill(c, cx - y, cy + x, 2 * y + 1, 1, colour);
+            gfx_fill(c, cx - y, cy - x, 2 * y + 1, 1, colour);
+        } else {
+            gfx_pixel(c, cx + x, cy + y, colour); gfx_pixel(c, cx - x, cy + y, colour);
+            gfx_pixel(c, cx + x, cy - y, colour); gfx_pixel(c, cx - x, cy - y, colour);
+            gfx_pixel(c, cx + y, cy + x, colour); gfx_pixel(c, cx - y, cy + x, colour);
+            gfx_pixel(c, cx + y, cy - x, colour); gfx_pixel(c, cx - y, cy - x, colour);
+        }
+        y++;
+        if (error < 0) {
+            error += 2 * y + 1;
+        } else {
+            x--;
+            error += 2 * (y - x) + 1;
+        }
+    }
+}
+
+void gfx_text(struct canvas *c, int x, int y, const char *text, uint32_t colour, int scale) {
+    for (; *text; text++, x += 8 * scale) {
+        const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)*text & 0x7F];
+        for (int gy = 0; gy < 8; gy++) {
+            for (int gx = 0; gx < 8; gx++) {
+                if ((glyph[gy] >> gx) & 1) {         /* bit 0 is the leftmost pixel */
+                    gfx_fill(c, x + gx * scale, y + gy * scale, scale, scale, colour);
+                }
+            }
+        }
+    }
+}
+
+int gfx_text_width(const char *text, int scale) {
+    return (int)strlen(text) * 8 * scale;
+}
+
+void gfx_blit(struct canvas *to, int x, int y, const struct canvas *from) {
+    int w = from->width, h = from->height, from_x = 0, from_y = 0;
+    if (x < 0) from_x = -x;                     /* the part cut off on the left */
+    if (y < 0) from_y = -y;
+    if (!clip(to, &x, &y, &w, &h)) return;
+    for (int row = 0; row < h; row++) {
+        copy_pixels(to->pixels + (size_t)(y + row) * to->pitch + x,
+                    from->pixels + (size_t)(from_y + row) * from->pitch + from_x, (size_t)w);
+    }
+}
+
+/* ---- The screen --------------------------------------------------------- */
+
+void gfx_init(struct limine_framebuffer *fb) {
+    if (fb->bpp != 32) return;                  /* we only draw 32-bit pixels */
+    screen.pixels = fb->address;
+    screen.width = (int)fb->width;
+    screen.height = (int)fb->height;
+    screen.pitch = (int)(fb->pitch / 4);        /* Limine gives it in bytes */
+    have_screen = true;
+}
+
+struct canvas *gfx_begin(void) {
+    if (!have_screen || __atomic_exchange_n(&in_use, true, __ATOMIC_ACQUIRE)) return NULL;
+    if (back.pixels == NULL) {                  /* made the first time, then kept */
+        back.pixels = kmalloc((size_t)screen.width * screen.height * 4);
+        if (back.pixels == NULL) {
+            __atomic_store_n(&in_use, false, __ATOMIC_RELEASE);
+            return NULL;
+        }
+        back.width = screen.width;
+        back.height = screen.height;
+        back.pitch = screen.width;              /* no gaps between rows in RAM */
+    }
+    console_pause(true);
+    return &back;
+}
+
+void gfx_present(int x, int y, int w, int h) {
+    if (!clip(&back, &x, &y, &w, &h)) return;
+    for (int row = y; row < y + h; row++) {
+        copy_pixels(screen.pixels + (size_t)row * screen.pitch + x,
+                    back.pixels + (size_t)row * back.pitch + x, (size_t)w);
+    }
+}
+
+void gfx_present_all(void) {
+    gfx_present(0, 0, back.width, back.height);
+}
+
+void gfx_end(void) {
+    console_pause(false);                       /* it draws all its text again */
+    __atomic_store_n(&in_use, false, __ATOMIC_RELEASE);
+}
+```
+
+<CodeInfo>
+<What>
+- **`fill_pixels`** and **`copy_pixels`** use `rep stosl` (store EAX, ECX times, at RDI) and `rep movsl` (copy ECX 4-byte values from RSI to RDI). The constraints `"+D"`, `"+S"` and `"+c"` put the pointers and the count in exactly those registers, and tell the compiler they change.
+- **`clip`** cuts a rectangle down to the part inside the canvas. Every function that writes a rectangle calls it first.
+- **`gfx_line`** is Bresenham's line algorithm: it steps one pixel at a time and keeps an error term that says when to step sideways, using only additions and comparisons.
+- **`gfx_circle`** is the midpoint circle algorithm: it works out one eighth of the circle and mirrors it eight ways. A filled circle draws a horizontal span between mirrored points.
+- **`gfx_text`** draws each set bit of the 8x8 font as a `scale` x `scale` square and leaves the other pixels alone, so text has no background box.
+- **`gfx_blit`** copies a whole canvas onto another, row by row, clipped. If it hangs off the left or top, `from_x` and `from_y` skip the part that is cut off.
+- **`gfx_begin`** takes the screen: an atomic exchange on `in_use` makes sure only one user gets it. It allocates the back buffer the first time, and pauses the console. **`gfx_present`** copies a rectangle of the back buffer to the framebuffer. **`gfx_end`** gives the screen back.
+</What>
+<Why>
+**Why `extern char font8x8_basic[128][8]` instead of including the header?** `font8x8_basic.h` *defines* the array, it does not just declare it. `console.c` includes it already; a second include would make a second copy, and the linker refuses two definitions of one name.
+
+**Why `rep stosl` and not a loop?** Our `memset` and `memcpy` work one byte at a time. A plain C loop over `uint32_t` would also be fine, and the compiler may even vectorise it, but our kernel is built with `-mno-sse`, so it cannot use wide registers. On modern x86 CPUs `rep movs` and `rep stos` have fast microcode for long runs ("fast strings"), which makes them a good choice for whole rows.
+
+**Why is the back buffer's pitch its width?** The back buffer is ours, so we pack the rows with no gaps. The framebuffer's pitch comes from the hardware and may be larger; `gfx_present` uses each canvas's own pitch.
+
+**Why keep the back buffer after `gfx_end`?** 4 MB is a lot to allocate and free every time a command draws. Allocating once and keeping it is simpler, and the heap would otherwise have to find 4 MB in one piece each time.
+</Why>
+</CodeInfo>
+
+## Pausing the console: src/console.h and src/console.c
+
+While a graphics command owns the screen, the console must not draw on it: a `kprintf` from another thread (a network message, say) would scribble text over the picture. But the text must not be lost either. Since step 34 the console keeps every line as text as well as pixels, so it can simply stop drawing pixels, keep the text, and draw it all again when the graphics are done.
+
+In `src/console.c`, add a flag after `cursor_drawn`:
+
+```c title="src/console.c"
+static bool cursor_drawn;           /* the cursor's cell is inverted now    */
+static bool paused;                 /* graphics own the screen (step 52):
+                                       keep the text, draw no pixels       */
+```
+
+Make the three functions that touch pixels do nothing while paused. In `fill_rect`, add the first line:
+
+```c title="src/console.c"
+static void fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, uint32_t colour) {
+    if (paused) return;
+```
+
+and in `invert_cell`:
+
+```c title="src/console.c"
+static void invert_cell(uint64_t cx, uint64_t cy) {
+    if (paused) return;
+```
+
+In `scroll`, replace the `memmove` line with:
+
+```c title="src/console.c"
+    if (!paused) memmove(pixel_row(0), pixel_row(CHAR_H), (rows - 1) * line_bytes);
+```
+
+Then add this function before `console_init`:
+
+```c title="src/console.c"
+void console_pause(bool pause) {
+    if (!ready) return;
+    lock_acquire(&console_lock);
+    paused = pause;
+    if (!pause) {
+        /* Graphics drew over everything: draw all the text again. */
+        cursor_drawn = false;
+        redraw_screen();
+        draw_cursor();
+    }
+    lock_release(&console_lock);
+}
+```
+
+Add its declaration at the end of `src/console.h`:
+
+```c title="src/console.h"
+/* Stop drawing while graphics own the screen (step 52), or start again
+   and draw everything. Text printed meanwhile is kept, and shows then. */
+void console_pause(bool pause);
+```
+
+<CodeInfo>
+<What>
+- While **`paused`** is set, `fill_rect`, `invert_cell` and the pixel part of `scroll` return without drawing. Everything else (the text lines, the cursor position, the scrollback) carries on as before.
+- **`console_pause(false)`** draws every line again with `redraw_screen` (from step 34) and puts the cursor back. `cursor_drawn = false` because the picture drew over the old cursor: there is no inverted cell left to undo.
+</What>
+<Why>
+**Why take `console_lock` in `console_pause`?** Another CPU may be in the middle of printing. Taking the lock means the flag changes between two characters, never during one, and the redraw does not race with a print.
+</Why>
+</CodeInfo>
+
+## Starting it: src/main.c
+
+Add the include next to `console.h`:
+
+```c title="src/main.c"
+#include "console.h"
+#include "gfx.h"
+```
+
+and call `gfx_init` right after `console_init`:
+
+```c title="src/main.c"
+    console_init(fb);
+    gfx_init(fb);                           /* graphics can take the screen over (step 52) */
+```
+
+## The commands: src/cmd_gfx.c, src/shell.h and src/shell.c
+
+Create `src/cmd_gfx.c`:
+
+```c title="src/cmd_gfx.c"
+#include "gfx.h"
+#include "shell.h"
+#include "keyboard.h"
+#include "print.h"
+#include "random.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+#define BACKGROUND RGB(16, 24, 48)
+
+/* Wait until a key is pressed, without taking it from anyone but us. */
+static void wait_for_key(void) {
+    while (keyboard_poll() < 0) thread_sleep(20);
+}
+
+/* gfx: draw a still picture of what gfx.c can do, until a key is pressed. */
+static void picture(struct canvas *c) {
+    gfx_fill(c, 0, 0, c->width, c->height, BACKGROUND);
+    gfx_text(c, 40, 30, "Drawing with a back buffer", RGB(255, 255, 255), 3);
+    gfx_text(c, 40, 70, "Press any key to go back to the shell", RGB(150, 160, 190), 2);
+
+    /* A fan of lines, from one corner of a square. */
+    for (int i = 0; i <= 16; i++) {
+        gfx_line(c, 60, 440, 60 + i * 20, 120, RGB(80 + i * 10, 200, 255 - i * 10));
+        gfx_line(c, 60, 440, 380, 120 + i * 20, RGB(255 - i * 10, 120 + i * 8, 90));
+    }
+
+    /* Filled and outlined rectangles and circles. */
+    gfx_fill(c, 440, 130, 200, 120, RGB(220, 60, 60));
+    gfx_fill(c, 500, 180, 200, 120, RGB(60, 200, 120));
+    gfx_fill(c, 560, 230, 200, 120, RGB(60, 120, 230));
+    for (int r = 20; r <= 140; r += 20) gfx_circle(c, 960, 300, r, RGB(255, 200, 60), false);
+    gfx_circle(c, 960, 300, 12, RGB(255, 255, 255), true);
+
+    /* Text at three sizes. Only the letters are drawn: the stripes show through. */
+    for (int i = 0; i < 6; i++) gfx_fill(c, 40, 500 + i * 40, 1200, 20, RGB(40, 50, 90));
+    gfx_text(c, 60, 510, "Small text, scale 1", RGB(255, 255, 255), 1);
+    gfx_text(c, 60, 560, "Bigger text, scale 2", RGB(255, 255, 255), 2);
+    gfx_text(c, 60, 620, "Big text, scale 4", RGB(255, 220, 120), 4);
+    gfx_present_all();
+}
+
+/* gfx balls [N] [dirty]: bounce N balls for 5 seconds as fast as we can.
+   Each frame erases the balls, moves them and draws them again in the back
+   buffer, then copies it to the screen: all of it, or with "dirty" only
+   the rectangles that changed. */
+#define MAX_BALLS 64
+#define RADIUS 20
+
+struct ball { int x, y, dx, dy; uint32_t colour; };
+
+static void bounce(struct canvas *c, int count, bool dirty, uint64_t *frames, uint64_t *ticks) {
+    struct ball balls[MAX_BALLS];
+    for (int i = 0; i < count; i++) {
+        uint64_t r = random_u64();
+        balls[i].x = RADIUS + (int)(r % (uint64_t)(c->width - 2 * RADIUS));
+        balls[i].y = 100 + RADIUS + (int)((r >> 16) % (uint64_t)(c->height - 100 - 2 * RADIUS));
+        balls[i].dx = (int)((r >> 32) % 4) + 1;               /* 1 to 4 pixels a frame */
+        balls[i].dy = (int)((r >> 40) % 4) + 1;
+        if (r & (1ull << 62)) balls[i].dx = -balls[i].dx;
+        if (r & (1ull << 63)) balls[i].dy = -balls[i].dy;
+        balls[i].colour = RGB(80 + (r >> 48) % 176, 80 + (r >> 56) % 176, 200);
+    }
+    gfx_fill(c, 0, 0, c->width, c->height, BACKGROUND);
+    gfx_text(c, 20, 20, dirty ? "Copying only what changed" : "Copying the whole screen",
+             RGB(255, 255, 255), 2);
+    gfx_present_all();
+
+    uint64_t start = timer_ticks(), n = 0;
+    while (timer_ticks() - start < 500 && keyboard_poll() < 0) {      /* 5 seconds */
+        for (int i = 0; i < count; i++) {
+            struct ball *b = &balls[i];
+            int old_x = b->x, old_y = b->y;
+            gfx_fill(c, old_x - RADIUS, old_y - RADIUS, 2 * RADIUS + 1, 2 * RADIUS + 1, BACKGROUND);
+            b->x += b->dx;
+            b->y += b->dy;
+            if (b->x < RADIUS || b->x >= c->width - RADIUS) b->dx = -b->dx;
+            if (b->y < 100 + RADIUS || b->y >= c->height - RADIUS) b->dy = -b->dy;
+            gfx_circle(c, b->x, b->y, RADIUS, b->colour, true);
+            if (dirty) {
+                /* The old place and the new one, as one rectangle: a
+                   ball moves at most 4 pixels, so they overlap. */
+                int left = (old_x < b->x ? old_x : b->x) - RADIUS;
+                int top = (old_y < b->y ? old_y : b->y) - RADIUS;
+                int dx = b->dx < 0 ? -b->dx : b->dx, dy = b->dy < 0 ? -b->dy : b->dy;
+                gfx_present(left, top, 2 * RADIUS + 1 + dx, 2 * RADIUS + 1 + dy);
+            }
+        }
+        if (!dirty) gfx_present_all();
+        n++;
+    }
+    *frames = n;
+    *ticks = timer_ticks() - start;
+}
+
+static void cmd_gfx(int argc, char **argv) {
+    int count = 0;
+    bool dirty = false;
+    if (argc >= 2) {
+        if (strcmp(argv[1], "balls") != 0) {
+            shell_usage(argv[0]);
+            return;
+        }
+        count = 10;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "dirty") == 0) {
+                dirty = true;
+            } else if (argv[i][0] >= '1' && argv[i][0] <= '9') {
+                count = 0;
+                for (const char *p = argv[i]; *p >= '0' && *p <= '9'; p++) count = count * 10 + (*p - '0');
+                if (count > MAX_BALLS) count = MAX_BALLS;
+            } else {
+                shell_usage(argv[0]);
+                return;
+            }
+        }
+    }
+
+    struct canvas *c = gfx_begin();
+    if (c == NULL) {
+        shell_error("gfx: no screen, or it is in use, or no memory for a back buffer\n");
+        return;
+    }
+    if (count == 0) {
+        picture(c);
+        wait_for_key();
+        gfx_end();
+        return;
+    }
+    uint64_t frames, ticks;
+    bounce(c, count, dirty, &frames, &ticks);
+    gfx_end();
+    if (ticks == 0) ticks = 1;
+    kprintf("%lu frames in %lu.%02lu s: %lu frames a second, copying %s\n", frames,
+            ticks / 100, ticks % 100, frames * 100 / ticks,
+            dirty ? "only what changed" : "the whole screen each frame");
+}
+
+const struct command gfx_commands[] = {
+    { "gfx", "gfx [balls [N] [dirty]]", "draw shapes, or bounce N balls and count frames", NEEDS_NOTHING, cmd_gfx },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<CodeInfo>
+<What>
+- **`gfx`** with no arguments draws a still picture: a fan of lines, overlapping rectangles, circles, and text at three sizes on stripes, then waits for a key.
+- **`gfx balls [N] [dirty]`** bounces N balls (10 if you leave N out, at most 64) for 5 seconds and counts the frames. Each frame erases every ball, moves it, and draws it again in the back buffer.
+- Without `dirty`, each frame ends with `gfx_present_all`: 4 MB copied. With `dirty`, each ball presents one rectangle that covers both its old and its new place, and nothing else is copied.
+- **`wait_for_key`** uses `keyboard_poll` (step 22) and sleeps between looks, so it does not keep a CPU busy.
+</What>
+<Why>
+**Why one rectangle for the old and new place?** A ball moves at most 4 pixels a frame, so the two circles overlap almost completely. One slightly bigger rectangle is cheaper than two calls, and it erases the old ball and shows the new one in the same copy.
+
+**Why does `balls` sometimes clip a corner off another ball for a frame?** Erasing one ball paints background over its square, which can cut into a neighbour that was drawn earlier in the frame. The neighbour is drawn again on its next turn. A real program would erase everything first, then draw everything; we keep the loop simple, because the point here is the cost of presenting.
+</Why>
+</CodeInfo>
+
+Then add the table to `src/shell.h`, after `net_commands`:
+
+```c title="src/shell.h"
+extern const struct command net_commands[];      /* cmd_net.c (step 46) */
+extern const struct command gfx_commands[];      /* cmd_gfx.c (step 52) */
+```
+
+and to the list in `src/shell.c`:
+
+```c title="src/shell.c"
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+    tar_commands, net_commands, gfx_commands,
+};
+```
+
+The Makefile compiles every `.c` file in `src/`, so there is nothing to add there.
+
+## Build and run
+
+Run `make run` and type `gfx`:
+
+<img src={gfxScreenshot} alt="The gfx picture: a fan of coloured lines, three overlapping rectangles, rings of circles and text at three sizes on a dark blue background" style={{ width: "100%", borderRadius: "6px" }} />
+
+Press a key: the shell comes back, with all its text. Now let the balls bounce, first copying the whole screen each frame, then only what changed:
+
+<Checkpoint>
+```text
+root:/home> gfx balls
+2158 frames in 5.00 s: 431 frames a second, copying the whole screen each frame
+root:/home> gfx balls dirty
+26402 frames in 5.00 s: 5280 frames a second, copying only what changed
+root:/home> gfx balls 64
+1935 frames in 5.00 s: 387 frames a second, copying the whole screen each frame
+root:/home> gfx bogus
+Usage: gfx [balls [N] [dirty]]
+```
+- Copying only the changed rectangles is about twelve times faster here: each frame copies 10 small squares instead of 4 MB.
+- Your numbers depend on your computer, since QEMU runs the guest's instructions in software. The ratio is what matters.
+- 64 balls cost little more than 10 when the whole screen is copied: almost all the time goes on the copy, not the drawing.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"duplicate symbol: font8x8_basic" when linking**: `gfx.c` must not include `font8x8_basic.h`. Declare the array `extern` instead.
+- **The picture is skewed, each row shifted a little more**: a pitch is wrong. The framebuffer's pitch from Limine is in **bytes**; `struct canvas` counts pixels, so divide by 4.
+- **The shell's text never comes back after `gfx`**: `gfx_end` must call `console_pause(false)`. If text comes back but the old cursor stays as a stray block, check that `console_pause` sets `cursor_drawn = false` before `draw_cursor`.
+- **Text appears over the picture**: something drew with the console while it was paused. Check that all three pixel functions in `console.c` test `paused`.
+- **A crash when a ball reaches the edge**: a drawing function is missing its clip. `gfx_circle` relies on `gfx_fill` and `gfx_pixel` clipping.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Real systems map the framebuffer **write-combining** (with the PAT, page attribute table), so the CPU gathers writes into whole bursts instead of sending each one alone; that alone can make presenting several times faster on real hardware. They present in step with the display's **vertical blank** (vsync), or flip between buffers in video memory, so that no frame tears. Most drawing happens on the **GPU** through a driver (Linux's DRM/KMS), not on the CPU. And text uses proper fonts, such as the PSF bitmap fonts of the Linux console or outline fonts drawn with anti-aliasing.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A framebuffer is an array of pixels: everything graphical is software that writes to it.
+- A canvas (pixels, width, height, pitch) lets one set of drawing functions draw on the screen, on a back buffer, or on a part of either.
+- Every drawing function clips, so shapes may hang over edges without writing outside the canvas.
+- Drawing in a back buffer and presenting it in one copy stops flicker, and keeps slow reads away from video memory.
+- Copying only the rectangles that changed can be many times faster than copying the whole screen.
+- The text console can pause while graphics own the screen, and draw everything again afterwards, because it keeps its text.
+</Summary>
+
+Next, in [step 53](/build/add-a-mouse-pointer), you will read the PS/2 mouse and put a pointer on the screen.

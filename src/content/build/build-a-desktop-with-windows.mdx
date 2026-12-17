@@ -1,0 +1,963 @@
+---
+title: "Step 55: Build a desktop with windows"
+description: "Write a window manager and compositor: windows with title bars, shadows and close boxes on a wallpaper, dragged and raised with the mouse, redrawn only where something changed. The shell moves into a terminal window, and keys go to the window on top."
+type: guide
+difficulty: advanced
+category: graphics
+order: 55
+estimatedTime: 90
+architecture: x86-64
+prerequisites:
+  - show-pictures-with-transparency
+related:
+  - graphics
+  - processes-and-threads
+sources:
+  - title: OSDev Wiki – Double Buffering
+    url: https://wiki.osdev.org/Double_Buffering
+  - title: Wayland – Architecture (compositing display servers)
+    url: https://wayland.freedesktop.org/architecture.html
+  - title: Porter and Duff – Compositing Digital Images (SIGGRAPH 1984)
+    url: https://doi.org/10.1145/964965.808606
+---
+
+import desktopScreenshot from '../../assets/build/desktop-step-55.png'
+
+<LearningObjectives title="In this step you will">
+- Write a **compositor**: a thread that owns the screen and builds each frame from a wallpaper and the windows, **bottom to top**.
+- Give every window its **own canvas**, so whoever draws in it never needs to know where it is or what covers it.
+- Keep a list of **damage** rectangles and compose only those.
+- **Drag** windows by their title bars, **raise** them with a click, and **close** them with a close box.
+- Send **keys** to the window on top, from the keyboard interrupt, without ever taking a lock that sleeps.
+- Move the **shell into a terminal window**, by letting the console draw into a window's canvas.
+</LearningObjectives>
+
+## Windows and compositing
+
+A desktop shows several programs at once, each in its own **window**, and windows overlap. There are two classic ways to build that.
+
+- In the older way, all windows draw **straight onto the screen**. The window system tells each one which parts of it are visible (its "clip region"), and when a window moves, the windows it uncovered must draw those parts again, quickly, or you see holes. The X Window System worked like this for a long time.
+- In a **compositing** window system, each window draws into a canvas of its own, off the screen. A **compositor** builds the screen from those canvases: wallpaper first, then each window from the bottom one to the top one. A window that is covered loses nothing, and moving a window needs nothing from its program at all. macOS, Windows since Vista, and Wayland on Linux all composite.
+
+We build a compositor, using everything from steps 52 to 54: canvases and clipping, the back buffer, the pointer, alpha for shadows and the top bar, and a picture for the wallpaper.
+
+<Diagram caption="Each window draws in its own canvas; the compositor stacks them into the back buffer, bottom first, then presents." chart={`
+flowchart LR
+  W[Wallpaper] --> C[Compositor thread]
+  T[Terminal canvas: the console draws here] --> C
+  K[Clock canvas: the clock thread draws here] --> C
+  P[Picture canvas] --> C
+  C -->|compose damaged rectangles| B[Back buffer]
+  B -->|gfx_present| S[Screen]
+`} />
+
+<LearnMore slugs={['graphics']} />
+
+### Damage
+
+The compositor runs a **frame** up to 100 times a second. Building the whole screen each time would be wasteful: most frames nothing has changed, or only a clock's digits. So the compositor keeps a list of **damage** rectangles, the parts of the screen that must be built again:
+
+- when a window's content changed (its owner calls `wm_show`), the window's drawing area;
+- when a window moves, the place it left **and** the place it went to;
+- when a window is raised, opened or closed, its frame, and the old top window's, whose title bar changes colour.
+
+At the end of the frame it composes only those rectangles, each one with a canvas made by `gfx_part`, which shares the back buffer's pixels but clips to that rectangle. Nothing drawn for one rectangle can spill outside it.
+
+### Threads and locks
+
+Several threads touch the windows: the compositor, the clock thread, the shell printing into the terminal, and the keyboard interrupt. The rules are:
+
+- **`wm_lock`**, a mutex (step 36), guards the list of windows and their positions. Threads may sleep while waiting for it.
+- A window's **pixels** belong to its owner, who draws without any lock. The compositor may copy a window while its owner is halfway through a drawing; the next `wm_show` brings the finished picture. That can show a torn picture for one frame, which is the price of never making the owner wait.
+- The keyboard **interrupt** must not take a mutex, because it cannot sleep. It looks at one flag, `terminal_on_top`, and puts keys for other windows in a small queue under a spinlock.
+- Closing never waits: `wm_close` marks the window, and the compositor takes it off the screen and frees it on its next frame.
+
+<LearnMore slugs={['processes-and-threads']} />
+
+## Drawing the console in a window: src/console.h and src/console.c
+
+The console has always drawn on Limine's framebuffer. To put the shell in a window, it must be able to draw on any canvas, and change its number of columns and rows to fit.
+
+In `src/console.c`, include `gfx.h`:
+
+```c title="src/console.c"
+#include "lock.h"
+#include "gfx.h"
+```
+
+Replace `static struct limine_framebuffer *screen;` with a small description of where we draw, and a counter of changes:
+
+```c title="src/console.c"
+/* Where we draw: the whole screen, or (step 55) a window's canvas. */
+struct surface {
+    uint8_t *address;
+    uint64_t width, height;         /* in pixels */
+    uint64_t pitch;                 /* bytes from one row to the next */
+};
+static struct surface whole_screen, *screen = &whole_screen, window_area;
+static volatile uint64_t changes;   /* counts pixel changes, for the desktop */
+```
+
+Replace `pixel_row`, since `address` is now a byte pointer:
+
+```c title="src/console.c"
+/* Address of the first pixel of row y. */
+static uint32_t *pixel_row(uint64_t y) {
+    return (uint32_t *)(screen->address + y * screen->pitch);
+}
+```
+
+Count every change. In `fill_rect` and `invert_cell`, add `changes++;` after the `paused` test:
+
+```c title="src/console.c"
+    if (paused) return;
+    changes++;
+```
+
+and in `scroll`, replace the `memmove` line with:
+
+```c title="src/console.c"
+    if (!paused) {
+        memmove(pixel_row(0), pixel_row(CHAR_H), (rows - 1) * line_bytes);
+        changes++;
+    }
+```
+
+In `console_init`, replace `screen = fb;` with:
+
+```c title="src/console.c"
+    whole_screen = (struct surface){ fb->address, fb->width, fb->height, fb->pitch };
+```
+
+Add these two functions after `console_pause`:
+
+```c title="src/console.c"
+/* Draw on `target` from now on (step 55), or on the whole screen again
+   (NULL). The number of columns and rows changes with its size; the
+   line with the cursor stays in view. */
+void console_set_target(const struct canvas *target) {
+    if (!ready) return;
+    lock_acquire(&console_lock);
+    if (target) {
+        window_area = (struct surface){ (uint8_t *)target->pixels, (uint64_t)target->width,
+                                        (uint64_t)target->height, (uint64_t)target->pitch * 4 };
+        screen = &window_area;
+        paused = false;             /* a window of our own: draw even while graphics run */
+    } else {
+        screen = &whole_screen;     /* back to the whole screen */
+    }
+    uint64_t new_columns = screen->width / CHAR_W, new_rows = screen->height / CHAR_H;
+    if (new_columns > MAX_COLUMNS) new_columns = MAX_COLUMNS;
+    looking_back = 0;
+    if (cursor_y >= new_rows) {
+        /* Fewer rows: move the view down so the cursor's line is the last. */
+        top += cursor_y - (new_rows - 1);
+        cursor_y = new_rows - 1;
+    } else if (new_rows > rows) {
+        /* More rows: show more of the lines above, as far as we keep them. */
+        uint64_t more = new_rows - rows, can = top - oldest;
+        if (more > can) more = can;
+        top -= more;
+        cursor_y += more;
+    }
+    if (cursor_x >= new_columns) cursor_x = new_columns - 1;
+    /* Lines below the cursor's line are empty: clear any old text there. */
+    for (uint64_t y = cursor_y + 1; y < new_rows; y++) memset(text_line(top + y), 0, sizeof(text[0]));
+    columns = new_columns;
+    rows = new_rows;
+    cursor_drawn = false;
+    if (!paused) {
+        fill_rect(0, 0, screen->width, screen->height, BACKGROUND);
+        redraw_screen();
+        draw_cursor();
+    }
+    lock_release(&console_lock);
+}
+
+uint64_t console_changes(void) {
+    return changes;
+}
+```
+
+Add their declarations at the end of `src/console.h`, and include `gfx.h` there for `struct canvas`:
+
+```c title="src/console.h"
+#include "limine.h"
+#include "gfx.h"
+```
+
+```c title="src/console.h"
+/* Draw into `target`, such as a window's canvas, instead of the screen
+   (step 55); NULL goes back to the whole screen. */
+void console_set_target(const struct canvas *target);
+
+/* A number that grows whenever the console changes pixels, so the desktop
+   can tell when to show its window again. */
+uint64_t console_changes(void);
+```
+
+<CodeInfo>
+<What>
+- **`struct surface`** replaces Limine's framebuffer struct inside the console: an address, a size, and a pitch in bytes. `whole_screen` describes the framebuffer, `window_area` a window, and `screen` points at whichever is in use.
+- **`changes`** goes up whenever the console changes a pixel. The compositor compares it with what it showed last, to know when to show the terminal again.
+- **`console_set_target`** switches surfaces. With a window it also **unpauses** the console: `gfx_begin` paused it, but now it has a canvas of its own and may draw while the desktop runs. It works out the new number of columns and rows, and keeps the line with the cursor in view: with fewer rows the view moves down; with more, it shows lines from above, as far as the scrollback goes back. Then it clears and redraws.
+</What>
+<Why>
+**Why is the window's console smaller?** A 56 x 20 character terminal is 896 x 320 pixels, which leaves room for other windows. The text of each line is kept up to `MAX_COLUMNS` (160) wide, so lines printed while the console was wider are not lost; the window only shows their first 56 characters.
+
+**Why does `scroll` still work in a window?** It moves rows with `pixel_row` and the surface's pitch, and the window's canvas has its own pitch (its width in pixels, times 4 bytes). Nothing in the console assumed it was the whole screen except `console_init`.
+</Why>
+</CodeInfo>
+
+## Giving keys to windows: src/keyboard.h and src/keyboard.c
+
+Keys typed while another window is on top must not reach the shell. We add a **sink**: a function that sees every key first, in the interrupt handler, and may take it.
+
+Add to the end of `src/keyboard.h`:
+
+```c title="src/keyboard.h"
+/* Step 55: a function that sees every key first, in the interrupt
+   handler. If it returns true it has taken the key, and nobody waiting in
+   keyboard_getchar gets it (nor does Ctrl+C count). NULL: no sink. */
+typedef bool (*keyboard_sink)(int key);
+void keyboard_set_sink(keyboard_sink sink);
+```
+
+In `src/keyboard.c`, replace the start of `key_typed` with:
+
+```c title="src/keyboard.c"
+static keyboard_sink sink;          /* step 55: the desktop can take keys */
+
+void keyboard_set_sink(keyboard_sink new_sink) {
+    sink = new_sink;
+}
+
+/* Put a key in the buffer, and wake the thread waiting for one. */
+static void key_typed(uint8_t c) {
+    if (sink && sink(c)) return;       /* the desktop took it for a window */
+    if (c == CTRL('c')) interrupted = true;     /* one store: no lock needed */
+    lock_acquire(&keyboard_lock);
+```
+
+and in `keyboard_irq`, delete the line that set `interrupted`, since `key_typed` does it now:
+
+```c title="src/keyboard.c"
+    if (c == CTRL('c')) interrupted = true;     /* one store: no lock needed */
+```
+
+<CodeInfo>
+<What>
+- **`sink`** is called for every key before anything else. If it returns true, the key is gone: it does not go in the buffer, and a Ctrl+C typed into another window does not stop the shell's program.
+</What>
+<Why>
+**Why move the Ctrl+C check into `key_typed`?** So that the sink sees Ctrl+C first. Otherwise pressing Ctrl+C in, say, a drawing program's window would also stop whatever the shell was running.
+</Why>
+</CodeInfo>
+
+## A part of a canvas, the pointer's position, pictures by name
+
+Three small additions to earlier files.
+
+In `src/gfx.h`, after `gfx_text_width`:
+
+```c title="src/gfx.h"
+/* A canvas that is the part (x, y, w, h) of `c`, cut to fit inside it
+   (step 55). It shares c's pixels: drawing on it draws on c, and nothing
+   drawn on it can land outside the part. Width 0 if nothing is left. */
+struct canvas gfx_part(const struct canvas *c, int x, int y, int w, int h);
+```
+
+and in `src/gfx.c`, after `gfx_text_width`:
+
+```c title="src/gfx.c"
+struct canvas gfx_part(const struct canvas *c, int x, int y, int w, int h) {
+    struct canvas part = { c->pixels, 0, 0, c->pitch };
+    if (clip(c, &x, &y, &w, &h)) {
+        part.pixels = c->pixels + (size_t)y * c->pitch + x;
+        part.width = w;
+        part.height = h;
+    }
+    return part;
+}
+```
+
+In `src/mouse.h`, after `mouse_init`:
+
+```c title="src/mouse.h"
+/* Where the pointer is now (step 55). */
+void mouse_where(int *x_out, int *y_out);
+```
+
+and in `src/mouse.c`, before `mouse_poll`:
+
+```c title="src/mouse.c"
+void mouse_where(int *x_out, int *y_out) {
+    lock_acquire(&mouse_lock);
+    *x_out = x;
+    *y_out = y;
+    lock_release(&mouse_lock);
+}
+```
+
+In `src/bmp.h`, at the end:
+
+```c title="src/bmp.h"
+/* The same, reading the file at `path` first (step 55). */
+const char *bmp_load_file(const char *path, struct canvas *out);
+```
+
+and in `src/bmp.c`, include `vfs.h` after `heap.h` and add at the end:
+
+```c title="src/bmp.c"
+const char *bmp_load_file(const char *path, struct canvas *out) {
+    struct vfs_node node;
+    if (!vfs_find(path, &node) || node.is_directory) return "no such file";
+    uint8_t *file = vfs_read_file(&node);
+    if (file == NULL) return "cannot read it";
+    const char *problem = bmp_load(file, node.size, out);
+    kfree(file);
+    return problem;
+}
+```
+
+## The window manager and compositor: src/wm.h and src/wm.c
+
+Create `src/wm.h`:
+
+```c title="src/wm.h"
+#pragma once
+#include <stdbool.h>
+#include "gfx.h"
+
+/* The desktop: a window manager and compositor (step 55). It runs in a
+   thread of its own, owns the screen, and draws the windows on top of a
+   wallpaper. The shell moves into a "Terminal" window. */
+
+struct window;
+
+/* Start the desktop. False if it runs already or the screen is taken. */
+bool wm_start(void);
+
+/* Ask the desktop to stop: it closes its windows and gives the screen
+   back to the text console. */
+void wm_stop(void);
+
+bool wm_running(void);
+
+/* Open a window whose drawing area (inside the frame) is width x height
+   pixels, with its frame's top left corner at (x, y). NULL if the desktop
+   is not running or there is no memory. The window starts all white. */
+struct window *wm_open(const char *title, int x, int y, int width, int height);
+
+/* The window's drawing area. Draw on it, then call wm_show. */
+struct canvas *wm_canvas(struct window *w);
+
+/* "I have drawn something new": the compositor shows it on its next frame. */
+void wm_show(struct window *w);
+
+/* Has someone clicked the window's close box? */
+bool wm_close_requested(struct window *w);
+
+/* Close the window. Never waits: the compositor takes it off the screen
+   and frees it on its next frame. Do not use `w` afterwards. */
+void wm_close(struct window *w);
+
+/* Print the windows, from the bottom one to the top one. */
+void wm_list(void);
+```
+
+Create `src/wm.c`:
+
+```c title="src/wm.c"
+#include "wm.h"
+#include "bmp.h"
+#include "console.h"
+#include "heap.h"
+#include "keyboard.h"
+#include "lock.h"
+#include "mouse.h"
+#include "mutex.h"
+#include "print.h"
+#include "rtc.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+#define TITLE_H    24               /* the title bar, above the drawing area   */
+#define BORDER     3                /* the frame on the other three sides      */
+#define SHADOW     6                /* how far the shadow reaches right and down */
+#define CLOSE_SIZE 16
+#define TOP_BAR    28               /* the bar along the top of the desktop    */
+
+struct window {
+    int id;
+    char title[32];
+    int x, y;                       /* the frame's top left corner, on the screen */
+    struct canvas content;          /* the drawing area, kmalloc'd               */
+    volatile uint64_t drawn;        /* wm_show adds one                          */
+    uint64_t shown;                 /* `drawn` when we last put it on the screen */
+    volatile bool close_requested;  /* its close box was clicked                 */
+    volatile bool closed;           /* wm_close: take it away and free it        */
+    bool closable;                  /* has a close box (the terminal has not)    */
+    bool ours;                      /* the desktop itself drew it: close it at once */
+    struct window *next;            /* the window just above this one            */
+};
+
+static struct mutex wm_lock;        /* guards the list, and every window's x and y */
+static struct window *bottom;       /* the list, bottom window first; the last one is
+                                       on top, and gets the keys                  */
+static struct window *terminal;     /* where the shell is                         */
+static struct canvas *back;         /* gfx's back buffer                          */
+static struct canvas background;    /* wallpaper and top bar, made once           */
+static volatile bool running, stopping;
+static int next_id = 1;
+
+static int frame_width(const struct window *w)  { return w->content.width + 2 * BORDER; }
+static int frame_height(const struct window *w) { return w->content.height + TITLE_H + BORDER; }
+
+/* ---- Damage: the parts of the screen to compose again ---------------------- */
+
+struct rect { int x, y, w, h; };
+#define MAX_DAMAGE 16
+static struct rect damage[MAX_DAMAGE];
+static int damage_count;
+
+static void add_damage(int x, int y, int w, int h) {
+    if (damage_count == MAX_DAMAGE) {
+        /* No room: make one rectangle around all of them. It covers more
+           than needed, but only costs a little extra copying. */
+        int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        for (int i = 0; i < damage_count; i++) {
+            struct rect *r = &damage[i];
+            if (r->x < x0) x0 = r->x;
+            if (r->y < y0) y0 = r->y;
+            if (r->x + r->w > x1) x1 = r->x + r->w;
+            if (r->y + r->h > y1) y1 = r->y + r->h;
+        }
+        damage[0] = (struct rect){ x0, y0, x1 - x0, y1 - y0 };
+        damage_count = 1;
+        return;
+    }
+    damage[damage_count++] = (struct rect){ x, y, w, h };
+}
+
+static void damage_window(const struct window *w) {
+    add_damage(w->x, w->y, frame_width(w) + SHADOW, frame_height(w) + SHADOW);
+}
+
+/* ---- Keys: the keyboard interrupt hands us keys for other windows ---------- */
+
+#define KEY_QUEUE 64
+static int keys[KEY_QUEUE];
+static uint32_t keys_head, keys_tail;
+static struct lock keys_lock;       /* a spinlock: the interrupt handler takes it */
+static volatile bool terminal_on_top = true;
+
+/* Runs in the keyboard interrupt, so it must not sleep or take wm_lock.
+   It only looks at one flag, and queues the key for the compositor. */
+static bool key_sink(int key) {
+    if (terminal_on_top) return false;      /* the shell reads it, as before */
+    lock_acquire(&keys_lock);
+    uint32_t next = (keys_head + 1) % KEY_QUEUE;
+    if (next != keys_tail) {
+        keys[keys_head] = key;
+        keys_head = next;
+    }
+    lock_release(&keys_lock);
+    return true;
+}
+
+static bool take_key(int *key) {
+    lock_acquire(&keys_lock);
+    bool have = keys_head != keys_tail;
+    if (have) {
+        *key = keys[keys_tail];
+        keys_tail = (keys_tail + 1) % KEY_QUEUE;
+    }
+    lock_release(&keys_lock);
+    return have;
+}
+
+/* ---- Composing: wallpaper, then windows from the bottom up ------------------ */
+
+static void draw_window(struct canvas *on, const struct window *w, bool on_top, int ox, int oy) {
+    int x = w->x - ox, y = w->y - oy, fw = frame_width(w), fh = frame_height(w);
+    gfx_fill_alpha(on, x + SHADOW, y + SHADOW, fw, fh, RGB(0, 0, 0), 90);
+    gfx_fill(on, x, y, fw, fh, on_top ? RGB(37, 99, 235) : RGB(71, 85, 105));
+    gfx_text(on, x + 10, y + 8, w->title, RGB(255, 255, 255), 1);
+    if (w->closable) {
+        int cx = x + fw - CLOSE_SIZE - 5, cy = y + 4;
+        gfx_fill(on, cx, cy, CLOSE_SIZE, CLOSE_SIZE, RGB(239, 68, 68));
+        gfx_line(on, cx + 4, cy + 4, cx + 11, cy + 11, RGB(255, 255, 255));
+        gfx_line(on, cx + 11, cy + 4, cx + 4, cy + 11, RGB(255, 255, 255));
+    }
+    gfx_blit(on, x + BORDER, y + TITLE_H, &w->content);
+}
+
+/* Build the rectangle r again in the back buffer, and show it. Everything
+   is drawn on `view`, a part of the back buffer that is exactly r, so
+   nothing can spill outside it. */
+static void compose(struct rect r) {
+    struct canvas view = gfx_part(back, r.x, r.y, r.w, r.h);
+    if (view.width == 0) return;
+    size_t offset = (size_t)(view.pixels - back->pixels);      /* where the part starts */
+    int x = (int)(offset % (size_t)back->pitch), y = (int)(offset / (size_t)back->pitch);
+
+    struct canvas wallpaper = gfx_part(&background, x, y, view.width, view.height);
+    gfx_blit(&view, 0, 0, &wallpaper);
+    for (struct window *w = bottom; w; w = w->next) draw_window(&view, w, w->next == NULL, x, y);
+    gfx_present(x, y, view.width, view.height);
+}
+
+/* ---- Windows ----------------------------------------------------------------- */
+
+static struct window *top_window(void) {
+    struct window *w = bottom;
+    while (w && w->next) w = w->next;
+    return w;
+}
+
+/* Move w to the top of the pile. Both it and the old top window change
+   colour, so both need drawing again. */
+static void raise(struct window *w) {
+    struct window *old_top = top_window();
+    if (old_top == w) return;
+    struct window **p = &bottom;
+    while (*p != w) p = &(*p)->next;
+    *p = w->next;                   /* take it out ... */
+    w->next = NULL;
+    old_top->next = w;              /* ... and put it after the old top */
+    damage_window(old_top);
+    damage_window(w);
+}
+
+/* The top-most window whose frame contains (x, y), or NULL. */
+static struct window *window_at(int x, int y) {
+    struct window *hit = NULL;
+    for (struct window *w = bottom; w; w = w->next) {
+        if (x >= w->x && y >= w->y && x < w->x + frame_width(w) && y < w->y + frame_height(w)) hit = w;
+    }
+    return hit;
+}
+
+struct window *wm_open(const char *title, int x, int y, int width, int height) {
+    if (!running || width <= 0 || height <= 0 || width > 4096 || height > 4096) return NULL;
+    struct window *w = kmalloc(sizeof(*w));
+    uint32_t *pixels = kmalloc((size_t)width * height * 4);
+    if (w == NULL || pixels == NULL) {
+        kfree(w);
+        kfree(pixels);
+        return NULL;
+    }
+    memset(w, 0, sizeof(*w));
+    size_t length = strlen(title);
+    if (length >= sizeof(w->title)) length = sizeof(w->title) - 1;
+    memcpy(w->title, title, length);
+    w->x = x;
+    w->y = y < TOP_BAR ? TOP_BAR : y;
+    w->content = (struct canvas){ pixels, width, height, width };
+    gfx_fill(&w->content, 0, 0, width, height, RGB(255, 255, 255));
+    w->closable = true;
+
+    mutex_lock(&wm_lock);
+    w->id = next_id++;
+    struct window *old_top = top_window();
+    if (old_top) {
+        old_top->next = w;          /* a new window opens on top */
+        damage_window(old_top);
+    } else {
+        bottom = w;
+    }
+    damage_window(w);
+    mutex_unlock(&wm_lock);
+    return w;
+}
+
+struct canvas *wm_canvas(struct window *w) {
+    return &w->content;
+}
+
+void wm_show(struct window *w) {
+    __atomic_add_fetch(&w->drawn, 1, __ATOMIC_RELEASE);
+}
+
+bool wm_close_requested(struct window *w) {
+    return w->close_requested;
+}
+
+void wm_close(struct window *w) {
+    w->closed = true;               /* the compositor does the rest */
+}
+
+void wm_list(void) {
+    if (!running) {
+        kprintf("The desktop is not running (type desktop to start it)\n");
+        return;
+    }
+    mutex_lock(&wm_lock);
+    for (struct window *w = bottom; w; w = w->next) {
+        kprintf("  %d  %s: at %d,%d, %d x %d pixels%s\n", w->id, w->title, w->x, w->y,
+                w->content.width, w->content.height, w->next ? "" : " (on top)");
+    }
+    mutex_unlock(&wm_lock);
+}
+
+/* ---- The mouse --------------------------------------------------------------- */
+
+static struct window *dragging;     /* the window whose title bar is held */
+static int drag_dx, drag_dy;        /* where in the frame it was grabbed  */
+static uint8_t last_buttons;
+
+static void handle_mouse(const struct mouse_event *e) {
+    bool pressed = (e->buttons & MOUSE_LEFT) && !(last_buttons & MOUSE_LEFT);
+    last_buttons = e->buttons;
+    if (pressed) {
+        struct window *w = window_at(e->x, e->y);
+        if (w) {
+            raise(w);                                       /* a click brings it to the front */
+            int close_x = w->x + frame_width(w) - CLOSE_SIZE - 5;
+            bool on_close = w->closable && e->x >= close_x && e->x < close_x + CLOSE_SIZE &&
+                            e->y >= w->y + 4 && e->y < w->y + 4 + CLOSE_SIZE;
+            if (on_close) {
+                w->close_requested = true;
+                if (w->ours) w->closed = true;
+            } else if (e->y < w->y + TITLE_H) {
+                dragging = w;
+                drag_dx = e->x - w->x;
+                drag_dy = e->y - w->y;
+            }
+        }
+    } else if (!(e->buttons & MOUSE_LEFT)) {
+        dragging = NULL;
+    } else if (dragging) {
+        int x = e->x - drag_dx, y = e->y - drag_dy;
+        if (y < TOP_BAR) y = TOP_BAR;                       /* keep the title bar reachable */
+        if (x != dragging->x || y != dragging->y) {
+            damage_window(dragging);                        /* where it was ... */
+            dragging->x = x;
+            dragging->y = y;
+            damage_window(dragging);                        /* ... and where it is now */
+        }
+    }
+    gfx_cursor(e->x, e->y, true);
+}
+
+/* ---- The compositor thread ----------------------------------------------------- */
+
+/* One frame: tidy up, take input, and compose what changed. */
+static void frame(void) {
+    mutex_lock(&wm_lock);
+
+    /* Free the windows that were closed since the last frame. */
+    for (struct window **p = &bottom; *p; ) {
+        struct window *w = *p;
+        if (w->closed) {
+            *p = w->next;
+            damage_window(w);
+            if (dragging == w) dragging = NULL;
+            struct window *new_top = top_window();
+            if (new_top) damage_window(new_top);            /* it changes colour */
+            kfree(w->content.pixels);
+            kfree(w);
+        } else {
+            p = &w->next;
+        }
+    }
+
+    struct mouse_event e;
+    while (mouse_poll(&e)) handle_mouse(&e);
+    terminal_on_top = top_window() == terminal;
+
+    int key;
+    while (take_key(&key)) {
+        /* Keys for the top window. Our own windows have no use for them
+           yet; step 56 hands them to the program that owns the window. */
+    }
+
+    /* The terminal's drawing area changes whenever the console draws. */
+    terminal->drawn = console_changes();
+    for (struct window *w = bottom; w; w = w->next) {
+        uint64_t drawn = __atomic_load_n(&w->drawn, __ATOMIC_ACQUIRE);
+        if (drawn != w->shown) {
+            w->shown = drawn;
+            add_damage(w->x + BORDER, w->y + TITLE_H, w->content.width, w->content.height);
+        }
+    }
+
+    for (int i = 0; i < damage_count; i++) compose(damage[i]);
+    damage_count = 0;
+    mutex_unlock(&wm_lock);
+}
+
+/* The wallpaper, scaled to the screen, with a see-through bar on top. */
+static void make_background(void) {
+    struct canvas picture;
+    if (bmp_load_file("/pictures/wallpaper.bmp", &picture) == NULL) {
+        gfx_image(&background, 0, 0, background.width, background.height, &picture);
+        kfree(picture.pixels);
+    } else {
+        for (int y = 0; y < background.height; y++) {         /* no wallpaper: a gradient */
+            int t = y * 255 / background.height;
+            gfx_fill(&background, 0, y, background.width, 1, RGB(20 + t / 4, 30 + t / 5, 70 + t / 3));
+        }
+    }
+    gfx_fill_alpha(&background, 0, 0, background.width, TOP_BAR, RGB(0, 0, 0), 150);
+    gfx_text(&background, 12, 10, "My OS", RGB(255, 255, 255), 1);
+    gfx_text(&background, 120, 10,
+             "Drag a window by its title bar. Click one to bring it to the front. "
+             "Type desktop in the terminal to leave.",
+             RGB(200, 200, 200), 1);
+}
+
+/* An example window drawn by a thread of its own: a clock. */
+static void clock_main(void *arg) {
+    struct window *w = arg;
+    struct canvas *c = wm_canvas(w);
+    int last_second = -1;
+    while (!wm_close_requested(w)) {
+        struct date_time t;
+        rtc_read(&t);
+        if (t.second != last_second) {
+            last_second = t.second;
+            char time[9] = "00:00:00", date[11] = "0000-00-00";
+            time[0] += t.hour / 10;   time[1] += t.hour % 10;
+            time[3] += t.minute / 10; time[4] += t.minute % 10;
+            time[6] += t.second / 10; time[7] += t.second % 10;
+            date[0] += t.year / 1000; date[1] += t.year / 100 % 10;
+            date[2] += t.year / 10 % 10; date[3] += t.year % 10;
+            date[5] += t.month / 10;  date[6] += t.month % 10;
+            date[8] += t.day / 10;    date[9] += t.day % 10;
+            gfx_fill(c, 0, 0, c->width, c->height, RGB(15, 23, 42));
+            gfx_text(c, (c->width - gfx_text_width(time, 3)) / 2, 16, time, RGB(255, 255, 255), 3);
+            gfx_text(c, (c->width - gfx_text_width(date, 1)) / 2, 58, date, RGB(148, 163, 184), 1);
+            wm_show(w);
+        }
+        thread_sleep(100);
+    }
+    wm_close(w);
+}
+
+/* A window the desktop draws once and owns: a picture. */
+static void open_picture(void) {
+    struct canvas badge;
+    if (bmp_load_file("/pictures/badge.bmp", &badge) != NULL) return;
+    struct window *w = wm_open("Picture", 1030, 170, 160, 160);
+    if (w) {
+        struct canvas *c = wm_canvas(w);
+        gfx_fill(c, 0, 0, c->width, c->height, RGB(241, 245, 249));
+        gfx_image(c, 16, 16, badge.width, badge.height, &badge);
+        w->ours = true;
+        wm_show(w);
+    }
+    kfree(badge.pixels);
+}
+
+static void wm_main(void *arg) {
+    (void)arg;
+    make_background();
+    terminal = wm_open("Terminal", 40, 60, 56 * 16, 20 * 16);   /* 56 x 20 characters */
+    if (terminal == NULL) {                             /* no memory: give up */
+        gfx_end();
+        running = false;
+        return;
+    }
+    terminal->closable = false;
+    console_set_target(&terminal->content);
+    keyboard_set_sink(key_sink);
+    open_picture();
+    struct window *clock = wm_open("Clock", 1030, 50, 220, 84);
+    if (clock) thread_create("clock", clock_main, clock);
+    /* New windows open on top. Put the terminal back there, so that
+       what you type still goes to the shell. */
+    mutex_lock(&wm_lock);
+    raise(terminal);
+    mutex_unlock(&wm_lock);
+    int x, y;
+    mouse_where(&x, &y);
+    add_damage(0, 0, back->width, back->height);         /* the first frame: everything */
+    gfx_cursor(x, y, true);
+
+    for (;;) {
+        if (stopping) {
+            /* Ask every window but the terminal to close. Our own ones
+               close at once; the others when their threads see it. */
+            mutex_lock(&wm_lock);
+            for (struct window *w = bottom; w; w = w->next) {
+                if (w == terminal) continue;
+                w->close_requested = true;
+                if (w->ours) w->closed = true;
+            }
+            bool only_terminal = bottom == terminal && terminal->next == NULL;
+            mutex_unlock(&wm_lock);
+            if (only_terminal) break;
+        }
+        frame();
+        thread_sleep(10);                               /* up to 100 frames a second */
+    }
+
+    keyboard_set_sink(NULL);
+    console_set_target(NULL);                           /* before freeing its canvas */
+    kfree(terminal->content.pixels);
+    kfree(terminal);
+    bottom = terminal = NULL;
+    dragging = NULL;
+    gfx_end();
+    running = false;
+}
+
+bool wm_start(void) {
+    if (running) return false;
+    back = gfx_begin();
+    if (back == NULL) return false;
+    if (background.pixels == NULL) {                   /* made the first time, then kept */
+        background.pixels = kmalloc((size_t)back->width * back->height * 4);
+        if (background.pixels == NULL) {
+            gfx_end();
+            return false;
+        }
+        background.width = back->width;
+        background.height = back->height;
+        background.pitch = back->width;
+    }
+    stopping = false;
+    running = true;
+    thread_create("wm", wm_main, NULL);
+    return true;
+}
+
+void wm_stop(void) {
+    stopping = true;
+}
+
+bool wm_running(void) {
+    return running;
+}
+```
+
+<ExampleFile path="step-55/src/wm.c" />
+
+<CodeInfo>
+<What>
+- **`struct window`** holds the title, the frame's position, the drawing area as a canvas of its own, and counters: `wm_show` adds one to `drawn`, and the compositor remembers in `shown` what it last put on the screen. `next` points to the window just above; the list runs from the bottom window to the top one, and the top one is focused.
+- **Damage**: `add_damage` keeps up to 16 rectangles. When there is no room it merges them all into one around them; that copies more than needed, but is always correct.
+- **Keys**: `key_sink` runs in the keyboard interrupt. While the terminal is on top it returns false, and the shell gets the key as always. Otherwise it queues the key and returns true. `take_key` empties the queue on the compositor's side.
+- **`draw_window`** draws a shadow (black with alpha 90, offset 6 pixels), the frame (blue on top, grey otherwise), the title, a red close box with a cross, and then copies the window's canvas into the frame.
+- **`compose`** builds one rectangle: it makes `view`, the part of the back buffer that is exactly the rectangle, copies the same part of the background into it, draws every window from the bottom up with positions shifted by the rectangle's corner, and presents it.
+- **`raise`** moves a window to the end of the list. **`window_at`** finds the top-most window under a point by walking the whole list and keeping the last hit.
+- **`handle_mouse`**: a left press raises the window under the pointer, then either requests a close (on the close box), starts a drag (on the title bar), or does nothing more. While dragging, each movement damages the old and new places. The title bar can't go above the top bar, so it can always be grabbed again.
+- **`frame`**: under `wm_lock`, free windows that were closed, handle all mouse events, note whether the terminal is on top, empty the key queue (nothing reads it yet; step 56 does), mark changed windows as damaged, and compose.
+- **`make_background`** scales `wallpaper.bmp` to the screen (or draws a gradient if there is none) and adds a see-through top bar with a hint. It is made once, then only copied.
+- **`clock_main`** is an example window owner: a thread that draws the time once a second until its close box is clicked, then calls `wm_close`. **`open_picture`** opens a window that the desktop draws once and owns (`ours`), so it closes at once.
+- **`wm_main`** is the compositor thread: it opens the terminal (with no close box), points the console and the keyboard sink at it, opens the picture and the clock, raises the terminal so that typing still goes to the shell, and runs `frame` every 10 ms. When asked to stop, it asks every other window to close, waits until only the terminal is left, and gives everything back.
+- **`wm_start`** takes the screen with `gfx_begin` and allocates the background; **`wm_stop`** only sets a flag, so the shell never waits for the compositor.
+</What>
+<Why>
+**Why a compositor thread, and not drawing in `wm_show`?** Composing in one place, at most 100 times a second, merges many changes into one frame: the shell may print 50 lines in a millisecond, but the screen is built once. It also means only one thread ever writes to the back buffer and the screen.
+
+**Why does the shell run the `desktop` command and return straight away?** The desktop runs in its own thread, and the shell carries on in the terminal window. `desktop` again only asks it to stop; the compositor finishes the job.
+
+**Why does the compositor wait for the other windows before it stops?** The clock thread may be drawing in its canvas right now. If the compositor freed the canvas, the clock would write into freed memory. So the compositor asks, and only frees a window after its owner has said `wm_close`, which it does last.
+
+**Why is `terminal->drawn = console_changes()` safe without a lock?** The compositor only compares it with the last value it showed. A change that is counted a moment late just shows on the next frame.
+
+**Why the `ours` flag?** The picture window has no thread of its own to see `close_requested` and answer with `wm_close`. The desktop drew it, so the desktop may close it at once.
+</Why>
+</CodeInfo>
+
+## The commands: src/cmd_gfx.c
+
+Include `wm.h` after `bmp.h`:
+
+```c title="src/cmd_gfx.c"
+#include "bmp.h"
+#include "wm.h"
+```
+
+Add the two commands before the table:
+
+```c title="src/cmd_gfx.c"
+/* ---- desktop: windows (step 55) ------------------------------------------ */
+
+static void cmd_desktop(int argc, char **argv) {
+    (void)argc; (void)argv;
+    if (wm_running()) {
+        wm_stop();                  /* the shell goes back to the whole screen */
+        return;
+    }
+    if (!wm_start()) shell_error("desktop: the screen is in use, or there is no memory\n");
+}
+
+static void cmd_windows(int argc, char **argv) {
+    (void)argc; (void)argv;
+    wm_list();
+```
+```c title="src/cmd_gfx.c"
+}
+```
+
+and add them to the table, after `view`:
+
+```c title="src/cmd_gfx.c"
+    { "desktop", "desktop",         "start the desktop, or leave it",           NEEDS_NOTHING, cmd_desktop },
+    { "windows", "windows",         "list the desktop's windows",               NEEDS_NOTHING, cmd_windows },
+```
+
+## Build and run
+
+Copy `wallpaper.bmp` into `root/pictures` (it is in the step's folder, or make it with `tools/make_pictures.py`). Run `make run`, then type `desktop`. Drag the clock by its title bar, and type `windows` in the terminal:
+
+<img src={desktopScreenshot} alt="The desktop: a sunset wallpaper, a see-through top bar, the blue terminal window showing the windows command, a picture window with the badge, and the clock moved lower down" style={{ width: "100%", borderRadius: "6px" }} />
+
+<Checkpoint>
+```text
+root:/home> desktop
+root:/home> windows
+  2  Picture: at 1030,170, 160 x 160 pixels
+  3  Clock: at 1030,550, 220 x 84 pixels
+  1  Terminal: at 40,60, 896 x 320 pixels (on top)
+```
+- The clock is at 1030,550 because it was dragged down; it opened at 1030,50.
+- Click the clock or the picture: it comes to the front, the terminal's title bar turns grey, and typing goes nowhere (the clock has no use for keys). Click the terminal to type again.
+- Click the picture's red box: it closes at once. The terminal has no close box.
+</Checkpoint>
+
+Type `desktop` again. The clock's thread sees the request, closes its window, and the shell gets the whole screen back, with everything it printed:
+
+<Checkpoint>
+```text
+root:/home> windows
+  2  Picture: at 1030,170, 160 x 160 pixels
+  3  Clock: at 1030,550, 220 x 84 pixels
+  1  Terminal: at 40,60, 896 x 320 pixels (on top)
+root:/home> desktop
+root:/home>
+```
+- The console goes back to 80 x 50 characters, and shows the lines that were above the terminal window's view again.
+- `gfx`, `paint` and `view` say the screen is in use while the desktop runs, because the desktop holds it through `gfx_begin`.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **The terminal window stays blank or never updates**: the compositor only shows the terminal when `console_changes()` moves. Check that `fill_rect`, `invert_cell` and `scroll` count changes, and that `console_set_target` unpauses the console.
+- **Typing goes nowhere after `desktop`**: a new window took the top place after the terminal. `wm_main` must raise the terminal after opening the other windows.
+- **A dragged window leaves a trail**: damage the window's old place before moving it, and its new place after.
+- **Shadows get darker and darker**: a shadow was blended twice over the same pixels. Compose starts each rectangle from the background, so this means something drew on the back buffer outside `compose`.
+- **The kernel freezes when a key is pressed with another window on top**: `key_sink` runs in an interrupt and must not take `wm_lock`, which can sleep. Only `keys_lock`, a spinlock, is allowed there.
+- **A crash after closing the clock**: something used the window after `wm_close`. Only the compositor frees windows, and only after `closed` is set.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+On real systems the window manager and compositor are **user programs** (a Wayland compositor such as Mutter or KWin, or Windows' DWM), and the kernel's part is the graphics driver, shared memory and the input devices. Windows' canvases live in **GPU memory**, and the GPU composites them, with effects, at the monitor's refresh rate, in step with **vsync**. A compositor sleeps until something happens instead of looking every 10 ms. Real window managers also handle keyboard focus apart from stacking order, resize windows, minimise and maximise them, and support several monitors with different scales.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A compositing window system gives each window its own canvas and builds the screen from them, bottom window first; covered windows lose nothing.
+- Damage tracking composes only the rectangles that changed: content that was redrawn, and the old and new places of anything that moved.
+- Drawing each damaged rectangle through a clipped part of the back buffer keeps every window, shadow and title inside it.
+- The list of windows is guarded by a mutex; the keyboard interrupt only reads a flag and uses a spinlock-protected queue.
+- Closing never waits: the owner marks its window closed, and the compositor frees it on its next frame, so no one uses freed memory.
+- The shell keeps working inside a window because the console can draw on any surface and keeps its text.
+</Summary>
+
+Next, in [step 56](/build/let-programs-open-windows), user programs get system calls to open windows of their own and draw in them.

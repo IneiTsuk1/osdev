@@ -1,0 +1,613 @@
+---
+title: "Step 53: Add a mouse pointer"
+description: "Switch on the PS/2 mouse through the 8042 controller, decode its 3-byte movement packets in the IRQ 12 handler, share port 0x60 with the keyboard, draw an arrow pointer that never touches the back buffer, and paint with the mouse."
+type: guide
+difficulty: advanced
+category: graphics
+order: 53
+estimatedTime: 60
+architecture: x86-64
+prerequisites:
+  - draw-fast-with-a-back-buffer
+related:
+  - graphics
+  - keyboard
+  - interrupt-controllers
+sources:
+  - title: OSDev Wiki – PS/2 Mouse
+    url: https://wiki.osdev.org/PS2_Mouse
+  - title: OSDev Wiki – Mouse Input
+    url: https://wiki.osdev.org/Mouse
+  - title: OSDev Wiki – "8042" PS/2 Controller
+    url: https://wiki.osdev.org/I8042_PS/2_Controller
+  - title: The PS/2 Mouse Interface (Adam Chapweske)
+    url: https://users.utcluj.ro/~baruch/sie/labor/PS2/PS-2_Mouse_Interface.htm
+---
+
+import paintScreenshot from '../../assets/build/paint-step-53.png'
+
+<LearningObjectives title="In this step you will">
+- Turn on the **second port** of the 8042 PS/2 controller, where the mouse lives, and tell the mouse to start **reporting**.
+- Decode the mouse's **3-byte packets**: buttons, and movement as 9-bit signed numbers.
+- Share **port 0x60** between the keyboard and the mouse, using the controller's status register.
+- Keep the pointer's position inside the screen, and queue movements for whoever reads them.
+- Draw an **arrow pointer** on the screen only, never in the back buffer, and redraw it when the picture under it changes.
+- Write **`paint`**: draw with the left button, erase with the right one, pick colours from a palette.
+</LearningObjectives>
+
+## How the PS/2 mouse talks
+
+You met the 8042 PS/2 controller in [step 9](/build/read-the-keyboard): the keyboard sends scan codes through it, and they arrive on I/O port `0x60` with IRQ 1. The controller has a **second port**, often called the auxiliary port, and a PS/2 mouse plugs into that one. Its bytes arrive through the **same** port `0x60`, but with **IRQ 12**. QEMU emulates a PS/2 mouse on that port, and so do many PCs, for USB mice too, through "legacy USB" emulation in the firmware.
+
+After it is reset, a mouse sends nothing. We have to:
+
+1. Turn the second port on (controller command `0xA8`), make sure its clock runs, and enable its interrupt in the controller's **configuration byte**.
+2. Send the mouse **Set defaults** (`0xF6`) and **Enable data reporting** (`0xF4`). A byte for the mouse goes through the controller: write `0xD4` to port `0x64` first, and the next byte written to `0x60` goes to the mouse instead of the keyboard. The mouse answers each command with `0xFA` (acknowledge).
+
+From then on, every time the mouse moves or a button changes, it sends a **packet** of 3 bytes:
+
+| Byte | Bits |
+| --- | --- |
+| 0 | bit 0 left button, bit 1 right, bit 2 middle, **bit 3 always 1**, bit 4 X sign, bit 5 Y sign, bit 6 X overflow, bit 7 Y overflow |
+| 1 | X movement: the low 8 bits |
+| 2 | Y movement: the low 8 bits, **up is positive** |
+
+The movements are **relative**: how far the mouse moved since the last packet, not where it is. With the sign bit from byte 0 as a ninth bit, each is a number from -256 to 255. We add them up to know where the pointer is, and keep it on the screen.
+
+<Diagram caption="From a hand movement to a pointer on the screen." chart={`
+flowchart LR
+  M[Mouse] -->|3-byte packet| C[8042 controller]
+  C -->|IRQ 12| H[mouse_irq]
+  H -->|x, y, buttons| Q[Event queue]
+  Q -->|mouse_poll| P[paint or the desktop]
+  P -->|gfx_cursor| S[Screen]
+`} />
+
+<LearnMore slugs={['keyboard', 'interrupt-controllers']} />
+
+## The mouse driver: src/mouse.h and src/mouse.c
+
+Create `src/mouse.h`:
+
+```c title="src/mouse.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Mouse buttons, as bits of mouse_event.buttons. */
+#define MOUSE_LEFT   1
+#define MOUSE_RIGHT  2
+#define MOUSE_MIDDLE 4
+
+/* Where the mouse is after one movement, and which buttons are down. */
+struct mouse_event {
+    int x, y;                       /* on the screen: 0,0 is the top left */
+    uint8_t buttons;
+};
+
+/* Find the PS/2 mouse, switch it on, and keep its position inside a
+   screen of width x height pixels, starting in the middle. Returns false
+   if no mouse answered. */
+bool mouse_init(int width, int height);
+
+/* Take the next movement or button change, if any. */
+bool mouse_poll(struct mouse_event *e);
+```
+
+Create `src/mouse.c`:
+
+```c title="src/mouse.c"
+#include "mouse.h"
+#include "io.h"
+#include "irq.h"
+#include "lock.h"
+
+/* The PS/2 controller (an "8042") has two ports: the keyboard, and an
+   auxiliary port for the mouse. Both send their bytes through port 0x60;
+   the status register says whose byte is waiting. */
+#define PS2_DATA    0x60
+#define PS2_STATUS  0x64            /* reading 0x64 gives the status ... */
+#define PS2_COMMAND 0x64            /* ... writing it sends a command    */
+
+#define STATUS_OUTPUT_FULL 0x01     /* a byte is waiting for us in 0x60  */
+#define STATUS_INPUT_FULL  0x02     /* the controller has not taken our last byte yet */
+#define STATUS_FROM_MOUSE  0x20     /* the waiting byte came from the mouse */
+
+#define CMD_READ_CONFIG   0x20
+#define CMD_WRITE_CONFIG  0x60
+#define CMD_ENABLE_MOUSE  0xA8      /* switch the auxiliary port on      */
+#define CMD_TO_MOUSE      0xD4      /* the next byte goes to the mouse   */
+
+#define CONFIG_MOUSE_IRQ   0x02     /* raise IRQ 12 for mouse bytes      */
+#define CONFIG_MOUSE_CLOCK 0x20     /* set: the mouse port's clock is off */
+
+#define MOUSE_SET_DEFAULTS 0xF6
+#define MOUSE_ENABLE       0xF4     /* start sending movement packets    */
+#define MOUSE_ACK          0xFA
+
+static int screen_width, screen_height;
+static int x, y;
+static uint8_t buttons;
+
+/* Movements wait here until mouse_poll takes them. */
+#define QUEUE_SIZE 64
+static struct mouse_event queue[QUEUE_SIZE];
+static uint32_t head, tail;
+static struct lock mouse_lock;      /* the IRQ may run on another CPU than mouse_poll */
+
+/* Wait (a little, not for ever) until we may write, or until a byte comes. */
+static bool can_write(void) {
+    for (int i = 0; i < 100000; i++) {
+        if (!(inb(PS2_STATUS) & STATUS_INPUT_FULL)) return true;
+    }
+    return false;
+}
+
+static bool can_read(void) {
+    for (int i = 0; i < 100000; i++) {
+        if (inb(PS2_STATUS) & STATUS_OUTPUT_FULL) return true;
+    }
+    return false;
+}
+
+static void controller_command(uint8_t command) {
+    can_write();
+    outb(PS2_COMMAND, command);
+}
+
+/* Send one byte to the mouse and wait for its "got it" (0xFA). */
+static bool mouse_command(uint8_t byte) {
+    controller_command(CMD_TO_MOUSE);
+    can_write();
+    outb(PS2_DATA, byte);
+    return can_read() && inb(PS2_DATA) == MOUSE_ACK;
+}
+
+/* A movement packet is 3 bytes:
+     byte 0: bit 0 left, bit 1 right, bit 2 middle button, bit 3 always 1,
+             bit 4 X is negative, bit 5 Y is negative, bits 6-7 overflow
+     byte 1: X movement, the low 8 bits of a 9-bit number
+     byte 2: Y movement, the same, with up as positive */
+static uint8_t packet[3];
+static int got;                     /* bytes of the packet so far */
+
+static void mouse_irq(void) {
+    uint8_t status = inb(PS2_STATUS);
+    if (!(status & STATUS_OUTPUT_FULL) || !(status & STATUS_FROM_MOUSE)) return;
+    uint8_t byte = inb(PS2_DATA);
+
+    /* Bit 3 of the first byte is always set. If a byte was ever lost, the
+       next "first" byte may really be a movement byte: wait for one with
+       bit 3 set, to get back in step. */
+    if (got == 0 && !(byte & 0x08)) return;
+    packet[got++] = byte;
+    if (got < 3) return;
+    got = 0;
+    if (packet[0] & 0xC0) return;   /* it moved too far to count: skip it */
+
+    /* Put the sign bit in front of the 8 bits, making -256 .. 255. */
+    int dx = packet[1] - ((packet[0] << 4) & 0x100);
+    int dy = packet[2] - ((packet[0] << 3) & 0x100);
+
+    lock_acquire(&mouse_lock);
+    x += dx;
+    y -= dy;                        /* the mouse says up; the screen counts down */
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= screen_width) x = screen_width - 1;
+    if (y >= screen_height) y = screen_height - 1;
+    buttons = packet[0] & 0x07;
+    uint32_t next = (head + 1) % QUEUE_SIZE;
+    if (next != tail) {             /* full: drop it, the next one has the position too */
+        queue[head] = (struct mouse_event){ x, y, buttons };
+        head = next;
+    }
+    lock_release(&mouse_lock);
+}
+
+bool mouse_init(int width, int height) {
+    screen_width = width;
+    screen_height = height;
+    x = width / 2;
+    y = height / 2;
+
+    controller_command(CMD_ENABLE_MOUSE);
+    controller_command(CMD_READ_CONFIG);
+    if (!can_read()) return false;
+    uint8_t config = inb(PS2_DATA);
+    config &= ~(CONFIG_MOUSE_CLOCK | CONFIG_MOUSE_IRQ);     /* clock on, no IRQ yet */
+    controller_command(CMD_WRITE_CONFIG);
+    can_write();
+    outb(PS2_DATA, config);
+
+    /* Talk to the mouse with its IRQ off, so the answers wait for us in
+       0x60 instead of going to mouse_irq. */
+    if (!mouse_command(MOUSE_SET_DEFAULTS) || !mouse_command(MOUSE_ENABLE)) return false;
+
+    while (inb(PS2_STATUS) & STATUS_OUTPUT_FULL) inb(PS2_DATA);   /* throw away leftovers */
+    controller_command(CMD_WRITE_CONFIG);
+    can_write();
+    outb(PS2_DATA, config | CONFIG_MOUSE_IRQ);
+    irq_register(12, mouse_irq);                    /* IRQ 12 is the mouse */
+    return true;
+}
+
+bool mouse_poll(struct mouse_event *e) {
+    lock_acquire(&mouse_lock);
+    bool have = head != tail;
+    if (have) {
+        *e = queue[tail];
+        tail = (tail + 1) % QUEUE_SIZE;
+    }
+    lock_release(&mouse_lock);
+    return have;
+}
+```
+
+<CodeInfo>
+<What>
+- **`can_write`** waits until the controller has taken our last byte (status bit 1 clear); **`can_read`** waits until a byte has arrived (status bit 0 set). Both give up after a while, so a missing mouse cannot hang the boot.
+- **`mouse_command`** sends `0xD4` to the controller, the byte to the mouse, and checks for the `0xFA` acknowledgement.
+- **`mouse_init`** enables the second port, reads the configuration byte, clears the "clock off" bit and the IRQ bit, sends Set defaults and Enable reporting, throws away any bytes left over, and only then turns the IRQ on and registers `mouse_irq` for IRQ 12.
+- **`mouse_irq`** reads one byte per interrupt. It collects three into `packet`, skips packets that overflowed, turns the movements into signed numbers, moves the pointer (with Y turned round), and queues an event.
+- **`mouse_poll`** takes the oldest event from the queue, like `keyboard_poll` does for keys.
+</What>
+<Why>
+**Why talk to the mouse with its IRQ off?** The answers (`0xFA`) come back through port `0x60`. If IRQ 12 were already on, `mouse_irq` would take them as if they were movement bytes, and `mouse_command` would wait for an answer that never comes. With the IRQ off, the byte stays in `0x60` until we read it.
+
+**Why check bit 3 of the first byte?** If a byte is ever lost, every later packet would be read starting at the wrong byte, and the pointer would jump about for ever. Bit 3 of byte 0 is always 1, so a "first" byte without it cannot be a first byte. Skipping until one has it gets us back in step most of the time. (A movement byte can also have bit 3 set by chance, so this is a heuristic, which is why real drivers also use timing: bytes of one packet arrive close together.)
+
+**How does `b1 - ((b0 << 4) & 0x100)` make a signed number?** The X sign is bit 4 of byte 0. Shifting byte 0 left by 4 moves that bit to bit 8, and `& 0x100` keeps only it, giving 256 or 0. The 9-bit number is negative exactly when that bit is set, and then its value is the low 8 bits minus 256. For Y the sign is bit 5, so the shift is 3.
+
+**Why skip packets with an overflow bit?** They mean the mouse moved further than 255 counts and the numbers are wrong. Dropping one packet loses a tiny movement; using it would make the pointer jump.
+
+**Why a spinlock?** `mouse_irq` runs on whichever CPU the I/O APIC sends IRQ 12 to, while `mouse_poll` runs on the CPU of the thread that reads. `lock_acquire` also turns interrupts off, so `mouse_poll` cannot be interrupted by `mouse_irq` on its own CPU while it holds the lock.
+</Why>
+</CodeInfo>
+
+## Sharing port 0x60: src/keyboard.c
+
+The keyboard and the mouse now share port `0x60`. When both have something, the controller raises one interrupt, then the other. If `keyboard_irq` read the mouse's byte, it would take a movement for a key, and the mouse driver would lose a byte. The controller's status register tells us whose byte is waiting: bit 0 means "a byte is there", and bit 5 means "it came from the second port".
+
+At the start of `keyboard_irq`, add the check:
+
+```c title="src/keyboard.c"
+static void keyboard_irq(void) {
+    /* The mouse sends its bytes through the same port (step 53). Leave
+       them for mouse_irq: bit 5 of the status says the byte is the mouse's. */
+    uint8_t status = inb(0x64);
+    if (!(status & 0x01) || (status & 0x20)) return;
+    uint8_t code = inb(KEYBOARD_DATA);
+```
+
+`mouse_irq` makes the opposite test: it only reads the byte when bit 5 is set.
+
+<Callout type="warning" title="Bit 5 is not the same on every controller">
+On controllers with two ports, which is nearly all of them and QEMU, status bit 5 means "the byte is from the second port", and Linux's i8042 driver relies on it too. On some very old single-port controllers the same bit meant "time-out". This guide targets QEMU and machines of the last 25 years, so we use it.
+</Callout>
+
+## Starting the mouse: src/main.c
+
+Add the include:
+
+```c title="src/main.c"
+#include "gfx.h"
+#include "mouse.h"
+```
+
+and start the mouse just before the keyboard, once interrupts are on:
+
+```c title="src/main.c"
+    lapic_timer_init();                     /* this CPU's own timer, measured against the PIT */
+    if (mouse_init((int)fb->width, (int)fb->height)) kprintf("Mouse ready.\n");   /* step 53 */
+    else kprintf("No PS/2 mouse answered.\n");
+    keyboard_init();
+```
+
+<CodeInfo>
+<What>
+- The mouse is set up before the keyboard, so that the keyboard's IRQ handler is already there by the time any byte can arrive. A missing mouse is not an error: the kernel just says so and carries on.
+</What>
+<Why>
+**Why after the timer?** `irq_register` sends IRQ 12 through the I/O APIC (step 37), which is ready by then; and nothing in `mouse_init` needs the timer, but setting up devices after the interrupt hardware keeps the order of the boot simple to follow.
+</Why>
+</CodeInfo>
+
+## A pointer that floats above everything: src/gfx.h and src/gfx.c
+
+The pointer must be on top of whatever is drawn. If we drew it into the back buffer, every drawing function would have to avoid it, and everything that is drawn later would cover it. Instead the pointer lives **only on the screen**:
+
+- To move it, copy its old 12 x 19 pixel square from the back buffer to the screen (which wipes it out there, since the back buffer never had it), and draw it at the new place.
+- `gfx_present` copies a rectangle from the back buffer, which can wipe the pointer out too; so it draws the pointer again over the part it just copied.
+
+Add to `src/gfx.h`, before `gfx_end`:
+
+```c title="src/gfx.h"
+/* The mouse pointer (step 53). It is drawn on the screen only, never in
+   the back buffer, so drawing never has to work around it. Moving it
+   copies its old place from the back buffer (wiping it out) and draws
+   it at the new place. gfx_present draws it again where it overlaps. */
+void gfx_cursor(int x, int y, bool visible);
+```
+
+In `src/gfx.c`, add the arrow and its position after `in_use`:
+
+```c title="src/gfx.c"
+/* The mouse pointer (step 53): an arrow, X for black, . for white, and
+   space for "let what is behind show". The tip is at the top left. */
+#define CURSOR_W 12
+#define CURSOR_H 19
+static const char *const arrow[CURSOR_H] = {
+    "X           ",
+    "XX          ",
+    "X.X         ",
+    "X..X        ",
+    "X...X       ",
+    "X....X      ",
+    "X.....X     ",
+    "X......X    ",
+    "X.......X   ",
+    "X........X  ",
+    "X.........X ",
+    "X......XXXXX",
+    "X...X..X    ",
+    "X..XX..X    ",
+    "X.X  X..X   ",
+    "XX   X..X   ",
+    "X     X..X  ",
+    "      X..X  ",
+    "       XX   ",
+};
+static int cursor_x, cursor_y;
+static bool cursor_visible;
+```
+
+Replace `gfx_present` with these three functions:
+
+```c title="src/gfx.c"
+/* Draw the part of the arrow that lies inside the rectangle, on the screen. */
+static void draw_cursor_in(int x, int y, int w, int h) {
+    if (!cursor_visible) return;
+    for (int row = 0; row < CURSOR_H; row++) {
+        int sy = cursor_y + row;
+        if (sy < y || sy >= y + h || sy >= screen.height) continue;
+        for (int col = 0; col < CURSOR_W; col++) {
+            int sx = cursor_x + col;
+            char p = arrow[row][col];
+            if (p == ' ' || sx < x || sx >= x + w || sx >= screen.width) continue;
+            screen.pixels[(size_t)sy * screen.pitch + sx] = p == 'X' ? 0x000000 : 0xFFFFFF;
+        }
+    }
+}
+
+void gfx_present(int x, int y, int w, int h) {
+    if (!clip(&back, &x, &y, &w, &h)) return;
+    for (int row = y; row < y + h; row++) {
+        copy_pixels(screen.pixels + (size_t)row * screen.pitch + x,
+                    back.pixels + (size_t)row * back.pitch + x, (size_t)w);
+    }
+    draw_cursor_in(x, y, w, h);                 /* the copy wiped it out there */
+}
+
+void gfx_cursor(int x, int y, bool visible) {
+    if (x == cursor_x && y == cursor_y && visible == cursor_visible) return;
+    int old_x = cursor_x, old_y = cursor_y;
+    bool was_visible = cursor_visible;
+    cursor_x = x;
+    cursor_y = y;
+    cursor_visible = visible;
+    if (was_visible) gfx_present(old_x, old_y, CURSOR_W, CURSOR_H);   /* wipe it there */
+    draw_cursor_in(x, y, CURSOR_W, CURSOR_H);
+}
+```
+
+and hide the pointer in `gfx_end`:
+
+```c title="src/gfx.c"
+void gfx_end(void) {
+    cursor_visible = false;
+    console_pause(false);                       /* it draws all its text again */
+    __atomic_store_n(&in_use, false, __ATOMIC_RELEASE);
+}
+```
+
+<CodeInfo>
+<What>
+- **`arrow`** is the picture of the pointer as text: `X` is black, `.` is white, and a space leaves what is behind. Black around white keeps it visible on any background.
+- **`draw_cursor_in`** draws only the part of the arrow inside a rectangle, and never outside the screen.
+- **`gfx_present`** now calls it after copying, for the rectangle it copied.
+- **`gfx_cursor`** does nothing if nothing changed. Otherwise it presents the pointer's old square (so the back buffer's pixels replace the old arrow) and draws the arrow at the new place.
+</What>
+<Why>
+**Why not keep a copy of the pixels under the pointer?** That is the classic way when there is no back buffer: save what is under it, draw it, and put the saved pixels back when it moves. With a back buffer we do not need to: the back buffer *is* the picture without the pointer.
+
+**What is a hardware cursor?** Graphics cards can draw a small picture on top of the screen themselves, at a position the driver sets, without touching the framebuffer at all. That is why your pointer moves smoothly even when the computer is busy. Limine's framebuffer gives us no way to reach that, so we draw it in software, as this step does.
+</Why>
+</CodeInfo>
+
+## Painting with the mouse: src/cmd_gfx.c
+
+Add the include at the top of `src/cmd_gfx.c`:
+
+```c title="src/cmd_gfx.c"
+#include "keyboard.h"
+#include "mouse.h"
+```
+
+Add the `paint` command before the table at the end:
+
+```c title="src/cmd_gfx.c"
+/* ---- paint: draw with the mouse (step 53) ------------------------------- */
+
+#define BAR 48                      /* the palette bar at the top */
+static const uint32_t palette[] = {
+    RGB(0, 0, 0), RGB(230, 57, 70), RGB(244, 162, 97), RGB(233, 196, 106),
+    RGB(42, 157, 143), RGB(69, 123, 157), RGB(131, 56, 236), RGB(255, 255, 255),
+};
+#define COLOURS (int)(sizeof(palette) / sizeof(palette[0]))
+
+static void draw_bar(struct canvas *c, int chosen) {
+    gfx_fill(c, 0, 0, c->width, BAR, RGB(40, 44, 52));
+    for (int i = 0; i < COLOURS; i++) {
+        if (i == chosen) gfx_fill(c, 6 + i * 44, 4, 44, 40, RGB(255, 255, 255));
+        gfx_fill(c, 10 + i * 44, 8, 36, 32, palette[i]);
+    }
+    gfx_text(c, 380, 20, "Left button: draw   Right: erase   C: clear   Esc: quit",
+             RGB(220, 220, 220), 1);
+    gfx_present(0, 0, c->width, BAR);
+}
+
+/* A line of filled circles: Bresenham's line again, with a brush. */
+static void brush_line(struct canvas *c, int x0, int y0, int x1, int y1, int r, uint32_t colour) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+    int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+    int error = dx + dy;
+    for (;;) {
+        gfx_circle(c, x0, y0, r, colour, true);
+        if (x0 == x1 && y0 == y1) break;
+        int twice = 2 * error;
+        if (twice >= dy) { error += dy; x0 += sx; }
+        if (twice <= dx) { error += dx; y0 += sy; }
+    }
+}
+
+static void cmd_paint(int argc, char **argv) {
+    (void)argc; (void)argv;
+    struct canvas *screen = gfx_begin();
+    if (screen == NULL) {
+        shell_error("paint: no screen, or it is in use\n");
+        return;
+    }
+    /* The drawing area: the screen below the bar. It is a canvas of its
+       own that shares the screen's pixels: it starts BAR rows further in,
+       and keeps the same pitch. Clipping to it keeps paint off the bar. */
+    struct canvas area = {
+        .pixels = screen->pixels + (size_t)BAR * screen->pitch,
+        .width = screen->width, .height = screen->height - BAR, .pitch = screen->pitch,
+    };
+    int chosen = 0;
+    draw_bar(screen, chosen);
+    gfx_fill(&area, 0, 0, area.width, area.height, RGB(255, 255, 255));
+    gfx_present_all();
+
+    struct mouse_event e, last = { -1, -1, 0 };
+    uint64_t packets = 0;
+    for (;;) {
+        int key = keyboard_poll();
+        if (key == 27) break;                               /* Esc */
+        if (key == 'c' || key == 'C') {
+            gfx_fill(&area, 0, 0, area.width, area.height, RGB(255, 255, 255));
+            gfx_present(0, BAR, area.width, area.height);
+        }
+        while (mouse_poll(&e)) {
+            packets++;
+            bool left_pressed = (e.buttons & MOUSE_LEFT) && !(last.buttons & MOUSE_LEFT);
+            if (left_pressed && e.y < BAR) {                /* a click on the palette */
+                int i = (e.x - 6) / 44;
+                if (e.x >= 6 && i < COLOURS) {
+                    chosen = i;
+                    draw_bar(screen, chosen);
+                }
+            } else if ((e.buttons & (MOUSE_LEFT | MOUSE_RIGHT)) && e.y >= BAR) {
+                bool erase = !(e.buttons & MOUSE_LEFT);
+                int r = erase ? 12 : 3;
+                uint32_t colour = erase ? RGB(255, 255, 255) : palette[chosen];
+                /* Join to where the mouse was if the button was already down
+                   there, so a fast stroke is a line, not a row of dots. */
+                bool joined = (last.buttons & e.buttons) && last.y >= BAR;
+                int from_x = joined ? last.x : e.x, from_y = joined ? last.y : e.y;
+                brush_line(&area, from_x, from_y - BAR, e.x, e.y - BAR, r, colour);
+                int left = (from_x < e.x ? from_x : e.x) - r;
+                int top = (from_y < e.y ? from_y : e.y) - r;
+                int w = (from_x > e.x ? from_x - e.x : e.x - from_x) + 2 * r + 1;
+                int h = (from_y > e.y ? from_y - e.y : e.y - from_y) + 2 * r + 1;
+                if (top < BAR) { h -= BAR - top; top = BAR; }   /* never over the bar */
+                gfx_present(left, top, w, h);
+            }
+            last = e;
+            gfx_cursor(e.x, e.y, true);
+        }
+        thread_sleep(10);                                   /* look again in 10 ms */
+    }
+    gfx_end();
+    kprintf("paint: %lu mouse packets\n", packets);
+```
+```c title="src/cmd_gfx.c"
+}
+```
+
+and add it to the table:
+
+```c title="src/cmd_gfx.c"
+const struct command gfx_commands[] = {
+    { "gfx", "gfx [balls [N] [dirty]]", "draw shapes, or bounce N balls and count frames", NEEDS_NOTHING, cmd_gfx },
+    { "paint", "paint",             "draw with the mouse",                      NEEDS_NOTHING, cmd_paint },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<CodeInfo>
+<What>
+- **`area`** is a canvas made by hand: the back buffer's pixels from row `BAR` on, with the same pitch. Drawing on it is clipped to the space under the palette bar, so a stroke can never paint over the bar.
+- **`brush_line`** is Bresenham's line from step 52 with a filled circle at every point, which makes a thick, round-ended stroke.
+- The loop takes keys (Esc quits, C clears), then **every waiting mouse event**. A press over the bar picks a colour. With a button held below the bar it draws (left) or erases with a bigger white brush (right), from the last position to the new one. Then it presents only the rectangle around the stroke, and moves the pointer.
+- It sleeps 10 ms between looks, and counts packets so you can see how many arrived.
+</What>
+<Why>
+**Why join the last point to the new one?** The mouse reports up to about a hundred times a second (QEMU sends a packet whenever the host's pointer moves). A fast stroke moves many pixels between two packets. Drawing only a dot at each would leave a row of dots; drawing a line between them gives a stroke.
+
+**Why `area`'s y is `e.y - BAR`?** The mouse gives screen coordinates; the area's row 0 is the screen's row `BAR`.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+Run `make run`. The boot messages now include:
+
+<Checkpoint>
+```text
+Timer started at 100 Hz.
+Local APIC timer: 621738 counts per 10 ms
+Mouse ready.
+Keyboard ready.
+```
+</Checkpoint>
+
+Type `paint`. QEMU only sends mouse movements while it has **grabbed** the mouse: click inside the QEMU window (press Ctrl+Alt+G to let go again). Draw with the left button, click a colour in the bar, erase with the right button, and press Esc to leave:
+
+<img src={paintScreenshot} alt="The paint program: a palette bar at the top and strokes in black, red, teal and purple on white" style={{ width: "100%", borderRadius: "6px", border: "1px solid #ddd" }} />
+
+<Checkpoint>
+```text
+root:/home> paint
+paint: 274 mouse packets
+```
+- The number of packets depends on how much you moved the mouse. The APIC timer count on the boot screen differs from run to run.
+- The keyboard still works while you move the mouse, and the shell's text comes back after Esc.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **"No PS/2 mouse answered."**: QEMU always has one. Check that `mouse_command` writes `0xD4` to port `0x64` before every byte for the mouse, and that the configuration byte's clock bit (`0x20`) is cleared.
+- **The keyboard types strange letters when the mouse moves**: `keyboard_irq` is reading the mouse's bytes. It must return when status bit 5 is set.
+- **The pointer moves the wrong way up and down**: the mouse counts up as positive and the screen counts down. Subtract `dy`.
+- **The pointer jumps to the edges and sticks**: the sign bits are taken from the wrong bits of byte 0. X's sign is bit 4, Y's bit 5.
+- **The pointer moves nowhere at all in QEMU**: click inside the window so that QEMU grabs the mouse. QEMU's own window (GTK or SDL) needs that click.
+- **Arrow trails are left behind**: `gfx_cursor` must present the old square before drawing the new one.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Real drivers ask the mouse for its **ID** and switch on the IntelliMouse extensions, a 4-byte packet with a scroll wheel and more buttons (the magic sample rate sequence 200, 100, 80). Most mice today are **USB** HID devices, which need a whole USB stack (a host controller driver such as xHCI, then the HID protocol); the PS/2 path only works through the firmware's legacy emulation. Linux passes every input device's events to programs through **evdev**, as a common stream of timestamped events. Desktops add **pointer acceleration**, so that a fast flick travels further than a slow push of the same distance, and the GPU draws the pointer as a **hardware cursor** on its own overlay.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A PS/2 mouse sits on the 8042 controller's second port, sends through port 0x60 like the keyboard, and interrupts on IRQ 12.
+- After Set defaults and Enable reporting it sends 3-byte packets: buttons, and relative X and Y movements as 9-bit signed numbers, with up positive.
+- Status bit 5 tells the keyboard and mouse handlers whose byte is waiting in port 0x60.
+- Bit 3 of each packet's first byte is always 1, which helps a driver get back in step after a lost byte.
+- A software pointer drawn only on the screen, with the back buffer holding the picture under it, never gets in the way of drawing.
+- Joining successive mouse positions with a line turns a fast stroke into a line instead of a row of dots.
+</Summary>
+
+Next, in [step 54](/build/show-pictures-with-transparency), you will load pictures from `.bmp` files and mix see-through colours with what is behind them.

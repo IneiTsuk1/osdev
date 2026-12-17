@@ -1,0 +1,1208 @@
+---
+title: "Step 56: Let programs open windows"
+description: "Give user programs windows: system calls to open a window as a file descriptor, hand the kernel a finished picture, and wait for key, mouse and close events. Then write a drawing program and a bouncing-balls program that run in user mode, several at once."
+type: guide
+difficulty: advanced
+category: graphics
+order: 56
+estimatedTime: 70
+architecture: x86-64
+prerequisites:
+  - build-a-desktop-with-windows
+related:
+  - graphics
+  - user-mode-and-system-calls
+sources:
+  - title: Wayland – Architecture (compositing display servers)
+    url: https://wayland.freedesktop.org/architecture.html
+  - title: Linux kernel documentation – Input event codes (evdev)
+    url: https://docs.kernel.org/input/event-codes.html
+  - title: OSDev Wiki – Mouse Input
+    url: https://wiki.osdev.org/Mouse
+---
+
+import appsScreenshot from '../../assets/build/apps-step-56.png'
+
+<LearningObjectives title="In this step you will">
+- Add three system calls: **`window`** opens a window and returns a **file descriptor**, **`draw`** copies a finished picture into it, and **`event`** waits for the next **event**.
+- Give every window an **event queue**: keys for the window on top, mouse movements over its drawing area, and a request to close.
+- **Capture** the mouse while a button that went down in a window is held, so a drag that leaves the window still ends there.
+- Close a program's windows when it ends, however it ends.
+- Write **`sketch`** and **`bounce`**: two programs that draw in their own memory and run in user mode, side by side.
+</LearningObjectives>
+
+## Windows for programs
+
+In step 55 only kernel threads drew in windows: the console and the clock. A user program cannot do that. It cannot touch the window's canvas, which is kernel memory, and it must not be able to draw anywhere else on the screen. So programs get windows the same way they got files and sockets: through **system calls**, and a **file descriptor** that stands for the window.
+
+| Call | What it does |
+| --- | --- |
+| `window(width, height, title)` | open a window with a drawing area of that size, where the desktop chooses; returns its number |
+| `draw(window, pixels)` | copy a whole picture, `width x height` pixels, from the program's memory into the window, and show it |
+| `event(window, &event, ms)` | wait up to `ms` milliseconds for the window's next event |
+| `close(window)` | close it; ending the program does the same |
+
+The program draws its picture in its **own memory** with its own code, and then hands the finished picture to the kernel in one call. This is the same idea as a back buffer: the window never shows a half-drawn picture, and the program never waits for the compositor.
+
+**Events** go the other way. The compositor puts them in a queue for each window:
+
+- **`EVENT_KEY`**: a key, when the window is on top;
+- **`EVENT_MOUSE`**: the pointer moved or a button changed, with the position **relative to the drawing area**, so the program never needs to know where its window is;
+- **`EVENT_CLOSE`**: the close box was clicked, or the desktop is stopping. The program should end.
+
+<Diagram caption="A program's window: pictures go in, events come out." chart={`
+sequenceDiagram
+  participant P as sketch (user mode)
+  participant K as Kernel: syscalls
+  participant C as Compositor thread
+  P->>K: window(480, 320, "Sketch")
+  K->>C: wm_open, returns a window
+  K-->>P: file descriptor 3
+  P->>K: draw(3, pixels)
+  K->>C: copy into the canvas, wm_show
+  Note over C: next frame: composes it
+  C->>K: mouse moved over the window: queue EVENT_MOUSE
+  P->>K: event(3, &e, 1000)
+  K-->>P: EVENT_MOUSE x, y, buttons
+  Note over P: draws a stroke, then draw(3, pixels)
+`} />
+
+<LearnMore slugs={['user-mode-and-system-calls']} />
+
+## Events and placement: src/wm.h and src/wm.c
+
+In `src/wm.h`, replace the comment above `wm_open`, since a program does not choose where its window goes:
+
+```c title="src/wm.h"
+/* Open a window whose drawing area (inside the frame) is width x height
+   pixels, with its frame's top left corner at (x, y), or where the desktop
+   chooses if x is negative. NULL if the desktop is not running or there is
+   no memory. The window starts all white. */
+```
+
+and add at the end:
+
+```c title="src/wm.h"
+/* ---- Events, for programs' windows (step 56) ---------------------------
+   The same struct is in user/gui.h: the kernel copies it to programs. */
+#define EVENT_KEY   1               /* a key: `key` as keyboard_getchar gives it */
+#define EVENT_MOUSE 2               /* the mouse moved or a button changed:
+                                       x, y inside the drawing area, buttons */
+#define EVENT_CLOSE 3               /* the close box was clicked, or the desktop stops */
+
+struct window_event {
+    int type;
+    int key;
+    int x, y;
+    int buttons;
+};
+
+/* Take the window's next event, if it has one. */
+bool wm_next_event(struct window *w, struct window_event *e);
+```
+
+Here is all of `src/wm.c` with the changes of this step; each one is marked "step 56":
+
+```c title="src/wm.c"
+#include "wm.h"
+#include "bmp.h"
+#include "console.h"
+#include "heap.h"
+#include "keyboard.h"
+#include "lock.h"
+#include "mouse.h"
+#include "mutex.h"
+#include "print.h"
+#include "rtc.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+#define TITLE_H    24               /* the title bar, above the drawing area   */
+#define BORDER     3                /* the frame on the other three sides      */
+#define SHADOW     6                /* how far the shadow reaches right and down */
+#define CLOSE_SIZE 16
+#define TOP_BAR    28               /* the bar along the top of the desktop    */
+
+struct window {
+    int id;
+    char title[32];
+    int x, y;                       /* the frame's top left corner, on the screen */
+    struct canvas content;          /* the drawing area, kmalloc'd               */
+    volatile uint64_t drawn;        /* wm_show adds one                          */
+    uint64_t shown;                 /* `drawn` when we last put it on the screen */
+    volatile bool close_requested;  /* its close box was clicked                 */
+    volatile bool closed;           /* wm_close: take it away and free it        */
+    bool closable;                  /* has a close box (the terminal has not)    */
+    bool ours;                      /* the desktop itself drew it: close it at once */
+    struct window *next;            /* the window just above this one            */
+
+    /* Step 56: input for the program that owns the window. The compositor
+       adds events; the program takes them in the event system call. */
+#define EVENT_QUEUE 64
+    struct window_event events[EVENT_QUEUE];
+    uint32_t events_head, events_tail;
+    struct lock events_lock;
+    bool close_sent;                /* EVENT_CLOSE is queued already */
+};
+
+static struct mutex wm_lock;        /* guards the list, and every window's x and y */
+static struct window *bottom;       /* the list, bottom window first; the last one is
+                                       on top, and gets the keys                  */
+static struct window *terminal;     /* where the shell is                         */
+static struct canvas *back;         /* gfx's back buffer                          */
+static struct canvas background;    /* wallpaper and top bar, made once           */
+static volatile bool running, stopping;
+static int next_id = 1;
+
+static int frame_width(const struct window *w)  { return w->content.width + 2 * BORDER; }
+static int frame_height(const struct window *w) { return w->content.height + TITLE_H + BORDER; }
+
+/* ---- Damage: the parts of the screen to compose again ---------------------- */
+
+struct rect { int x, y, w, h; };
+#define MAX_DAMAGE 16
+static struct rect damage[MAX_DAMAGE];
+static int damage_count;
+
+static void add_damage(int x, int y, int w, int h) {
+    if (damage_count == MAX_DAMAGE) {
+        /* No room: make one rectangle around all of them. It covers more
+           than needed, but only costs a little extra copying. */
+        int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        for (int i = 0; i < damage_count; i++) {
+            struct rect *r = &damage[i];
+            if (r->x < x0) x0 = r->x;
+            if (r->y < y0) y0 = r->y;
+            if (r->x + r->w > x1) x1 = r->x + r->w;
+            if (r->y + r->h > y1) y1 = r->y + r->h;
+        }
+        damage[0] = (struct rect){ x0, y0, x1 - x0, y1 - y0 };
+        damage_count = 1;
+        return;
+    }
+    damage[damage_count++] = (struct rect){ x, y, w, h };
+}
+
+static void damage_window(const struct window *w) {
+    add_damage(w->x, w->y, frame_width(w) + SHADOW, frame_height(w) + SHADOW);
+}
+
+/* ---- Keys: the keyboard interrupt hands us keys for other windows ---------- */
+
+#define KEY_QUEUE 64
+static int keys[KEY_QUEUE];
+static uint32_t keys_head, keys_tail;
+static struct lock keys_lock;       /* a spinlock: the interrupt handler takes it */
+static volatile bool terminal_on_top = true;
+
+/* Runs in the keyboard interrupt, so it must not sleep or take wm_lock.
+   It only looks at one flag, and queues the key for the compositor. */
+static bool key_sink(int key) {
+    if (terminal_on_top) return false;      /* the shell reads it, as before */
+    lock_acquire(&keys_lock);
+    uint32_t next = (keys_head + 1) % KEY_QUEUE;
+    if (next != keys_tail) {
+        keys[keys_head] = key;
+        keys_head = next;
+    }
+    lock_release(&keys_lock);
+    return true;
+}
+
+static bool take_key(int *key) {
+    lock_acquire(&keys_lock);
+    bool have = keys_head != keys_tail;
+    if (have) {
+        *key = keys[keys_tail];
+        keys_tail = (keys_tail + 1) % KEY_QUEUE;
+    }
+    lock_release(&keys_lock);
+    return have;
+}
+
+/* ---- Events (step 56) --------------------------------------------------------- */
+
+static void send_event(struct window *w, struct window_event e) {
+    if (w->ours || w == terminal) return;          /* nobody reads those */
+    lock_acquire(&w->events_lock);
+    uint32_t next = (w->events_head + 1) % EVENT_QUEUE;
+    if (next != w->events_tail) {                  /* full: the program is behind; drop it */
+        w->events[w->events_head] = e;
+        w->events_head = next;
+    }
+    lock_release(&w->events_lock);
+}
+
+static void send_close(struct window *w) {
+    if (w->close_sent) return;
+    w->close_sent = true;
+    send_event(w, (struct window_event){ .type = EVENT_CLOSE });
+}
+
+bool wm_next_event(struct window *w, struct window_event *e) {
+    lock_acquire(&w->events_lock);
+    bool have = w->events_head != w->events_tail;
+    if (have) {
+        *e = w->events[w->events_tail];
+        w->events_tail = (w->events_tail + 1) % EVENT_QUEUE;
+    }
+    lock_release(&w->events_lock);
+    return have;
+}
+
+/* ---- Composing: wallpaper, then windows from the bottom up ------------------ */
+
+static void draw_window(struct canvas *on, const struct window *w, bool on_top, int ox, int oy) {
+    int x = w->x - ox, y = w->y - oy, fw = frame_width(w), fh = frame_height(w);
+    gfx_fill_alpha(on, x + SHADOW, y + SHADOW, fw, fh, RGB(0, 0, 0), 90);
+    gfx_fill(on, x, y, fw, fh, on_top ? RGB(37, 99, 235) : RGB(71, 85, 105));
+    gfx_text(on, x + 10, y + 8, w->title, RGB(255, 255, 255), 1);
+    if (w->closable) {
+        int cx = x + fw - CLOSE_SIZE - 5, cy = y + 4;
+        gfx_fill(on, cx, cy, CLOSE_SIZE, CLOSE_SIZE, RGB(239, 68, 68));
+        gfx_line(on, cx + 4, cy + 4, cx + 11, cy + 11, RGB(255, 255, 255));
+        gfx_line(on, cx + 11, cy + 4, cx + 4, cy + 11, RGB(255, 255, 255));
+    }
+    gfx_blit(on, x + BORDER, y + TITLE_H, &w->content);
+}
+
+/* Build the rectangle r again in the back buffer, and show it. Everything
+   is drawn on `view`, a part of the back buffer that is exactly r, so
+   nothing can spill outside it. */
+static void compose(struct rect r) {
+    struct canvas view = gfx_part(back, r.x, r.y, r.w, r.h);
+    if (view.width == 0) return;
+    size_t offset = (size_t)(view.pixels - back->pixels);      /* where the part starts */
+    int x = (int)(offset % (size_t)back->pitch), y = (int)(offset / (size_t)back->pitch);
+
+    struct canvas wallpaper = gfx_part(&background, x, y, view.width, view.height);
+    gfx_blit(&view, 0, 0, &wallpaper);
+    for (struct window *w = bottom; w; w = w->next) draw_window(&view, w, w->next == NULL, x, y);
+    gfx_present(x, y, view.width, view.height);
+}
+
+/* ---- Windows ----------------------------------------------------------------- */
+
+static struct window *top_window(void) {
+    struct window *w = bottom;
+    while (w && w->next) w = w->next;
+    return w;
+}
+
+/* Move w to the top of the pile. Both it and the old top window change
+   colour, so both need drawing again. */
+static void raise(struct window *w) {
+    struct window *old_top = top_window();
+    if (old_top == w) return;
+    struct window **p = &bottom;
+    while (*p != w) p = &(*p)->next;
+    *p = w->next;                   /* take it out ... */
+    w->next = NULL;
+    old_top->next = w;              /* ... and put it after the old top */
+    damage_window(old_top);
+    damage_window(w);
+}
+
+/* The top-most window whose frame contains (x, y), or NULL. */
+static struct window *window_at(int x, int y) {
+    struct window *hit = NULL;
+    for (struct window *w = bottom; w; w = w->next) {
+        if (x >= w->x && y >= w->y && x < w->x + frame_width(w) && y < w->y + frame_height(w)) hit = w;
+    }
+    return hit;
+}
+
+struct window *wm_open(const char *title, int x, int y, int width, int height) {
+    if (!running || width <= 0 || height <= 0 || width > 4096 || height > 4096) return NULL;
+    struct window *w = kmalloc(sizeof(*w));
+    uint32_t *pixels = kmalloc((size_t)width * height * 4);
+    if (w == NULL || pixels == NULL) {
+        kfree(w);
+        kfree(pixels);
+        return NULL;
+    }
+    memset(w, 0, sizeof(*w));
+    if (x < 0) {
+        /* Let the desktop choose: three places in a row below the
+           terminal, then the same three again a little lower and to the
+           right, so no window hides another completely. Two programs can
+           open windows at once, so take the number atomically. */
+        static int opened;
+        int n = __atomic_fetch_add(&opened, 1, __ATOMIC_RELAXED);
+        int round = (n / 3) % 4;
+        x = 40 + 340 * (n % 3) + 24 * round;
+        y = 440 + 24 * round;
+    }
+    size_t length = strlen(title);
+    if (length >= sizeof(w->title)) length = sizeof(w->title) - 1;
+    memcpy(w->title, title, length);
+    w->x = x;
+    w->y = y < TOP_BAR ? TOP_BAR : y;
+    w->content = (struct canvas){ pixels, width, height, width };
+    gfx_fill(&w->content, 0, 0, width, height, RGB(255, 255, 255));
+    w->closable = true;
+
+    mutex_lock(&wm_lock);
+    w->id = next_id++;
+    struct window *old_top = top_window();
+    if (old_top) {
+        old_top->next = w;          /* a new window opens on top */
+        damage_window(old_top);
+    } else {
+        bottom = w;
+    }
+    damage_window(w);
+    mutex_unlock(&wm_lock);
+    return w;
+}
+
+struct canvas *wm_canvas(struct window *w) {
+    return &w->content;
+}
+
+void wm_show(struct window *w) {
+    __atomic_add_fetch(&w->drawn, 1, __ATOMIC_RELEASE);
+}
+
+bool wm_close_requested(struct window *w) {
+    return w->close_requested;
+}
+
+void wm_close(struct window *w) {
+    w->closed = true;               /* the compositor does the rest */
+}
+
+void wm_list(void) {
+    if (!running) {
+        kprintf("The desktop is not running (type desktop to start it)\n");
+        return;
+    }
+    mutex_lock(&wm_lock);
+    for (struct window *w = bottom; w; w = w->next) {
+        kprintf("  %d  %s: at %d,%d, %d x %d pixels%s\n", w->id, w->title, w->x, w->y,
+                w->content.width, w->content.height, w->next ? "" : " (on top)");
+    }
+    mutex_unlock(&wm_lock);
+}
+
+/* ---- The mouse --------------------------------------------------------------- */
+
+static struct window *dragging;     /* the window whose title bar is held */
+static struct window *mouse_owner;  /* a button went down in its drawing area: it gets
+                                       the mouse until every button is up (step 56) */
+static int drag_dx, drag_dy;        /* where in the frame it was grabbed  */
+static uint8_t last_buttons;
+
+static bool in_drawing_area(const struct window *w, int x, int y) {
+    return x >= w->x + BORDER && y >= w->y + TITLE_H &&
+           x < w->x + BORDER + w->content.width && y < w->y + TITLE_H + w->content.height;
+}
+
+static void handle_mouse(const struct mouse_event *e) {
+    bool pressed = (e->buttons & MOUSE_LEFT) && !(last_buttons & MOUSE_LEFT);
+    last_buttons = e->buttons;
+    if (pressed) {
+        struct window *w = window_at(e->x, e->y);
+        if (w) {
+            raise(w);                                       /* a click brings it to the front */
+            int close_x = w->x + frame_width(w) - CLOSE_SIZE - 5;
+            bool on_close = w->closable && e->x >= close_x && e->x < close_x + CLOSE_SIZE &&
+                            e->y >= w->y + 4 && e->y < w->y + 4 + CLOSE_SIZE;
+            if (on_close) {
+                w->close_requested = true;
+                if (w->ours) w->closed = true;
+                send_close(w);                              /* step 56 */
+            } else if (e->y < w->y + TITLE_H) {
+                dragging = w;
+                drag_dx = e->x - w->x;
+                drag_dy = e->y - w->y;
+            } else if (in_drawing_area(w, e->x, e->y)) {
+                mouse_owner = w;
+            }
+        }
+    } else if (!(e->buttons & MOUSE_LEFT)) {
+        dragging = NULL;
+    } else if (dragging) {
+        int x = e->x - drag_dx, y = e->y - drag_dy;
+        if (y < TOP_BAR) y = TOP_BAR;                       /* keep the title bar reachable */
+        if (x != dragging->x || y != dragging->y) {
+            damage_window(dragging);                        /* where it was ... */
+            dragging->x = x;
+            dragging->y = y;
+            damage_window(dragging);                        /* ... and where it is now */
+        }
+    }
+
+    /* Step 56: tell the program. While a button that went down in its
+       window is held, that window gets every movement, even outside it,
+       so a drag that leaves the window still ends there. Otherwise the
+       top window gets movements over its drawing area. */
+    struct window *to = mouse_owner;
+    if (to == NULL) {
+        struct window *top = top_window();
+        if (top && in_drawing_area(top, e->x, e->y)) to = top;
+    }
+    if (to) {
+        send_event(to, (struct window_event){ .type = EVENT_MOUSE, .x = e->x - to->x - BORDER,
+                                              .y = e->y - to->y - TITLE_H, .buttons = e->buttons });
+    }
+    if (e->buttons == 0) mouse_owner = NULL;
+    gfx_cursor(e->x, e->y, true);
+}
+
+/* ---- The compositor thread ----------------------------------------------------- */
+
+/* One frame: tidy up, take input, and compose what changed. */
+static void frame(void) {
+    mutex_lock(&wm_lock);
+
+    /* Free the windows that were closed since the last frame. */
+    for (struct window **p = &bottom; *p; ) {
+        struct window *w = *p;
+        if (w->closed) {
+            *p = w->next;
+            damage_window(w);
+            if (dragging == w) dragging = NULL;
+            if (mouse_owner == w) mouse_owner = NULL;
+            struct window *new_top = top_window();
+            if (new_top) damage_window(new_top);            /* it changes colour */
+            kfree(w->content.pixels);
+            kfree(w);
+        } else {
+            p = &w->next;
+        }
+    }
+
+    struct mouse_event e;
+    while (mouse_poll(&e)) handle_mouse(&e);
+    terminal_on_top = top_window() == terminal;
+
+    int key;
+    struct window *top = top_window();
+    while (take_key(&key)) {
+        send_event(top, (struct window_event){ .type = EVENT_KEY, .key = key });
+    }
+
+    /* The terminal's drawing area changes whenever the console draws. */
+    terminal->drawn = console_changes();
+    for (struct window *w = bottom; w; w = w->next) {
+        uint64_t drawn = __atomic_load_n(&w->drawn, __ATOMIC_ACQUIRE);
+        if (drawn != w->shown) {
+            w->shown = drawn;
+            add_damage(w->x + BORDER, w->y + TITLE_H, w->content.width, w->content.height);
+        }
+    }
+
+    for (int i = 0; i < damage_count; i++) compose(damage[i]);
+    damage_count = 0;
+    mutex_unlock(&wm_lock);
+}
+
+/* The wallpaper, scaled to the screen, with a see-through bar on top. */
+static void make_background(void) {
+    struct canvas picture;
+    if (bmp_load_file("/pictures/wallpaper.bmp", &picture) == NULL) {
+        gfx_image(&background, 0, 0, background.width, background.height, &picture);
+        kfree(picture.pixels);
+    } else {
+        for (int y = 0; y < background.height; y++) {         /* no wallpaper: a gradient */
+            int t = y * 255 / background.height;
+            gfx_fill(&background, 0, y, background.width, 1, RGB(20 + t / 4, 30 + t / 5, 70 + t / 3));
+        }
+    }
+    gfx_fill_alpha(&background, 0, 0, background.width, TOP_BAR, RGB(0, 0, 0), 150);
+    gfx_text(&background, 12, 10, "My OS", RGB(255, 255, 255), 1);
+    gfx_text(&background, 120, 10,
+             "Drag a window by its title bar. Click one to bring it to the front. "
+             "Type desktop in the terminal to leave.",
+             RGB(200, 200, 200), 1);
+}
+
+/* An example window drawn by a thread of its own: a clock. */
+static void clock_main(void *arg) {
+    struct window *w = arg;
+    struct canvas *c = wm_canvas(w);
+    int last_second = -1;
+    while (!wm_close_requested(w)) {
+        struct date_time t;
+        rtc_read(&t);
+        if (t.second != last_second) {
+            last_second = t.second;
+            char time[9] = "00:00:00", date[11] = "0000-00-00";
+            time[0] += t.hour / 10;   time[1] += t.hour % 10;
+            time[3] += t.minute / 10; time[4] += t.minute % 10;
+            time[6] += t.second / 10; time[7] += t.second % 10;
+            date[0] += t.year / 1000; date[1] += t.year / 100 % 10;
+            date[2] += t.year / 10 % 10; date[3] += t.year % 10;
+            date[5] += t.month / 10;  date[6] += t.month % 10;
+            date[8] += t.day / 10;    date[9] += t.day % 10;
+            gfx_fill(c, 0, 0, c->width, c->height, RGB(15, 23, 42));
+            gfx_text(c, (c->width - gfx_text_width(time, 3)) / 2, 16, time, RGB(255, 255, 255), 3);
+            gfx_text(c, (c->width - gfx_text_width(date, 1)) / 2, 58, date, RGB(148, 163, 184), 1);
+            wm_show(w);
+        }
+        thread_sleep(100);
+    }
+    wm_close(w);
+}
+
+/* A window the desktop draws once and owns: a picture. */
+static void open_picture(void) {
+    struct canvas badge;
+    if (bmp_load_file("/pictures/badge.bmp", &badge) != NULL) return;
+    struct window *w = wm_open("Picture", 1030, 170, 160, 160);
+    if (w) {
+        struct canvas *c = wm_canvas(w);
+        gfx_fill(c, 0, 0, c->width, c->height, RGB(241, 245, 249));
+        gfx_image(c, 16, 16, badge.width, badge.height, &badge);
+        w->ours = true;
+        wm_show(w);
+    }
+    kfree(badge.pixels);
+}
+
+static void wm_main(void *arg) {
+    (void)arg;
+    make_background();
+    terminal = wm_open("Terminal", 40, 60, 56 * 16, 20 * 16);   /* 56 x 20 characters */
+    if (terminal == NULL) {                             /* no memory: give up */
+        gfx_end();
+        running = false;
+        return;
+    }
+    terminal->closable = false;
+    console_set_target(&terminal->content);
+    keyboard_set_sink(key_sink);
+    open_picture();
+    struct window *clock = wm_open("Clock", 1030, 50, 220, 84);
+    if (clock) thread_create("clock", clock_main, clock);
+    /* New windows open on top. Put the terminal back there, so that
+       what you type still goes to the shell. */
+    mutex_lock(&wm_lock);
+    raise(terminal);
+    mutex_unlock(&wm_lock);
+    int x, y;
+    mouse_where(&x, &y);
+    add_damage(0, 0, back->width, back->height);         /* the first frame: everything */
+    gfx_cursor(x, y, true);
+
+    for (;;) {
+        if (stopping) {
+            /* Ask every window but the terminal to close. Our own ones
+               close at once; the others when their threads see it. */
+            mutex_lock(&wm_lock);
+            for (struct window *w = bottom; w; w = w->next) {
+                if (w == terminal) continue;
+                w->close_requested = true;
+                if (w->ours) w->closed = true;
+                send_close(w);              /* programs end when they read it (step 56) */
+            }
+            bool only_terminal = bottom == terminal && terminal->next == NULL;
+            mutex_unlock(&wm_lock);
+            if (only_terminal) break;
+        }
+        frame();
+        thread_sleep(10);                               /* up to 100 frames a second */
+    }
+
+    keyboard_set_sink(NULL);
+    console_set_target(NULL);                           /* before freeing its canvas */
+    kfree(terminal->content.pixels);
+    kfree(terminal);
+    bottom = terminal = NULL;
+    dragging = mouse_owner = NULL;
+    gfx_end();
+    running = false;
+}
+
+bool wm_start(void) {
+    if (running) return false;
+    back = gfx_begin();
+    if (back == NULL) return false;
+    if (background.pixels == NULL) {                   /* made the first time, then kept */
+        background.pixels = kmalloc((size_t)back->width * back->height * 4);
+        if (background.pixels == NULL) {
+            gfx_end();
+            return false;
+        }
+        background.width = back->width;
+        background.height = back->height;
+        background.pitch = back->width;
+    }
+    stopping = false;
+    running = true;
+    thread_create("wm", wm_main, NULL);
+    return true;
+}
+
+void wm_stop(void) {
+    stopping = true;
+}
+
+bool wm_running(void) {
+    return running;
+}
+```
+
+<ExampleFile path="step-56/src/wm.c" />
+
+<CodeInfo>
+<What>
+- **`struct window`** gains a queue of 64 events with its own spinlock, and `close_sent`, so the close event is queued only once.
+- **`send_event`** adds an event, unless the window is the desktop's own or the terminal, which read none. If the queue is full the event is dropped: the program has fallen far behind. **`send_close`** sends `EVENT_CLOSE` once. **`wm_next_event`** takes the oldest event.
+- **`wm_open`** with a negative `x` chooses the place: three windows in a row below the terminal, then the same three again 24 pixels lower and to the right. The count is taken with an atomic add, because two programs can open windows at the same moment.
+- **`handle_mouse`**: a press in a window's drawing area makes it the **`mouse_owner`**. While any button is held, the owner gets every movement, even outside its window; otherwise the top window gets movements over its drawing area. Positions are made relative to the drawing area. When every button is up, the capture ends.
+- A click on a close box, and the desktop stopping, both call **`send_close`**.
+- **`frame`** now gives each key from the queue to the top window as `EVENT_KEY`, and forgets `mouse_owner` if that window is closed.
+</What>
+<Why>
+**Why capture the mouse?** Press the button inside the window and drag out of it, then let go. Without capture, the window never hears that the button went up, and the next time the pointer comes back it thinks the button is still down and draws a line from where it left. Every window system captures the pointer during a press for this reason.
+
+**Why does the desktop choose where windows go?** A program cannot know what else is on the screen. Letting the window manager place windows also stops a program from putting a window exactly over another to trick the user. Real window managers do the same, and treat a program's requested position as a hint at most.
+
+**Why give the event queue its own lock, not `wm_lock`?** `wm_next_event` is called by programs in the `event` system call, many times a second. With its own small spinlock it never has to wait for a whole compositor frame.
+</Why>
+</CodeInfo>
+
+## The system calls: src/syscall.h and src/syscall.c
+
+Add the numbers to `src/syscall.h`, after `SYS_TIMEOUT`:
+
+```c title="src/syscall.h"
+/* Windows on the desktop (step 56). */
+#define SYS_WINDOW     22   /* window(width, height, title) -> file number */
+#define SYS_DRAW       23   /* draw(window, pixels): show a whole new picture */
+#define SYS_EVENT      24   /* event(window, event, ms) -> 1, or 0 if none came */
+```
+
+In `src/syscall.c`, include `wm.h`:
+
+```c title="src/syscall.c"
+#include "socket.h"
+#include "wm.h"
+```
+
+add a kind of file and a field for it:
+
+```c title="src/syscall.c"
+    FILE_SOCKET,                    /* a socket, from socket or accept (step 51) */
+    FILE_WINDOW,                    /* a window on the desktop (step 56) */
+};
+```
+
+```c title="src/syscall.c"
+    struct socket *socket;          /* FILE_SOCKET only                  */
+    struct window *window;          /* FILE_WINDOW only                  */
+```
+
+close a window when its file is freed, in `free_file`:
+
+```c title="src/syscall.c"
+static void free_file(struct open_file *f) {
+    if (f != NULL && f->kind == FILE_SOCKET) socket_close(f->socket);
+    if (f != NULL && f->kind == FILE_WINDOW) wm_close(f->window);  /* never waits */
+    kfree(f);
+}
+```
+
+add the three system calls before `sys_getenv`:
+
+```c title="src/syscall.c"
+/* ---- Windows (step 56) ------------------------------------------------------ */
+
+#define WINDOW_MAX_W 1024
+#define WINDOW_MAX_H 700
+
+/* window(width, height, title): open a window on the desktop, with a
+   drawing area of width x height pixels. Its number works like a file's:
+   close it, or end the program, and the window goes away. */
+static int64_t sys_window(uint64_t width, uint64_t height, uint64_t title_address) {
+    char title[32];
+    if (!copy_string_from_user(title, title_address, sizeof(title))) return -1;
+    if (width == 0 || height == 0 || width > WINDOW_MAX_W || height > WINDOW_MAX_H) return -1;
+    struct thread *t = thread_current();
+    int fd = free_fd(t);
+    if (fd < 0) return -1;
+    struct open_file *f = kmalloc(sizeof(*f));
+    if (f == NULL) return -1;
+    struct window *w = wm_open(title, -1, -1, (int)width, (int)height);
+    if (w == NULL) {                /* no desktop, or no memory */
+        kfree(f);
+        return -1;
+    }
+    memset(f, 0, sizeof(*f));
+    f->kind = FILE_WINDOW;
+    f->window = w;
+    t->files[fd] = f;
+    return fd;
+}
+
+/* The window with number `fd`, or NULL if that is not a window. */
+static struct window *get_window(uint64_t fd) {
+    struct open_file *f = get_file(fd);
+    return f != NULL && f->kind == FILE_WINDOW ? f->window : NULL;
+}
+
+/* draw(window, pixels): copy a whole picture, width x height pixels of
+   0x00RRGGBB, into the window, and show it. */
+static int64_t sys_draw(uint64_t fd, uint64_t pixels) {
+    struct window *w = get_window(fd);
+    if (w == NULL) return -1;
+    struct canvas *c = wm_canvas(w);
+    if (!copy_from_user(c->pixels, pixels, (uint64_t)c->width * c->height * 4)) return -1;
+    wm_show(w);
+    return 0;
+}
+
+/* event(window, event, ms): wait up to `ms` milliseconds for the window's
+   next event, and copy it to `event`. 1 if one came, 0 if not, -1 on error. */
+static int64_t sys_event(uint64_t fd, uint64_t address, uint64_t ms) {
+    struct window *w = get_window(fd);
+    if (w == NULL) return -1;
+    if (ms > 3600000) ms = 3600000;                         /* an hour at most: no overflow */
+    uint64_t give_up = timer_ticks() + (ms + 9) / 10;      /* ticks are 10 ms */
+    struct window_event e;
+    for (;;) {
+        if (wm_next_event(w, &e)) return copy_to_user(address, &e, sizeof(e)) ? 1 : -1;
+        if (timer_ticks() >= give_up) return 0;
+        /* As for sockets: a real kernel would sleep until an event comes.
+           Looking every 10 ms is simpler, and costs little. */
+        thread_sleep(10);
+```
+```c title="src/syscall.c"
+    }
+}
+```
+
+and send them from `syscall_dispatch`, after `SYS_TIMEOUT`:
+
+```c title="src/syscall.c"
+    case SYS_WINDOW:
+        result = sys_window(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_DRAW:
+        result = sys_draw(frame->rdi, frame->rsi);
+        break;
+    case SYS_EVENT:
+        result = sys_event(frame->rdi, frame->rsi, frame->rdx);
+        break;
+```
+
+<CodeInfo>
+<What>
+- **`sys_window`** copies the title in with `copy_string_from_user` (a title longer than 31 characters gets -1), checks the size, finds a free file number, and opens the window where the desktop chooses. If there is no desktop it returns -1.
+- **`sys_draw`** copies exactly `width x height x 4` bytes from the program, with `copy_from_user`, straight into the window's canvas, then calls `wm_show`.
+- **`sys_event`** waits for an event, looking every 10 ms, for at most `ms` milliseconds (capped at an hour, so the sum cannot overflow), and copies it out with `copy_to_user`. It returns 1, 0 when none came, or -1.
+- **`free_file`** closes a window like a socket, so `close`, the end of the program, a crash and `kill` all take the window away (when a thread ends, the reaper frees all its files with `syscall_close_all`, as for sockets in step 51).
+</What>
+<Why>
+**Why does `draw` take the whole picture, with no size?** The kernel knows the window's size, so it knows how much to copy, and the program cannot make it copy more. `copy_from_user` checks that the whole range is the program's own memory (step 39), so a bad pointer gets -1, not a crash.
+
+**Why copy at all, instead of sharing the program's memory with the compositor?** Copying 600 KB is a few hundred microseconds, and it is simple and safe: the program can keep drawing in its memory while the compositor shows the last finished copy. Real systems share memory instead (see below), but then the program and the compositor must agree on who may touch which buffer when.
+
+**Why are window sizes limited to 1024 x 700?** So a program cannot ask the kernel for a huge canvas and run the heap dry. 1024 x 700 x 4 bytes is under 3 MB.
+
+**Is `close` safe while the compositor is drawing that window?** Yes: `wm_close` only sets `closed`, and the compositor frees the window under `wm_lock`, between frames. The program's file is gone, so nothing will use the window again.
+</Why>
+</CodeInfo>
+
+## The user side: user/syscall.h and user/gui.h
+
+Add the numbers to `user/syscall.h`, after `SYS_TIMEOUT`:
+
+```c title="user/syscall.h"
+#define SYS_WINDOW     22              /* windows: step 56 */
+#define SYS_DRAW       23
+#define SYS_EVENT      24
+```
+
+Create `user/gui.h`, with the wrappers and a few drawing functions for pictures in the program's memory:
+
+```c title="user/gui.h"
+/* Windows on the desktop for user programs (step 56): the system calls,
+   and a few drawing functions that work on a picture in the program's
+   own memory. The program draws its whole picture, then hands it to the
+   kernel with window_draw. */
+#pragma once
+#include "syscall.h"
+#include "../src/font8x8_basic.h"     /* the same 8x8 font as the kernel */
+
+#define RGB(r, g, b) ((uint32_t)(r) << 16 | (uint32_t)(g) << 8 | (uint32_t)(b))
+
+/* What window_event gives; the kernel's struct window_event is the same. */
+#define EVENT_KEY   1               /* a key was pressed: `key`              */
+#define EVENT_MOUSE 2               /* moved, or a button changed: x, y, buttons */
+#define EVENT_CLOSE 3               /* the close box: time to end            */
+#define MOUSE_LEFT  1
+#define MOUSE_RIGHT 2
+
+struct window_event {
+    int type;
+    int key;
+    int x, y;                       /* inside the drawing area: 0,0 is its top left */
+    int buttons;
+};
+
+/* Open a window with a drawing area of width x height pixels. Returns its
+   number, or -1 (the desktop is not running). Ending the program closes it. */
+static inline int window_open(int width, int height, const char *title) {
+    return (int)syscall3(SYS_WINDOW, (uint64_t)width, (uint64_t)height, (uint64_t)title);
+}
+
+/* Show `pixels` (width x height of them, row after row) in the window. */
+static inline int window_draw(int window, const uint32_t *pixels) {
+    return (int)syscall2(SYS_DRAW, (uint64_t)window, (uint64_t)pixels);
+}
+
+/* Wait up to `ms` milliseconds for an event. 1: *e holds one; 0: none came. */
+static inline int window_event(int window, struct window_event *e, uint64_t ms) {
+    return (int)syscall3(SYS_EVENT, (uint64_t)window, (uint64_t)e, ms);
+}
+
+/* ---- Drawing on a picture in our own memory -------------------------------- */
+
+struct picture {
+    uint32_t *pixels;
+    int width, height;
+};
+
+static inline void fill(struct picture *p, int x, int y, int w, int h, uint32_t colour) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > p->width)  w = p->width - x;
+    if (y + h > p->height) h = p->height - y;
+    for (int row = y; row < y + h; row++) {
+        for (int col = x; col < x + w; col++) p->pixels[row * p->width + col] = colour;
+    }
+}
+
+/* A filled circle: for each row, the widest span inside it. */
+static inline void disc(struct picture *p, int cx, int cy, int r, uint32_t colour) {
+    for (int dy = -r; dy <= r; dy++) {
+        int dx = 0;
+        while ((dx + 1) * (dx + 1) + dy * dy <= r * r) dx++;
+        fill(p, cx - dx, cy + dy, 2 * dx + 1, 1, colour);
+    }
+}
+
+/* A thick line: a disc at every point of Bresenham's line. */
+static inline void stroke(struct picture *p, int x0, int y0, int x1, int y1, int r, uint32_t colour) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+    int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+    int error = dx + dy;
+    for (;;) {
+        disc(p, x0, y0, r, colour);
+        if (x0 == x1 && y0 == y1) break;
+        int twice = 2 * error;
+        if (twice >= dy) { error += dy; x0 += sx; }
+        if (twice <= dx) { error += dx; y0 += sy; }
+    }
+}
+
+static inline void text(struct picture *p, int x, int y, const char *s, uint32_t colour) {
+    for (; *s; s++, x += 8) {
+        const uint8_t *glyph = (const uint8_t *)font8x8_basic[(uint8_t)*s & 0x7F];
+        for (int gy = 0; gy < 8; gy++) {
+            for (int gx = 0; gx < 8; gx++) {
+                if ((glyph[gy] >> gx) & 1) fill(p, x + gx, y + gy, 1, 1, colour);
+            }
+        }
+    }
+}
+
+/* clang may turn our loops into calls to memset and memcpy, even with
+   -ffreestanding. User programs have no C library, so here they are. */
+void *memset(void *to, int value, unsigned long count) {
+    unsigned char *t = to;
+    while (count--) *t++ = (unsigned char)value;
+    return to;
+}
+
+void *memcpy(void *to, const void *from, unsigned long count) {
+    unsigned char *t = to;
+    const unsigned char *f = from;
+    while (count--) *t++ = *f++;
+    return to;
+}
+```
+
+<CodeInfo>
+<What>
+- **`window_open`**, **`window_draw`** and **`window_event`** are one system call each, through `syscall2` and `syscall3` from `user/syscall.h`.
+- **`struct window_event`** must match the kernel's byte for byte, because the kernel copies it straight into the program's memory.
+- **`fill`**, **`disc`**, **`stroke`** and **`text`** are small, clipped versions of the kernel's drawing functions, for a `struct picture` in the program's memory.
+- It includes the same 8x8 font file as the kernel, `src/font8x8_basic.h`.
+- **`memset`** and **`memcpy`** are defined here, because clang may turn loops that fill or copy arrays into calls to them.
+</What>
+<Why>
+**Why do the programs draw for themselves, instead of asking the kernel to draw a line?** Every system call costs a switch into the kernel and back. A program that draws a picture with a thousand shapes would make a thousand calls. Drawing in its own memory costs no calls at all, and one `draw` shows the result. It also keeps drawing code, and its bugs, out of the kernel.
+
+**Why is `disc` so simple?** For each row it finds how wide the circle is there by counting, which is slow for large circles but tiny, and the balls here are at most 20 pixels across.
+</Why>
+</CodeInfo>
+
+## Two programs: user/sketch.c and user/bounce.c
+
+Create `user/sketch.c`:
+
+```c title="user/sketch.c"
+/* sketch: draw with the mouse in a window of its own (step 56).
+   Left button draws, right button erases, keys 1 to 6 pick a colour,
+   c clears, and the close box ends it. */
+#include "gui.h"
+
+#define W 480
+#define H 320
+#define BAR 32                      /* the colours along the top */
+
+static uint32_t pixels[W * H];      /* our picture: in .bss, so it starts at 0 */
+static const uint32_t colours[] = {
+    RGB(0, 0, 0), RGB(230, 57, 70), RGB(244, 162, 97), RGB(42, 157, 143),
+    RGB(69, 123, 157), RGB(131, 56, 236),
+};
+#define COLOURS (int)(sizeof(colours) / sizeof(colours[0]))
+
+static struct picture p = { pixels, W, H };
+static int chosen;
+
+static void draw_bar(void) {
+    fill(&p, 0, 0, W, BAR, RGB(226, 232, 240));
+    for (int i = 0; i < COLOURS; i++) {
+        if (i == chosen) fill(&p, 4 + i * 36, 2, 32, 28, RGB(15, 23, 42));
+        fill(&p, 7 + i * 36, 5, 26, 22, colours[i]);
+    }
+    text(&p, 232, 12, "1-6 colour  c clear", RGB(51, 65, 85));
+}
+
+static void clear(void) {
+    fill(&p, 0, BAR, W, H - BAR, RGB(255, 255, 255));
+}
+
+int main(void) {
+    int window = window_open(W, H, "Sketch");
+    if (window < 0) {
+        print_error("sketch: no desktop (type desktop first)\n");
+        return 1;
+    }
+    draw_bar();
+    clear();
+    window_draw(window, pixels);
+
+    int last_x = 0, last_y = 0, last_buttons = 0;
+    for (;;) {
+        struct window_event e;
+        if (window_event(window, &e, 1000) != 1) continue;     /* nothing for a second */
+        bool changed = false;
+        /* Take every event that is waiting, then draw once. */
+        do {
+            if (e.type == EVENT_CLOSE) return 0;               /* ending closes the window */
+            if (e.type == EVENT_KEY) {
+                if (e.key >= '1' && e.key < '1' + COLOURS) chosen = e.key - '1';
+                if (e.key == 'c') clear();
+                draw_bar();
+                changed = true;
+            }
+            if (e.type == EVENT_MOUSE) {
+                bool pressed = (e.buttons & MOUSE_LEFT) && !(last_buttons & MOUSE_LEFT);
+                if (pressed && e.y < BAR) {
+                    int i = (e.x - 4) / 36;
+                    if (e.x >= 4 && i < COLOURS) chosen = i;
+                    draw_bar();
+                    changed = true;
+                } else if ((e.buttons & (MOUSE_LEFT | MOUSE_RIGHT)) && e.y >= BAR) {
+                    bool erase = !(e.buttons & MOUSE_LEFT);
+                    /* Join to the last point if the button was held there. */
+                    bool joined = (last_buttons & e.buttons) && last_y >= BAR;
+                    struct picture area = { pixels + BAR * W, W, H - BAR };   /* below the bar */
+                    stroke(&area, joined ? last_x : e.x, (joined ? last_y : e.y) - BAR,
+                           e.x, e.y - BAR, erase ? 10 : 3,
+                           erase ? RGB(255, 255, 255) : colours[chosen]);
+                    changed = true;
+                }
+                last_x = e.x;
+                last_y = e.y;
+                last_buttons = e.buttons;
+            }
+        } while (window_event(window, &e, 0) == 1);
+        if (changed) window_draw(window, pixels);
+    }
+}
+```
+
+Create `user/bounce.c`:
+
+```c title="user/bounce.c"
+/* bounce: balls bouncing in a window of their own (step 56). Start a few:
+   each is its own program, and the CPUs share the work. Space adds a
+   ball; the close box ends it. */
+#include "gui.h"
+
+#define W 320
+#define H 240
+#define MAX_BALLS 12
+
+static uint32_t pixels[W * H];
+static struct picture p = { pixels, W, H };
+
+struct ball { int x, y, dx, dy, r; uint32_t colour; };
+static struct ball balls[MAX_BALLS];
+static int count;
+static uint64_t seed;
+
+/* A small pseudo-random number generator (xorshift): good enough for colours. */
+static uint32_t random(void) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return (uint32_t)seed;
+}
+
+static void add_ball(void) {
+    if (count == MAX_BALLS) return;
+    struct ball *b = &balls[count++];
+    b->r = 8 + random() % 12;
+    b->x = b->r + random() % (W - 2 * b->r);
+    b->y = b->r + random() % (H - 30 - 2 * b->r);
+    b->dx = 1 + random() % 4;
+    b->dy = 1 + random() % 4;
+    b->colour = RGB(64 + random() % 192, 64 + random() % 192, 64 + random() % 192);
+}
+
+int main(void) {
+    int window = window_open(W, H, "Bounce");
+    if (window < 0) {
+        print_error("bounce: no desktop (type desktop first)\n");
+        return 1;
+    }
+    seed = uptime() * 2654435761u + (uint64_t)getpid();    /* differs for each copy */
+    for (int i = 0; i < 3; i++) add_ball();
+
+    uint64_t frames = 0, started = uptime();
+    char line[40];
+    for (;;) {
+        struct window_event e;
+        while (window_event(window, &e, 0) == 1) {             /* don't wait: animate */
+            if (e.type == EVENT_CLOSE) return 0;
+            if (e.type == EVENT_KEY && e.key == ' ') add_ball();
+        }
+        fill(&p, 0, 0, W, H, RGB(15, 23, 42));
+        for (int i = 0; i < count; i++) {
+            struct ball *b = &balls[i];
+            b->x += b->dx;
+            b->y += b->dy;
+            if (b->x < b->r || b->x >= W - b->r) b->dx = -b->dx;
+            if (b->y < b->r || b->y >= H - 24 - b->r) b->dy = -b->dy;
+            disc(&p, b->x, b->y, b->r, b->colour);
+        }
+        /* "N balls, F frames a second" along the bottom. */
+        frames++;
+        uint64_t seconds = (uptime() - started) / 1000;
+        uint64_t rate = seconds ? frames / seconds : 0;
+        int at = 0;
+        line[at++] = (char)('0' + count / 10 % 10);
+        line[at++] = (char)('0' + count % 10);
+        const char *words = " balls, space adds one   fps ";
+        while (*words) line[at++] = *words++;
+        line[at++] = (char)('0' + rate / 10 % 10);
+        line[at++] = (char)('0' + rate % 10);
+        line[at] = '\0';
+        fill(&p, 0, H - 24, W, 24, RGB(30, 41, 59));
+        text(&p, 8, H - 16, line, RGB(203, 213, 225));
+        window_draw(window, pixels);
+        sleep(20);                                             /* about 50 frames a second */
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- **`sketch`** opens a 480 x 320 window, draws its bar and a white page, and shows it. Then it waits for events: keys 1 to 6 pick a colour, `c` clears, a press on the bar picks a colour, and a held button draws (left) or erases (right) from the last position. It takes **every** waiting event before drawing once, and ends with exit code 0 on `EVENT_CLOSE`.
+- **`bounce`** opens a 320 x 240 window with 3 balls, and animates: each frame it handles waiting events without waiting (space adds a ball, close ends it), moves and draws the balls, writes the count and the frames per second along the bottom, shows the picture, and sleeps 20 ms.
+- Each `bounce` seeds its random numbers from the time and its thread id, so two copies have different balls.
+- The pictures are `static` arrays, 600 KB and 300 KB, so they are in the program's `.bss` and not on its 16 KiB stack.
+</What>
+<Why>
+**Why does `sketch` wait up to a second, while `bounce` never waits?** `sketch` has nothing to do until something happens, so it waits for an event and costs nothing meanwhile. `bounce` must draw a new frame every 20 ms whatever happens, so it only looks at the queue. A real program that does both would wait for an event *or* the time of its next frame, whichever comes first, which `event`'s `ms` argument allows.
+
+**Why draw once after a batch of events?** When the mouse moves fast, many events queue up. Drawing and copying 600 KB after each one would let `sketch` fall behind the mouse. Drawing all strokes, then showing them once, keeps up.
+</Why>
+</CodeInfo>
+
+The Makefile builds every `.c` file in `user/` as a program and puts it on the disk, so there is nothing to add there.
+
+## Build and run
+
+Rebuild the disk so that the new programs are on it (`rm root.img; make root.img`), then `make run`. Start the desktop, and start the programs in the background with `start`. Each new window takes the keyboard, so click the terminal before typing the next command:
+
+<Checkpoint>
+```text
+root:/home> desktop
+root:/home> start bounce
+Started bounce as thread 6
+root:/home> start bounce
+Started bounce as thread 7
+root:/home> start sketch
+Started sketch as thread 8
+root:/home> windows
+  2  Picture: at 1030,170, 160 x 160 pixels
+  3  Clock: at 1030,50, 220 x 84 pixels
+  4  Bounce: at 40,440, 320 x 240 pixels
+  5  Bounce: at 380,440, 320 x 240 pixels
+  6  Sketch: at 720,440, 480 x 320 pixels
+  1  Terminal: at 40,60, 896 x 320 pixels (on top)
+```
+</Checkpoint>
+
+Draw in the sketch window, choose colours with the keys 1 to 6, and press space with a bounce window on top to add a ball:
+
+<img src={appsScreenshot} alt="The desktop with two Bounce windows showing coloured balls and 50 frames a second, and a Sketch window with strokes in black, orange and blue, below the terminal" style={{ width: "100%", borderRadius: "6px" }} />
+
+Then leave the desktop. Each program reads `EVENT_CLOSE` and ends, and the desktop waits for them before it gives the screen back:
+
+<Checkpoint>
+```text
+root:/home> desktop
+[kernel] thread 8 exited with code 0
+[kernel] thread 7 exited with code 0
+[kernel] thread 6 exited with code 0
+root:/home> ps
+   0  running on CPU 0     18 ticks  main
+   1  blocked               0 ticks  net
+   2  sleeping             22 ticks  tcp
+   3  sleeping              0 ticks  irqbalance
+root:/home> run sketch
+sketch: no desktop (type desktop first)
+```
+- All three programs ended with code 0: they read the close event, and their windows were closed when they ended. The order depends on which thread looked first.
+- Without the desktop, `window` returns -1 and the program says why.
+</Checkpoint>
+
+<Callout type="tip" title="Try it: kill a program with a window">
+Start `bounce`, click the terminal, and `kill` its thread. The window disappears on the next frame: the idle thread's reaper frees the thread's files, and `free_file` calls `wm_close`. A program that crashes loses its window the same way.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **"undefined symbol: memset" when linking the programs**: clang turned a loop into a call. `user/gui.h` must define `memset` and `memcpy`, and a program must include it only once.
+- **"font8x8_basic.h not found"**: `gui.h` includes `../src/font8x8_basic.h`, the font you downloaded in step 3.
+- **The window opens but stays white**: `draw` failed. It copies `width x height x 4` bytes, so the picture must be exactly the window's size, and in the program's memory.
+- **Clicks land a few pixels off**: event positions are relative to the drawing area, which starts `BORDER` pixels right and `TITLE_H` pixels down from the frame's corner.
+- **`desktop` never comes back after you type it the second time**: a program with a window does not end when it gets `EVENT_CLOSE`. The desktop waits for every window to close. `kill` the program, and check its event loop.
+- **Lines jump across the sketch when the pointer comes back into the window**: the window did not hear the button go up outside it. Check `mouse_owner`.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Real systems **share memory** between a program and the compositor instead of copying: in Wayland a program attaches a buffer in shared memory or GPU memory (a dma-buf) to its surface and **commits** it; the compositor reads it directly and tells the program when it may reuse it. Programs **sleep** until an event comes (on a file descriptor, with `poll`) instead of waking every 10 ms, and the compositor tells them when to draw the next frame, in step with the display. Input goes through a library such as libinput, with keyboard layouts, repeat, and many more kinds of event. And security matters: on X11 any program could read every key; Wayland only gives keys to the focused window, as we do here.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A window can be a file descriptor, like a file or a socket: opened with a system call, closed by `close` or the end of the program.
+- Programs draw in their own memory and hand the kernel a finished picture, so the window never shows half a frame and drawing costs no system calls.
+- Events flow the other way, through a queue per window: keys for the window on top, mouse positions relative to the drawing area, and a request to close.
+- While a button is held, the window it went down in captures the mouse, so every press is followed by a release.
+- Asking windows to close and waiting for their owners keeps freed memory out of reach; closing a program's files closes its windows however it ends.
+</Summary>
+
+This is the end of Advanced 5, and of the guide so far. Your kernel draws a desktop with a wallpaper and see-through shadows, reads the mouse, shows pictures, lets you drag windows about, and runs programs in user mode that open windows of their own. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.

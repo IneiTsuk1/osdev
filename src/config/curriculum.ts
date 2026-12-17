@@ -198,6 +198,13 @@ export const buildParts: BuildPart[] = [
     result: 'The kernel gets its address by DHCP, answers ping, looks names up, downloads and serves a megabyte in under a second, and a web server running as an ordinary program serves pages to your own browser.',
     advanced: true,
   },
+  {
+    id: 'graphics',
+    title: 'Draw graphics and windows',
+    summary: 'Draw shapes and text into a back buffer, read the PS/2 mouse, show pictures with see-through colours, build a desktop with a compositor, and let user programs open windows of their own.',
+    result: 'A desktop with a wallpaper and draggable windows: the shell runs in a terminal window, and programs in user mode draw and animate in windows beside it.',
+    advanced: true,
+  },
 ]
 
 /** Which list on the build page a part belongs to. */
