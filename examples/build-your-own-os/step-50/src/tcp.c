@@ -67,6 +67,7 @@ struct tcp_connection {
     uint8_t out[SEND_BUFFER];       /* a ring: byte snd_una is at out_start */
     size_t out_start, out_count;
     uint32_t peer_window;           /* how much they will take               */
+    uint32_t snd_wl1, snd_wl2;      /* seq and ack of the segment it came in */
     uint16_t peer_mss;              /* the biggest segment they want         */
     uint32_t cwnd, ssthresh;        /* congestion window, slow-start threshold */
     int dupacks;                    /* the same ACK again: a segment is missing */
@@ -133,6 +134,23 @@ bool tcp_listen(uint16_t port) {
     return ok;
 }
 
+/* Does any of a segment of `length` (data, plus 1 for a FIN) starting at
+   `seq` fall inside the room we have from rcv_nxt? Sequence numbers wrap,
+   so this uses seq_before/seq_after, never < and >. */
+static bool acceptable(const struct tcp_connection *c, uint32_t seq, size_t length) {
+    uint32_t room = (uint32_t)(RECEIVE_BUFFER - c->in_count);
+    uint32_t window_end = c->rcv_nxt + room;            /* one past the last byte */
+    if (length == 0) {
+        if (room == 0) return seq == c->rcv_nxt;
+        return !seq_before(seq, c->rcv_nxt) && seq_before(seq, window_end);
+    }
+    if (room == 0) return false;                        /* even a probe: answer, don't keep */
+    uint32_t last = seq + (uint32_t)length - 1;
+    bool first_in = !seq_before(seq, c->rcv_nxt) && seq_before(seq, window_end);
+    bool last_in = !seq_before(last, c->rcv_nxt) && seq_before(last, window_end);
+    return first_in || last_in;
+}
+
 static bool is_listening(uint16_t port) {
     for (int i = 0; i < 4; i++) {
         if (listening[i] == port) return true;
@@ -180,6 +198,8 @@ static void take_syn(struct tcp_connection *c, const struct tcp_header *h, const
     c->irs = ntohl(h->seq);
     c->rcv_nxt = c->irs + 1;
     c->peer_window = ntohs(h->window);
+    c->snd_wl1 = c->irs;
+    c->snd_wl2 = c->iss;
     size_t i = 0;
     while (i < length && options[i] != 0) {            /* 0: end of options */
         if (options[i] == 1) { i++; continue; }         /* 1: padding        */
@@ -509,6 +529,19 @@ void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
         return;
     }
 
+    /* Is any of the segment inside our receive window (RFC 9293, 3.10.7.4)?
+       If not, it is an old repeat or a forgery: say where we are with an
+       ACK, and use nothing in it, not even its ACK number. */
+    if (!acceptable(c, seq, payload_length + ((flags & TCP_FIN) ? 1 : 0))) {
+        if (c->state == TCP_TIME_WAIT && (flags & TCP_FIN)) {
+            c->time_wait_until = now_us() + TIME_WAIT_US;   /* their FIN again */
+        }
+        c->ack_now = true;
+        lock_release(&tcp_lock);
+        output(c);
+        return;
+    }
+
     if (flags & TCP_ACK) {
         if (c->state == TCP_SYN_RECEIVED) {
             if (ack != c->iss + 1) {
@@ -519,9 +552,24 @@ void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
             c->retransmit_at = 0;
             c->state = TCP_ESTABLISHED;         /* the handshake is done */
         }
+        if (seq_after(ack, c->snd_max)) {
+            /* An ACK for bytes we never sent: answer with ours, ignore it. */
+            c->ack_now = true;
+            lock_release(&tcp_lock);
+            output(c);
+            return;
+        }
+        /* Take their window only from a segment newer than the one we last
+           took it from, so a late, reordered segment cannot change it
+           (RFC 9293's SND.WL1 and SND.WL2). */
         uint32_t old_window = c->peer_window;
-        c->peer_window = ntohs(h->window);
-        if (seq_after(ack, c->snd_una) && !seq_after(ack, c->snd_max)) {
+        if (!seq_before(ack, c->snd_una) &&
+            (seq_after(seq, c->snd_wl1) || (seq == c->snd_wl1 && !seq_before(ack, c->snd_wl2)))) {
+            c->peer_window = ntohs(h->window);
+            c->snd_wl1 = seq;
+            c->snd_wl2 = ack;
+        }
+        if (seq_after(ack, c->snd_una)) {
             acknowledged(c, ack);
         } else if (ack == c->snd_una && payload_length == 0 && !(flags & TCP_FIN) &&
                    c->snd_nxt != c->snd_una && c->peer_window == old_window) {
@@ -580,6 +628,11 @@ void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
         }
         if (c->state == TCP_TIME_WAIT) c->time_wait_until = now_us() + TIME_WAIT_US;
         c->ack_now = true;                          /* also when it is a repeat */
+    } else if (flags & TCP_FIN) {
+        /* A FIN after a gap. We do not keep it: it only counts once all the
+           data before it is here, and they will send it again. Tell them
+           at once where we are, as for any segment out of order. */
+        c->ack_now = true;
     }
     maybe_free(c);
     bool more = c->state != TCP_FREE;

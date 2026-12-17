@@ -23,6 +23,8 @@ struct dns_header {
 #define FLAG_RECURSION_DESIRED 0x0100   /* "find it for me", not just "what do you know?" */
 #define TYPE_A 1                        /* an IPv4 address */
 #define CLASS_IN 1                      /* the Internet    */
+#define TYPE_CNAME 5                    /* "that name is another name for this one" */
+#define FLAG_TRUNCATED 0x0200           /* the answer did not fit in 512 bytes */
 
 /* The answer we wait for. The net thread copies it here (got_answer). */
 static struct {
@@ -78,21 +80,65 @@ static size_t skip_name(const uint8_t *m, size_t length, size_t at) {
         uint8_t size = m[at];
         if (size == 0) return at + 1;
         if ((size & 0xC0) == 0xC0) return at + 2 <= length ? at + 2 : 0;
+        if (size & 0xC0) return 0;                  /* 0x40 and 0x80 are reserved */
         at += 1 + size;
     }
     return 0;
 }
 
+/* Copy the name at `at` to `out` (at most 256 bytes) as plain labels,
+   following pointers. A pointer can point anywhere, even at itself, so
+   only 16 jumps are allowed. Returns false if the name is damaged. */
+static bool read_name(const uint8_t *m, size_t length, size_t at, uint8_t *out) {
+    size_t written = 0;
+    int jumps = 0;
+    while (at < length) {
+        uint8_t size = m[at];
+        if ((size & 0xC0) == 0xC0) {
+            if (at + 2 > length || ++jumps > 16) return false;
+            at = (size_t)(size & 0x3F) << 8 | m[at + 1];
+            continue;
+        }
+        if (size & 0xC0) return false;
+        if (at + 1 + size > length || written + 1 + size > 256) return false;
+        memcpy(out + written, m + at, 1 + (size_t)size);
+        written += 1 + (size_t)size;
+        if (size == 0) return true;
+        at += 1 + size;
+    }
+    return false;
+}
+
+/* Are two names in label form the same? DNS ignores the case of letters. */
+static bool same_name(const uint8_t *a, const uint8_t *b) {
+    for (size_t i = 0;; ) {
+        if (a[i] != b[i]) return false;             /* label sizes differ */
+        size_t size = a[i++];
+        if (size == 0) return true;
+        for (; size > 0; size--, i++) {
+            uint8_t x = a[i], y = b[i];
+            if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+            if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+            if (x != y) return false;
+        }
+    }
+}
+
 static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
 
-/* Find the first IPv4 address among the answers. */
-static bool read_answer(ip_addr *out) {
+/* Check that the answer is for `question` (the name we sent, as labels),
+   then find its IPv4 address, following CNAMEs. */
+static bool read_answer(const uint8_t *question, ip_addr *out) {
     const uint8_t *m = answer.data;
     size_t length = answer.length;
     const struct dns_header *h = (const struct dns_header *)m;
     uint16_t flags = ntohs(h->flags);
-    if (!(flags & FLAG_RESPONSE)) {
-        last_error = "not an answer";
+    if (!(flags & FLAG_RESPONSE) || ((flags >> 11) & 0xF) != 0) {
+        last_error = "not an answer to a query";
+        return false;
+    }
+    if (flags & FLAG_TRUNCATED) {
+        last_error = "the answer was too long for UDP";
         return false;
     }
     if ((flags & 0xF) == 3) {
@@ -103,25 +149,35 @@ static bool read_answer(ip_addr *out) {
         last_error = "the server could not answer";
         return false;
     }
+    /* Our question, repeated: it must be exactly the one we asked. */
+    uint8_t wanted[256];
     size_t at = sizeof(struct dns_header);
-    for (int i = 0; i < ntohs(h->questions); i++) {    /* our question, repeated */
-        at = skip_name(m, length, at);
-        if (at == 0) break;
-        at += 4;                                        /* type and class */
+    if (ntohs(h->questions) != 1 || !read_name(m, length, at, wanted) ||
+        (at = skip_name(m, length, at)) == 0 || at + 4 > length ||
+        !same_name(wanted, question) || get16(m + at) != TYPE_A || get16(m + at + 2) != CLASS_IN) {
+        last_error = "the answer is not for our question";
+        return false;
     }
-    for (int i = 0; at != 0 && i < ntohs(h->answers); i++) {
+    at += 4;                                            /* type and class */
+    for (int i = 0; i < ntohs(h->answers); i++) {
+        uint8_t owner[256];
+        if (!read_name(m, length, at, owner)) break;
         at = skip_name(m, length, at);
         if (at == 0 || at + 10 > length) break;
         uint16_t type = get16(m + at), class = get16(m + at + 2);
         uint16_t size = get16(m + at + 8);              /* after a 4-byte TTL */
         at += 10;
         if (at + size > length) break;
-        /* An answer can also be a CNAME ("that name is another name for
-           this one"); the server then adds the other name's A record. */
-        if (type == TYPE_A && class == CLASS_IN && size == 4) {
-            const uint8_t *a = m + at;
-            *out = IP(a[0], a[1], a[2], a[3]);
-            return true;
+        /* Only records about the name we want count. A CNAME says "that
+           name is another name for this one": from then on we want the
+           other name, whose A record the server adds after it. */
+        if (class == CLASS_IN && same_name(owner, wanted)) {
+            if (type == TYPE_A && size == 4) {
+                const uint8_t *a = m + at;
+                *out = IP(a[0], a[1], a[2], a[3]);
+                return true;
+            }
+            if (type == TYPE_CNAME && !read_name(m, length, at, wanted)) break;
         }
         at += size;
     }
@@ -164,7 +220,7 @@ bool dns_lookup(const char *name, ip_addr *out) {
                 thread_sleep(10);
             }
             if (answer.arrived) {
-                found = read_answer(out);
+                found = read_answer(m + sizeof(*h), out);
                 if (!found) break;                      /* an answer, just not a good one */
             }
         }

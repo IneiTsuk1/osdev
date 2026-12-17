@@ -2,7 +2,7 @@
 
 Bugs found in the "Build your own OS" guide and its example code, with steps to reproduce. Fixed ones stay listed, so the history is clear.
 
-Last review: 2026-12-16, at commit 0d95d20, when the guide had 54 steps. Step numbers below are the current ones (45 steps, after nine pairs of steps were combined in v0.15.0). Bugs 6 to 13 come from an external static review of step 49, checked against the code and fixed or logged on 2026-12-17 (51 steps).
+Last review: 2026-12-16, at commit 0d95d20, when the guide had 54 steps. Step numbers below are the current ones (45 steps, after nine pairs of steps were combined in v0.15.0). Bugs 6 to 17 come from two external static reviews of step 49, checked against the code and fixed or logged on 2026-12-17 (51 steps).
 
 ## Open
 
@@ -46,24 +46,26 @@ Last review: 2026-12-16, at commit 0d95d20, when the guide had 54 steps. Step nu
 
 **Status:** kept, not a bug. An external review (2026-12-17) suggested putting them behind a build option. The page explains they exist only to be caught; a real kernel would not have them. If the guide ever gets a "release" build, gate them with a Makefile flag that is off by default.
 
-### 12. Corrupt-disk checks still missing in ext2 and FAT (FAT from step 12, ext2 from step 19)
+### 12. FAT cluster chains that loop are followed for ever (steps 12 to 51)
 
-**What happens:** a hand-made or damaged disk can still hang or crash the kernel in places the directory-entry fix (bug 7) does not cover:
-- `ext2_init` divides by `blocks_per_group` and `inodes_per_group` from the superblock without checking they are non-zero, and inode numbers are not checked against `inodes_count` before indexing the group table.
-- FAT32 cluster chains (`src/fat.c`) are followed until an end marker, so a chain that loops back on itself never ends.
+**What happens:** FAT32 cluster chains (`src/fat.c`) are followed until an end marker, so a damaged chain that points back to an earlier cluster never ends, and `ls` or `cat` hangs. (The ext2 half of this entry was fixed on 2026-12-17: see bug 14.)
 
-**To reproduce:** set `s_blocks_per_group` to 0 in `root.img` with a hex editor (offset 1024 + 32), or make a FAT entry point to its own cluster, then boot.
+**To reproduce:** make a FAT entry point to its own cluster in `disk.img` with a hex editor, then `ls /fat`.
 
-**Possible fix:** check the superblock fields in `ext2_init` and refuse the mount; count clusters while walking a chain and stop after the volume's cluster count.
+**Possible fix:** count clusters while walking a chain and stop after the volume's cluster count.
 
-**Impact:** low. Only disks made by hand trigger it; `mke2fs` and `mkfs.fat` images are fine.
+**Impact:** low. Only disks made by hand trigger it; `mkfs.fat` images are fine.
 
-### 13. Smaller hardening ideas from the external review (not done)
+### 13. Smaller hardening ideas, and findings that are not bugs, from the external reviews
 
 - **`pmm_free`** already takes `pmm_lock` and refuses frame 0, frames past the end and double frees, but does not refuse an address that is not page-aligned (it frees the frame that contains it).
 - **`vmm.c`** halts the kernel when it runs out of frames for a page table (`next_table`), where it could return an error to the caller.
 - **`heap.c`** has no debug checks for a bad or double `kfree` or a damaged block header.
-- **ELF `p_align` and offset/address congruence** are not checked. They do not matter here: the loader copies bytes into fresh pages instead of mapping the file, so any alignment works.
+- **ELF `p_align` and offset/address congruence** are not checked (raised by both external reviews). They do not matter here: the loader never uses `p_align`, and copies bytes into fresh pages instead of mapping the file, so any alignment works. Every number it does use is range-checked, with wrap checks, before `layout_problem` compares segments.
+- **UDP ephemeral ports** (`udp_pick_port`, step 51): the second review saw a race on `next_udp_port`. Two threads can read the same value, but `udp_bind` claims a port under `bindings_lock`, so only one of them gets it and the other tries the next port. No port is ever given twice.
+- **The DNS client always uses port 40053.** Real resolvers pick a random source port as well as a random ID, so a forger must guess both (RFC 5452). Ours relies on the ID, the server's address and the question check (bug 17).
+- **Step 49's TCP** is the simple first version: it takes data only in order and trusts every ACK's window. Step 50 replaces it, and the checks of bug 16 are there.
+- **The user-mode resolver** in `user/net.h` (step 51, used by `nslookup` and `get`) still parses answers the simple way. It can only harm the program using it, not the kernel.
 - **TCP** (steps 49 to 51) is a teaching stack, not a conformance-tested one. Step 50 covers windows, retransmission, congestion control, zero-window probes and TIME_WAIT, but there is no urgent data, no window scaling or SACK, and sequence checks are simpler than RFC 9293's.
 - **Tests and CI:** the guide is tested by building every step and booting it in QEMU by hand (see "How the review was done"). A GitHub Actions job that builds each step and boots a few in QEMU would catch regressions sooner.
 
@@ -102,6 +104,22 @@ Fixed on 2026-12-17, found by an external review. The first segment to touch a p
 ### 10. Raw sector commands could interleave with file system disk access (steps 11 to 51; fixed from step 36)
 
 Fixed from step 36 on 2026-12-17, found by an external review. The file systems are serialized by `fs_lock`, but the shell's `sector` and `write` commands call `ata_read` and `ata_write` directly, so a background program reading files could send its ATA command at the same moment. From step 36 the driver has its own `ata_lock` mutex, held for each whole command. Steps 11 to 35 still have the gap; it needs `sector` or `write` to be used while a background program reads files. Device waits were already bounded (`wait_not_busy` gives up after 10,000,000 polls).
+
+### 14. ext2 trusted the superblock and block numbers (steps 19 to 51)
+
+Fixed on 2026-12-17, found by a second external review. `ext2_init` divided by `blocks_per_group` and `inodes_per_group` without checking them, a group larger than one bitmap block made `take_bit` read past its buffer, and `free_block` used block numbers from inodes to index the group table unchecked. `superblock_problem` now checks the group sizes, inode size, first data block, block count against the disk size, and inode count against the groups; `read_block`, `write_block`, `free_block` and `free_inode` refuse numbers outside the file system. **To reproduce:** write 0 at byte 1056 of `root.img` (`s_blocks_per_group`) and boot. Now it prints `ext2: the superblock is damaged (a group of size 0)` and mounts nothing at `/`.
+
+### 15. `accept` could leave a connection open that the program never learns about (step 51)
+
+Fixed on 2026-12-17, found by a second external review. If the address pointer was bad, `sys_accept` accepted the connection, gave it a file number, then returned -1, so the program held a socket it could not name until it exited. Now the pointer is checked before accepting, and the new file number is closed if the final copy still fails.
+
+### 16. TCP used segments before checking they were in the window (steps 50 and 51)
+
+Fixed on 2026-12-17, found by a second external review. `tcp_receive` took the window from every ACK, even a late, reordered segment or one acknowledging bytes never sent, and used the ACK number of segments outside the receive window. Now (RFC 9293): a segment with no part inside the receive window, or acknowledging bytes beyond `snd_max`, only gets an ACK back; the window is taken only by the `SND.WL1`/`SND.WL2` rule; and a FIN after a gap is acknowledged at once (it is still dropped until the gap is filled, and the sender resends it). **Tested:** the page's checkpoints, and the "lose some segments" tip (1 in 50 sent and 1 in 100 received segments lost): a 1 MiB file both ways arrives intact.
+
+### 17. DNS took any A record in an answer with our ID (steps 48 to 51)
+
+Fixed on 2026-12-17, found by a second external review. `read_answer` checked only the response bit and the result code, then took the first A record whatever name it was for. Now it checks the opcode and the TC bit, that the answer repeats exactly our question (name, type A, class IN), and takes only A records for our name, following CNAMEs. Names are read with at most 16 pointer jumps, and reserved label types are refused. **Tested:** `host github.com`, `host www.github.com`, `host GitHub.COM` and `host nosuch.invalid`.
 
 ## How the review was done
 

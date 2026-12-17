@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.18.2
+
+Fixes from a second external code review. As before, each finding was checked against the code; the real ones are fixed where the code first appears and carried through to step 51, with the pages updated (BUGS.md 12 to 17).
+
+- Step 19 on: ext2 checks the superblock before using it (`superblock_problem`), and refuses block and inode numbers outside the file system
+- Step 48 on: DNS answers must repeat our question exactly; only A records for our name count, CNAMEs are followed, pointer loops and truncated answers are refused
+- Step 50 on: TCP checks that a segment is inside the receive window before using it, ignores ACKs for bytes never sent, takes the peer's window only from newer segments (SND.WL1/WL2), and acknowledges an early FIN at once
+- Step 51: `accept` checks the address pointer before taking a connection, and closes the new file number if the copy fails
+
 ## 0.18.1
 
 Fixes from an external code review of step 49. Each finding was checked against the code first; the real ones are fixed where the code first appears and carried through to step 51, with the pages updated. Details and the rest of the findings are in BUGS.md (6 to 13).

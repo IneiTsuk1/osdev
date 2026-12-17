@@ -494,11 +494,35 @@ static uint32_t group_table_blocks;
 static bool read_only;              /* true if we must not change the disk */
 
 static bool read_block(uint32_t block, void *buffer) {
+    if (block >= sb.blocks_count) return false;             /* not on this file system */
     return ata_read(drive, block * sectors_per_block, sectors_per_block, buffer);
 }
 
 static bool write_block(uint32_t block, const void *buffer) {
+    if (block >= sb.blocks_count) return false;
     return ata_write(drive, block * sectors_per_block, sectors_per_block, buffer);
+}
+
+/* A damaged or hostile disk can hold any numbers in its superblock. The
+   code below divides by some of them, sizes buffers with others and indexes
+   the group table with the rest, so check them all before using any. */
+static const char *superblock_problem(void) {
+    uint32_t size = 1024u << sb.log_block_size;
+    uint32_t inode_bytes = sb.rev_level == 0 ? 128 : sb.inode_size;
+    if (sb.blocks_per_group == 0 || sb.inodes_per_group == 0) return "a group of size 0";
+    if (sb.blocks_per_group > size * 8 || sb.inodes_per_group > size * 8)
+        return "a group bigger than its one-block bitmap";
+    if (inode_bytes < 128 || inode_bytes > size || (inode_bytes & (inode_bytes - 1)))
+        return "a bad inode size";
+    if (sb.first_data_block != (size == 1024 ? 1u : 0u)) return "a bad first data block";
+    if (sb.blocks_count <= sb.first_data_block) return "no blocks";
+    if ((uint64_t)sb.blocks_count * (size / SECTOR_SIZE) > ata_sector_count(drive))
+        return "more blocks than the disk has";
+    uint64_t groups = (sb.blocks_count - sb.first_data_block + sb.blocks_per_group - 1) /
+                      sb.blocks_per_group;
+    if (sb.inodes_count == 0 || sb.inodes_count > groups * sb.inodes_per_group)
+        return "more inodes than its groups hold";
+    return NULL;
 }
 
 bool ext2_init(int disk) {
@@ -532,6 +556,12 @@ bool ext2_init(int disk) {
     if (sb.feature_ro_compat & ~RO_COMPAT_KNOWN) {
         kprintf("ext2: unknown read-only features: mounting it read-only\n");
         read_only = true;
+    }
+
+    const char *problem = superblock_problem();
+    if (problem) {
+        kprintf("ext2: the superblock is damaged (%s)\n", problem);
+        return false;
     }
 
     block_size        = 1024 << sb.log_block_size;
@@ -694,7 +724,7 @@ static uint32_t alloc_block(uint32_t near) {
 }
 
 static void free_block(uint32_t block) {
-    if (block == 0) return;
+    if (block < sb.first_data_block || block >= sb.blocks_count) return;   /* 0, or damaged */
     uint32_t g = (block - sb.first_data_block) / sb.blocks_per_group;
     uint32_t bit = (block - sb.first_data_block) % sb.blocks_per_group;
     if (clear_bit(groups[g].block_bitmap, bit)) {
@@ -720,6 +750,7 @@ static uint32_t alloc_inode(uint32_t near, bool directory) {
 }
 
 static void free_inode(uint32_t number, bool directory) {
+    if (number == 0 || number > sb.inodes_count) return;
     uint32_t g = (number - 1) / sb.inodes_per_group;
     if (clear_bit(groups[g].inode_bitmap, (number - 1) % sb.inodes_per_group)) {
         groups[g].free_inodes++;
@@ -738,12 +769,13 @@ static uint32_t group_of_inode(uint32_t number) {
 - `take_bit` finds the first 0 in a bitmap block, sets it to 1, and saves the bitmap. `clear_bit` does the reverse.
 - `alloc_block` looks for a group with free blocks, starting with the group it is asked for, takes a bit, lowers both free counts, and fills the new block with zeros.
 - `alloc_inode` does the same for inodes, and also counts directories in `used_dirs`.
-- `free_block` and `free_inode` give them back.
+- `free_block` and `free_inode` give them back. They ignore numbers outside the file system, and `write_block`, like `read_block`, refuses blocks past its end.
 </What>
 <Why>
 - **Three places agree.** The bitmap is the truth; the free counts in the group descriptor and the superblock are summaries that let the driver skip full groups without reading their bitmaps. Changing one and not the others is exactly what `e2fsck` reports as "free blocks count wrong".
 - **`near`.** Starting the search in the file's own group keeps a file's blocks close to its inode, which is the reason block groups exist.
 - **Zeroing new blocks.** A new indirect block must read as "no blocks yet" (all zeros), not as old block numbers left by a deleted file. Zeroing every new block also means a deleted file's contents can never show up in a new one.
+- **Checking numbers before freeing.** The block numbers come from an inode on the disk. A damaged one could hold any number, and `free_block` uses it to pick a group: unchecked, it would change memory past the end of the group table.
 - **Bit `i` is block `first + i`.** With 1 KiB blocks, block 0 is not in any group (`first_data_block` is 1), so bit 0 of group 0 is block 1.
 </Why>
 </CodeInfo>

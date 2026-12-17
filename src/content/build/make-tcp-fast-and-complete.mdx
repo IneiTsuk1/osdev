@@ -261,6 +261,7 @@ struct tcp_connection {
     uint8_t out[SEND_BUFFER];       /* a ring: byte snd_una is at out_start */
     size_t out_start, out_count;
     uint32_t peer_window;           /* how much they will take               */
+    uint32_t snd_wl1, snd_wl2;      /* seq and ack of the segment it came in */
     uint16_t peer_mss;              /* the biggest segment they want         */
     uint32_t cwnd, ssthresh;        /* congestion window, slow-start threshold */
     int dupacks;                    /* the same ACK again: a segment is missing */
@@ -327,6 +328,23 @@ bool tcp_listen(uint16_t port) {
     return ok;
 }
 
+/* Does any of a segment of `length` (data, plus 1 for a FIN) starting at
+   `seq` fall inside the room we have from rcv_nxt? Sequence numbers wrap,
+   so this uses seq_before/seq_after, never < and >. */
+static bool acceptable(const struct tcp_connection *c, uint32_t seq, size_t length) {
+    uint32_t room = (uint32_t)(RECEIVE_BUFFER - c->in_count);
+    uint32_t window_end = c->rcv_nxt + room;            /* one past the last byte */
+    if (length == 0) {
+        if (room == 0) return seq == c->rcv_nxt;
+        return !seq_before(seq, c->rcv_nxt) && seq_before(seq, window_end);
+    }
+    if (room == 0) return false;                        /* even a probe: answer, don't keep */
+    uint32_t last = seq + (uint32_t)length - 1;
+    bool first_in = !seq_before(seq, c->rcv_nxt) && seq_before(seq, window_end);
+    bool last_in = !seq_before(last, c->rcv_nxt) && seq_before(last, window_end);
+    return first_in || last_in;
+}
+
 static bool is_listening(uint16_t port) {
     for (int i = 0; i < 4; i++) {
         if (listening[i] == port) return true;
@@ -374,6 +392,8 @@ static void take_syn(struct tcp_connection *c, const struct tcp_header *h, const
     c->irs = ntohl(h->seq);
     c->rcv_nxt = c->irs + 1;
     c->peer_window = ntohs(h->window);
+    c->snd_wl1 = c->irs;
+    c->snd_wl2 = c->iss;
     size_t i = 0;
     while (i < length && options[i] != 0) {            /* 0: end of options */
         if (options[i] == 1) { i++; continue; }         /* 1: padding        */
@@ -703,6 +723,19 @@ void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
         return;
     }
 
+    /* Is any of the segment inside our receive window (RFC 9293, 3.10.7.4)?
+       If not, it is an old repeat or a forgery: say where we are with an
+       ACK, and use nothing in it, not even its ACK number. */
+    if (!acceptable(c, seq, payload_length + ((flags & TCP_FIN) ? 1 : 0))) {
+        if (c->state == TCP_TIME_WAIT && (flags & TCP_FIN)) {
+            c->time_wait_until = now_us() + TIME_WAIT_US;   /* their FIN again */
+        }
+        c->ack_now = true;
+        lock_release(&tcp_lock);
+        output(c);
+        return;
+    }
+
     if (flags & TCP_ACK) {
         if (c->state == TCP_SYN_RECEIVED) {
             if (ack != c->iss + 1) {
@@ -713,9 +746,24 @@ void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
             c->retransmit_at = 0;
             c->state = TCP_ESTABLISHED;         /* the handshake is done */
         }
+        if (seq_after(ack, c->snd_max)) {
+            /* An ACK for bytes we never sent: answer with ours, ignore it. */
+            c->ack_now = true;
+            lock_release(&tcp_lock);
+            output(c);
+            return;
+        }
+        /* Take their window only from a segment newer than the one we last
+           took it from, so a late, reordered segment cannot change it
+           (RFC 9293's SND.WL1 and SND.WL2). */
         uint32_t old_window = c->peer_window;
-        c->peer_window = ntohs(h->window);
-        if (seq_after(ack, c->snd_una) && !seq_after(ack, c->snd_max)) {
+        if (!seq_before(ack, c->snd_una) &&
+            (seq_after(seq, c->snd_wl1) || (seq == c->snd_wl1 && !seq_before(ack, c->snd_wl2)))) {
+            c->peer_window = ntohs(h->window);
+            c->snd_wl1 = seq;
+            c->snd_wl2 = ack;
+        }
+        if (seq_after(ack, c->snd_una)) {
             acknowledged(c, ack);
         } else if (ack == c->snd_una && payload_length == 0 && !(flags & TCP_FIN) &&
                    c->snd_nxt != c->snd_una && c->peer_window == old_window) {
@@ -774,6 +822,11 @@ void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
         }
         if (c->state == TCP_TIME_WAIT) c->time_wait_until = now_us() + TIME_WAIT_US;
         c->ack_now = true;                          /* also when it is a repeat */
+    } else if (flags & TCP_FIN) {
+        /* A FIN after a gap. We do not keep it: it only counts once all the
+           data before it is here, and they will send it again. Tell them
+           at once where we are, as for any segment out of order. */
+        c->ack_now = true;
     }
     maybe_free(c);
     bool more = c->state != TCP_FREE;
@@ -1031,7 +1084,8 @@ void tcp_list(void) {
 - **`output`** calls `next_segment` and `transmit` until there is nothing left to send. It sends with the lock released.
 - **`rtt_sample`** applies RFC 6298's formulas; **`acknowledged`** frees acknowledged bytes, takes a round-trip sample, grows `cwnd` (slow start or congestion avoidance) and restarts the resend timer.
 - **`store`** puts received bytes in their place in the ring, marks them in `have`, then moves every byte that is now in order to the readable part.
-- **`tcp_receive`** handles a new SYN on a listening port, the answer to our own SYN (`SYN_SENT`), RSTs, ACKs (counting duplicates, and on the third, halving and asking for a fast retransmit), data (acknowledged now or within 40 ms), and FINs, then sends what is due.
+- **`acceptable`** says whether any part of a segment falls inside the room we have from `rcv_nxt`, as RFC 9293 defines it. A FIN counts as one byte.
+- **`tcp_receive`** handles a new SYN on a listening port, the answer to our own SYN (`SYN_SENT`), RSTs, ACKs (counting duplicates, and on the third, halving and asking for a fast retransmit), data (acknowledged now or within 40 ms), and FINs, then sends what is due. A segment that is not `acceptable`, or that acknowledges bytes we never sent, only gets an ACK back. Their window is taken only from segments newer than the last one it came from (`snd_wl1`, `snd_wl2`).
 - **`timeout`** gives up after 8 timeouts in a row, doubles the RTO, resends a SYN, probes a zero window, or, for real loss, drops `cwnd` to one segment and goes back to `snd_una`.
 - **`tcp_timer_main`** is a kernel thread that looks at every connection every 10 ms: it ends TIME_WAIT, fires resend timers, and sends delayed ACKs and anything else ready.
 - **`tcp_connect`** takes a free slot and an ephemeral port, sends SYN and waits for the handshake. **`tcp_read`**, **`tcp_write`** and **`tcp_close`** work on the rings; `tcp_close` does not wait, like `close` on Unix.
@@ -1045,6 +1099,12 @@ void tcp_list(void) {
 **Why is `cwnd` capped at the send buffer?** No more than 16 KiB can ever be in flight, because that is all the send buffer holds. Without a cap, a long transfer with no losses would grow `cwnd` without end, and a later loss would halve a meaningless number.
 
 **Why is the receive buffer 32 KiB?** Our window can be no larger than the free space in it. With 8 KiB, a single lost segment filled the window with early segments, the sender stopped, and waited for its timeout. With 32 KiB there is room for the gap to be filled by a fast retransmit.
+
+**Why check a segment before using any of it?** A segment can be an old copy that wandered in late, or a forgery from someone who guessed our ports. If we took the ACK number or window from either, we could free data that never arrived, or stop sending because a stale window said 0. RFC 9293 says to check the sequence number first, and answer anything outside the window with an ACK, which also tells a confused sender where we really are.
+
+**Why the `snd_wl1` / `snd_wl2` rule for the window?** Segments can arrive out of order. Without it, a late segment carrying an old, smaller window would overwrite the newer one. The rule takes the window only from a segment with a newer sequence number, or the same one with a newer ACK.
+
+**Why drop a FIN that comes after a gap?** A FIN counts only once every byte before it has arrived. We could remember it, but the sender will send it again with the missing data, so we just acknowledge at once, as for any segment out of order, and the connection closes when the gap is filled.
 
 **Why a thread for timers?** Timers need to fire even when no segments arrive, which is exactly when something has gone wrong. A thread that wakes every 10 ms is simple, and costs almost nothing when it has nothing to do.
 </Why>

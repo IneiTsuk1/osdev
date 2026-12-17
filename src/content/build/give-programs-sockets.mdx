@@ -374,6 +374,23 @@ void tcp_list(void);
 In `src/tcp.c`, move `is_listening` above `tcp_listen`, and make `tcp_listen` refuse a port that already listens:
 
 ```c title="src/tcp.c"
+/* Does any of a segment of `length` (data, plus 1 for a FIN) starting at
+   `seq` fall inside the room we have from rcv_nxt? Sequence numbers wrap,
+   so this uses seq_before/seq_after, never < and >. */
+static bool acceptable(const struct tcp_connection *c, uint32_t seq, size_t length) {
+    uint32_t room = (uint32_t)(RECEIVE_BUFFER - c->in_count);
+    uint32_t window_end = c->rcv_nxt + room;            /* one past the last byte */
+    if (length == 0) {
+        if (room == 0) return seq == c->rcv_nxt;
+        return !seq_before(seq, c->rcv_nxt) && seq_before(seq, window_end);
+    }
+    if (room == 0) return false;                        /* even a probe: answer, don't keep */
+    uint32_t last = seq + (uint32_t)length - 1;
+    bool first_in = !seq_before(seq, c->rcv_nxt) && seq_before(seq, window_end);
+    bool last_in = !seq_before(last, c->rcv_nxt) && seq_before(last, window_end);
+    return first_in || last_in;
+}
+
 static bool is_listening(uint16_t port) {
     for (int i = 0; i < 4; i++) {
         if (listening[i] == port) return true;
@@ -1162,13 +1179,17 @@ static int64_t sys_accept(uint64_t fd, uint64_t address) {
     if (s == NULL) return -1;
     if (free_fd(thread_current()) < 0) return -1;     /* no room for it: don't take it */
     struct net_address from = { 0 };
+    /* Check where the address goes before taking a connection, so a bad
+       pointer fails without using one up. */
+    if (address != 0 && !copy_to_user(address, &from, sizeof(from))) return -1;
     uint16_t port = 0;
     struct socket *connection = socket_accept(s, &from.ip, &port);
     if (connection == NULL) return -1;
     from.port = port;
     int64_t new_fd = socket_fd(connection);
     if (new_fd >= 0 && address != 0 && !copy_to_user(address, &from, sizeof(from))) {
-        return -1;                  /* the program still has the connection as new_fd */
+        sys_close(new_fd);          /* we return -1, so the program never learns new_fd */
+        return -1;
     }
     return new_fd;
 }
@@ -1388,7 +1409,7 @@ void syscall_dispatch(struct interrupt_frame *frame) {
 - **`free_file`** closes a socket before freeing its open file; `sys_close` and the new **`syscall_close_all`** use it.
 - **`socket_fd`** puts a new socket in the program's file table, and closes it again if the table is full.
 - **`sys_socket`, `sys_bind`, `sys_listen`, `sys_accept`, `sys_connect`, `sys_sendto`, `sys_recvfrom`, `sys_timeout`** check the file number is a socket, copy addresses in or out with `copy_from_user` and `copy_to_user` (step 39), and call `socket.c`.
-- **`sys_accept`** makes sure there is a free file number before it accepts, so that it never takes a connection it cannot hand over.
+- **`sys_accept`** makes sure there is a free file number, and that the address can be written, before it accepts, so that it never takes a connection it cannot hand over. If writing the address still fails, it closes the new file number: it returns -1, so the program would never learn the number, and the connection would stay open until the program ended.
 - **`socket_read`** receives into a kernel buffer and copies it out, as `sys_read` does for files, with the sender's address if one was asked for.
 - **`syscall_dispatch`** takes a fourth argument from `r10` for `sendto` and `recvfrom`.
 </What>

@@ -698,7 +698,30 @@ static uint32_t inode_size;
 static struct group_desc *groups;   /* the whole group descriptor table  */
 
 static bool read_block(uint32_t block, void *buffer) {
+    if (block >= sb.blocks_count) return false;             /* not on this file system */
     return ata_read(drive, block * sectors_per_block, sectors_per_block, buffer);
+}
+
+/* A damaged or hostile disk can hold any numbers in its superblock. The
+   code below divides by some of them, sizes buffers with others and indexes
+   the group table with the rest, so check them all before using any. */
+static const char *superblock_problem(void) {
+    uint32_t size = 1024u << sb.log_block_size;
+    uint32_t inode_bytes = sb.rev_level == 0 ? 128 : sb.inode_size;
+    if (sb.blocks_per_group == 0 || sb.inodes_per_group == 0) return "a group of size 0";
+    if (sb.blocks_per_group > size * 8 || sb.inodes_per_group > size * 8)
+        return "a group bigger than its one-block bitmap";
+    if (inode_bytes < 128 || inode_bytes > size || (inode_bytes & (inode_bytes - 1)))
+        return "a bad inode size";
+    if (sb.first_data_block != (size == 1024 ? 1u : 0u)) return "a bad first data block";
+    if (sb.blocks_count <= sb.first_data_block) return "no blocks";
+    if ((uint64_t)sb.blocks_count * (size / SECTOR_SIZE) > ata_sector_count(drive))
+        return "more blocks than the disk has";
+    uint64_t groups = (sb.blocks_count - sb.first_data_block + sb.blocks_per_group - 1) /
+                      sb.blocks_per_group;
+    if (sb.inodes_count == 0 || sb.inodes_count > groups * sb.inodes_per_group)
+        return "more inodes than its groups hold";
+    return NULL;
 }
 
 bool ext2_init(int disk) {
@@ -726,6 +749,12 @@ bool ext2_init(int disk) {
     }
     if (sb.feature_compat & COMPAT_JOURNAL) {
         kprintf("ext2: the disk has a journal (ext3); reading it as plain ext2\n");
+    }
+
+    const char *problem = superblock_problem();
+    if (problem) {
+        kprintf("ext2: the superblock is damaged (%s)\n", problem);
+        return false;
     }
 
     block_size        = 1024 << sb.log_block_size;
@@ -758,13 +787,16 @@ bool ext2_init(int disk) {
 <CodeInfo>
 <What>
 - `ext2_init` reads bytes 1024 to 2047 (sectors 2 and 3) and checks the magic number `0xEF53`.
-- It refuses disks with features it does not understand, and works out the block size, the inode size and the number of groups.
+- It refuses disks with features it does not understand.
+- `superblock_problem` checks every number the driver goes on to use: no group of size 0, groups that fit their one-block bitmaps, a sensible inode size, the right first data block, no more blocks than the disk has, and no more inodes than the groups hold.
+- Then it works out the block size, the inode size and the number of groups.
 - It reads the whole group descriptor table into memory, and prints a summary.
 </What>
 <Why>
 - **Feature flags make ext2 safe to extend.** *Compatible* features (like ext3's journal) can be ignored when reading. *Incompatible* ones change how data is stored, so a driver that does not know one must refuse the disk. ext4's extents are incompatible, which is why the driver names them.
 - **Revision 0.** The very first ext2 disks have no `inode_size` field; their inodes are always 128 bytes.
 - **Rounding up.** The last group can be smaller than the others, so the group count is rounded up.
+- **Never trust the superblock.** The driver divides by `blocks_per_group` and `inodes_per_group` (a 0 would crash the kernel with a divide error), reads one bitmap block per group (a bigger group would read past it), and uses inode numbers up to `inodes_count` to index the group table (too many would read past it). Checking these once here keeps every later calculation safe. `read_block` also refuses block numbers past the end of the file system, so a damaged pointer in an inode or group descriptor cannot send a read elsewhere on the disk.
 </Why>
 </CodeInfo>
 

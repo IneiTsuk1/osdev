@@ -327,13 +327,17 @@ static int64_t sys_accept(uint64_t fd, uint64_t address) {
     if (s == NULL) return -1;
     if (free_fd(thread_current()) < 0) return -1;     /* no room for it: don't take it */
     struct net_address from = { 0 };
+    /* Check where the address goes before taking a connection, so a bad
+       pointer fails without using one up. */
+    if (address != 0 && !copy_to_user(address, &from, sizeof(from))) return -1;
     uint16_t port = 0;
     struct socket *connection = socket_accept(s, &from.ip, &port);
     if (connection == NULL) return -1;
     from.port = port;
     int64_t new_fd = socket_fd(connection);
     if (new_fd >= 0 && address != 0 && !copy_to_user(address, &from, sizeof(from))) {
-        return -1;                  /* the program still has the connection as new_fd */
+        sys_close(new_fd);          /* we return -1, so the program never learns new_fd */
+        return -1;
     }
     return new_fd;
 }

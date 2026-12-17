@@ -111,7 +111,30 @@ static uint32_t inode_size;
 static struct group_desc *groups;   /* the whole group descriptor table  */
 
 static bool read_block(uint32_t block, void *buffer) {
+    if (block >= sb.blocks_count) return false;             /* not on this file system */
     return ata_read(drive, block * sectors_per_block, sectors_per_block, buffer);
+}
+
+/* A damaged or hostile disk can hold any numbers in its superblock. The
+   code below divides by some of them, sizes buffers with others and indexes
+   the group table with the rest, so check them all before using any. */
+static const char *superblock_problem(void) {
+    uint32_t size = 1024u << sb.log_block_size;
+    uint32_t inode_bytes = sb.rev_level == 0 ? 128 : sb.inode_size;
+    if (sb.blocks_per_group == 0 || sb.inodes_per_group == 0) return "a group of size 0";
+    if (sb.blocks_per_group > size * 8 || sb.inodes_per_group > size * 8)
+        return "a group bigger than its one-block bitmap";
+    if (inode_bytes < 128 || inode_bytes > size || (inode_bytes & (inode_bytes - 1)))
+        return "a bad inode size";
+    if (sb.first_data_block != (size == 1024 ? 1u : 0u)) return "a bad first data block";
+    if (sb.blocks_count <= sb.first_data_block) return "no blocks";
+    if ((uint64_t)sb.blocks_count * (size / SECTOR_SIZE) > ata_sector_count(drive))
+        return "more blocks than the disk has";
+    uint64_t groups = (sb.blocks_count - sb.first_data_block + sb.blocks_per_group - 1) /
+                      sb.blocks_per_group;
+    if (sb.inodes_count == 0 || sb.inodes_count > groups * sb.inodes_per_group)
+        return "more inodes than its groups hold";
+    return NULL;
 }
 
 bool ext2_init(int disk) {
@@ -139,6 +162,12 @@ bool ext2_init(int disk) {
     }
     if (sb.feature_compat & COMPAT_JOURNAL) {
         kprintf("ext2: the disk has a journal (ext3); reading it as plain ext2\n");
+    }
+
+    const char *problem = superblock_problem();
+    if (problem) {
+        kprintf("ext2: the superblock is damaged (%s)\n", problem);
+        return false;
     }
 
     block_size        = 1024 << sb.log_block_size;
