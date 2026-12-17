@@ -771,7 +771,7 @@ static const char *content_type(const char *path) {
 static bool send_head(struct tcp_connection *c, const char *status, const char *type,
                       uint64_t length) {
     struct captured head = { 0 };
-    print_capture_start(&head, NULL);       /* kprintf into memory (step 25) */
+    print_capture_start(&head, NULL);       /* kprintf into memory (step 30) */
     kprintf("HTTP/1.0 %s\r\nServer: myos\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
             "Connection: close\r\n\r\n", status, type, length);
     print_capture_stop();
@@ -1003,16 +1003,16 @@ $ curl -i http://localhost:8080/status
 HTTP/1.0 200 OK
 Server: myos
 Content-Type: text/html; charset=utf-8
-Content-Length: 167
+Content-Length: 168
 Connection: close
 
 <!DOCTYPE html>
 <title>myos status</title>
 <h1>myos is up</h1>
 <ul>
-<li>Up for 9.31 seconds</li>
+<li>Up for 34.39 seconds</li>
 <li>3 requests served</li>
-<li>16 frames sent, 19 received</li>
+<li>17 frames sent, 20 received</li>
 </ul>
 $ curl -i http://localhost:8080/nothing
 HTTP/1.0 404 Not Found
@@ -1039,16 +1039,16 @@ Now watch a connection. Open one from your PC and send nothing: in bash, `exec 3
 ```text
 root:/home> netstat
 tcp  10.0.2.15:80  *:*  LISTEN
-tcp  10.0.2.15:80  10.0.2.2:46464  ESTABLISHED
+tcp  10.0.2.15:80  10.0.2.2:51560  ESTABLISHED
 root:/home> echo "<h1>Made inside myos</h1>" > /www/hello.html
 root:/home> ls /www
-hello.html  index.html  style.css
+hello.html  index.html  style.css  
 root:/home> ifconfig
 eth0  MAC 52:54:00:12:34:56
       IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
       DNS 10.0.2.3  lease 86400 s (from DHCP)
-      42 frames sent, 50 received, 0 dropped
-      0 pings answered, 0 UDP echoes, 6 web requests
+      37 frames sent, 44 received, 0 dropped
+      0 pings answered, 0 UDP echoes, 5 web requests
 root:/home> netstat
 tcp  10.0.2.15:80  *:*  LISTEN
 ```
@@ -1107,7 +1107,7 @@ All 10,000 bytes arrived, in order, even though three segments never left. Each 
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux's TCP keeps many segments in flight, grows and shrinks that amount with congestion control (CUBIC or BBR), measures the round trip to set its timeouts, keeps out-of-order data, and acknowledges selectively (SACK), so one lost segment does not stall everything behind it. It scales the window past 64 KiB, waits briefly to combine small writes (Nagle) and acknowledgements (delayed ACK), and lingers in TIME_WAIT. Programs use all this through sockets: `listen`, `accept`, `connect`, `read` and `write` on file descriptors, with `poll` or `epoll` to wait on thousands of connections from one thread. A real web server runs in user mode, so a bug in it cannot crash the kernel.
+Linux's TCP keeps many segments in flight, grows and shrinks that amount with congestion control, measures the round trip to set its timeouts, keeps out-of-order data, waits briefly to combine small writes (Nagle) and acknowledgements (delayed ACK), lingers in TIME_WAIT, and can open connections as well as accept them: [step 50](/build/make-tcp-fast-and-complete) adds all of that. Programs use TCP through sockets, `listen`, `accept`, `connect`, `read` and `write` on file descriptors, and a real web server runs in user mode, so a bug in it cannot crash the kernel: that is [step 51](/build/give-programs-sockets).
 </Callout>
 
 ## What have we learned?
@@ -1121,4 +1121,4 @@ Linux's TCP keeps many segments in flight, grows and shrinks that amount with co
 - HTTP is text over TCP: a request line and headers in, a status line, headers and a body out.
 </Summary>
 
-This is the end of Advanced 4, and of the guide so far. Your kernel drives a network card, answers pings, gets its address by DHCP, and serves web pages to your browser over its own TCP. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.
+Next, [step 50](/build/make-tcp-fast-and-complete) makes this TCP fast and complete: many segments in flight, congestion control, round-trip timing, and connections we open ourselves.

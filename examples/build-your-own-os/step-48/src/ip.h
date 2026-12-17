@@ -38,7 +38,7 @@ uint16_t ip_checksum(const void *data, size_t length, uint32_t start);
 bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length);
 
 /* A received IPv4 packet, from the net thread. */
-void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length);
+void ip_receive(const uint8_t *data, size_t length);
 
 /* Send one echo request (a ping) and wait up to `ms` for the reply.
    Returns the round trip in microseconds, or -1. */
@@ -46,3 +46,9 @@ int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl);
 
 /* Echo requests we answered. */
 uint64_t icmp_answered(void);
+
+/* Tell the sender of `packet` (a whole IPv4 packet we received) that it
+   could not be delivered: ICMP "destination unreachable" with this code
+   (3: port unreachable). Step 48. */
+#define ICMP_PORT_UNREACHABLE 3
+void icmp_unreachable(const uint8_t *packet, size_t length, uint8_t code);

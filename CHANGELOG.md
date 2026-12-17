@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.18.0
+
+The four "What real kernels add" boxes of Advanced 4, built: small fixes in steps 46 to 48, and two new steps (50 and 51).
+
+- Step 46: ARP answers expire after 60 seconds, and `arp` shows how old each one is
+- Step 47: the net thread keeps frames that wait for an ARP answer and sends them when it comes, instead of dropping them. MAC addresses are no longer learned from IP packets (a forged packet could redirect traffic). All IPv4 frames go through `net_send_ipv4`. New command `arp -d`
+- Step 48: datagrams for closed ports get ICMP "port unreachable", and the ones we get are reported. A DNS client (`dns.c`), a new `host` command, and `ping` and `udpsend` take names
+- Step 49 carries these changes
+- New step 50, make TCP fast and complete: a sliding window, slow start, congestion avoidance and fast retransmit, timeouts from round trips measured with the TSC (RFC 6298, Karn's rule), out-of-order segments kept, Nagle, delayed ACKs, zero-window probes, TIME_WAIT, and `tcp_connect`. A 1 MiB file is served in 0.8 s instead of 9.5 s. New command `fetch`, and a "lose some segments" tip
+- New step 51, give programs sockets: `socket`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom` and `timeout` system calls on file descriptors, a fourth system call argument in `r10`, UDP queues, and sockets closed for programs that end or are killed. The web server moves out of the kernel into `user/httpd.c` (`start httpd`), with `get` (a web client) and `nslookup` (a DNS resolver reading `/etc/resolv.conf`) as user programs
+- Book pointers for steps 50 and 51 on the Resources page
+
 ## 0.17.0
 
 Build your own OS: a new part, Advanced 4, talk to the network (steps 46 to 49).

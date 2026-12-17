@@ -8,6 +8,7 @@
 #include "keyboard.h"
 #include "udp.h"
 #include "dhcp.h"
+#include "dns.h"
 #include "tcp.h"
 #include "httpd.h"
 
@@ -46,13 +47,18 @@ static void cmd_ifconfig(int argc, char **argv) {
             udp_echoed(), httpd_requests());
 }
 
-/* arp [IP]: show the ARP table, or find one address's MAC. */
+/* arp [IP]: show the ARP table, or find one address's MAC.
+   arp -d IP: forget it (step 47). */
 static void cmd_arp(int argc, char **argv) {
     if (argc == 1) {
         arp_list();
         return;
     }
     ip_addr ip;
+    if (argc == 3 && strcmp(argv[1], "-d") == 0 && ip_parse(argv[2], &ip)) {
+        arp_forget(ip);
+        return;
+    }
     if (argc != 2 || !ip_parse(argv[1], &ip)) {
         shell_usage(argv[0]);
         return;
@@ -74,32 +80,55 @@ static bool parse_count(const char *text, uint32_t *out) {
     return *text == '\0';
 }
 
-/* ping HOST [COUNT]: send echo requests, one a second (step 47). */
+/* An address, or a name to look up with DNS (step 48). */
+static bool find_address(const char *command, const char *text, ip_addr *out) {
+    if (ip_parse(text, out)) return true;
+    if (dns_lookup(text, out)) return true;
+    shell_error("%s: %s: %s\n", command, text, dns_error());
+    return false;
+}
+
+/* ping HOST [COUNT]: send echo requests, one a second (step 47). HOST can
+   be a name since step 48. */
 static void cmd_ping(int argc, char **argv) {
     ip_addr to;
     uint32_t count = 4;
-    if (argc < 2 || argc > 3 || !ip_parse(argv[1], &to) ||
-        (argc == 3 && (!parse_count(argv[2], &count) || count == 0))) {
+    if (argc < 2 || argc > 3 || (argc == 3 && (!parse_count(argv[2], &count) || count == 0))) {
         shell_usage(argv[0]);
         return;
     }
+    if (!find_address(argv[0], argv[1], &to)) return;
+    char address[16];
+    ip_text(to, address);
     keyboard_interrupted();                      /* forget an old Ctrl+C */
-    kprintf("PING %s: %d bytes of data\n", argv[1], 32);
+    kprintf("PING %s (%s): %d bytes of data\n", argv[1], address, 32);
     uint32_t sent = 0, received = 0;
     for (uint32_t i = 1; i <= count && !keyboard_interrupted(); i++) {
         uint8_t ttl = 0;
         sent++;
         int64_t us = icmp_ping(to, i, 1000, &ttl);
         if (us >= 0) {
-            kprintf("reply from %s: seq=%u ttl=%u time=%lu.%03lu ms\n", argv[1], i, ttl,
+            kprintf("reply from %s: seq=%u ttl=%u time=%lu.%03lu ms\n", address, i, ttl,
                     (uint64_t)us / 1000, (uint64_t)us % 1000);
             received++;
             if (i < count) thread_sleep(1000);
         } else {
-            kprintf("no reply from %s: seq=%u\n", argv[1], i);
+            kprintf("no reply from %s: seq=%u\n", address, i);
         }
     }
     kprintf("%u sent, %u received\n", sent, received);
+}
+
+/* host NAME: look a name up with DNS (step 48). */
+static void cmd_host(int argc, char **argv) {
+    ip_addr address;
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!find_address(argv[0], argv[1], &address)) return;
+    char a[16];
+    kprintf("%s has address %s\n", argv[1], ip_text(address, a));
 }
 
 /* dhcp: ask for an address again (step 48). */
@@ -112,15 +141,15 @@ static void cmd_dhcp(int argc, char **argv) {
     if (!e1000e_present() || !dhcp_configure()) shell_error("dhcp: failed\n");
 }
 
-/* udpsend IP PORT WORDS...: send the words as one datagram (step 48). */
+/* udpsend HOST PORT WORDS...: send the words as one datagram (step 48). */
 static void cmd_udpsend(int argc, char **argv) {
     ip_addr to;
     uint32_t port;
-    if (argc < 4 || !ip_parse(argv[1], &to) || !parse_count(argv[2], &port) ||
-        port == 0 || port > 65535) {
+    if (argc < 4 || !parse_count(argv[2], &port) || port == 0 || port > 65535) {
         shell_usage(argv[0]);
         return;
     }
+    if (!find_address(argv[0], argv[1], &to)) return;
     uint8_t frame[FRAME_MAX];
     char *text = (char *)frame + UDP_PAYLOAD_OFFSET;
     size_t length = 0;
@@ -151,10 +180,11 @@ static void cmd_netstat(int argc, char **argv) {
 
 const struct command net_commands[] = {
     { "ifconfig", "ifconfig [IP]",   "show the network card, or set our address", NEEDS_NOTHING, cmd_ifconfig },
-    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
-    { "ping",   "ping IP [COUNT]",   "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
+    { "arp",    "arp [-d] [IP]",     "show the ARP table, look up or forget an address", NEEDS_NOTHING, cmd_arp },
+    { "ping",   "ping HOST [COUNT]", "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
+    { "host",   "host NAME",         "look a name up with DNS",                  NEEDS_NOTHING, cmd_host },
     { "dhcp",   "dhcp",              "ask the network for an address again",     NEEDS_NOTHING, cmd_dhcp },
-    { "udpsend", "udpsend IP PORT WORDS...", "send the words in one UDP datagram", NEEDS_NOTHING, cmd_udpsend },
+    { "udpsend", "udpsend HOST PORT WORDS...", "send the words in one UDP datagram", NEEDS_NOTHING, cmd_udpsend },
     { "netstat", "netstat",          "list TCP connections and their states",    NEEDS_NOTHING, cmd_netstat },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };

@@ -25,7 +25,7 @@ sources:
 <LearningObjectives title="In this step you will">
 - Read and build **IPv4 headers**, and compute the **Internet checksum** that protects them.
 - Decide where a packet goes next: straight to a machine on our network, or to the **gateway**.
-- Learn a sender's MAC address from its packets, so that answers need no ARP.
+- Keep packets that wait for an ARP answer, so that the net thread never has to wait, and forget ARP answers with `arp -d`.
 - Answer **ICMP echo requests**, and send our own, timed to the microsecond: `ping`.
 - Run two copies of your OS on one virtual network and ping one from the other.
 </LearningObjectives>
@@ -92,39 +92,270 @@ Our timer ticks every 10 ms, but QEMU answers a ping in well under 1 ms. So `icm
 
 ## Stop the net thread from waiting: src/net.h and src/net.c
 
-From this step the net thread sends answers itself (echo replies). If it ever had to ARP for the address it is answering, `arp_resolve` would wait for a reply that only the net thread can receive: it would wait for itself. So on the net thread, `arp_resolve` sends its request and returns at once. That rarely costs anything: as you will see in `ip_receive`, a packet's arrival already tells us the sender's MAC.
+From this step the net thread sends answers itself (echo replies). To send to a neighbour it needs the neighbour's MAC, and if that is not in the ARP table, `arp_resolve` would wait for an ARP reply. But only the net thread receives frames, so it would be waiting for itself: the reply could never arrive.
 
-In `src/net.h`, after `arp_resolve`, make two things public:
+So the net thread never waits. It sends the ARP request, **keeps the frame** in a small queue, and carries on. When the ARP reply arrives (on the net thread, of course), every frame waiting for that address goes out. Every other thread (a command like `ping`) can wait for ARP as before.
+
+All IPv4 frames go out through one new function, `net_send_ipv4`, which makes that choice. It also gets `arp_forget`, for an `arp -d` command, so that you can watch the queue at work. Replace `src/net.h` with:
 
 ```c title="src/net.h"
-/* Note that `ip` is at `mac` (from an ARP packet, or step 47's IPv4). */
-void arp_remember(ip_addr ip, const uint8_t mac[6]);
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* The network stack (steps 46 to 49). Step 46: Ethernet and ARP. */
+
+/* Network byte order is big-endian; x86 is little-endian. */
+static inline uint16_t htons(uint16_t x) { return (uint16_t)((x << 8) | (x >> 8)); }
+static inline uint16_t ntohs(uint16_t x) { return htons(x); }
+static inline uint32_t htonl(uint32_t x) { return __builtin_bswap32(x); }
+static inline uint32_t ntohl(uint32_t x) { return __builtin_bswap32(x); }
+
+/* An IPv4 address, kept in host byte order: 10.0.2.15 is 0x0A00020F. */
+typedef uint32_t ip_addr;
+#define IP(a, b, c, d) (((ip_addr)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
+
+struct ethernet_header {
+    uint8_t destination[6];
+    uint8_t source[6];
+    uint16_t type;                  /* 0x0800 IPv4, 0x0806 ARP (big-endian) */
+} __attribute__((packed));
+
+#define ETHERTYPE_IPV4 0x0800
+#define ETHERTYPE_ARP  0x0806
+
+/* How this machine is set up on the network. */
+struct net_config {
+    uint8_t mac[6];
+    ip_addr address;                /* ours                                  */
+    ip_addr netmask;                /* which addresses are on our network    */
+    ip_addr gateway;                /* where everything else goes            */
+};
+extern struct net_config net;
+
+/* Start the net thread, after e1000e_init. */
+void net_init(void);
+
+/* Called from the card's interrupt: frames are waiting. */
+void net_wake(void);
+
+/* Send `length` bytes of payload, which start ETHERNET_HEADER bytes into
+   `frame`, to `mac` with this Ethernet type. Fills in the header. */
+#define ETHERNET_HEADER sizeof(struct ethernet_header)
+bool ethernet_send(const uint8_t mac[6], uint16_t type, uint8_t *frame, size_t length);
+
+/* Find the MAC address for `ip` on our network: from the ARP table, or by
+   asking (broadcast) and waiting up to `ms` milliseconds for the answer. */
+bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms);
+
+/* Forget what we know about `ip` (arp -d). */
+void arp_forget(ip_addr ip);
+
+/* Send an IPv4 packet, which starts ETHERNET_HEADER bytes into `frame`,
+   to `hop`, a machine on our network (step 47). On most threads this
+   waits up to a second for ARP. The net thread cannot wait for an answer
+   that only it can receive: it keeps the frame and sends it when the
+   answer comes. */
+bool net_send_ipv4(ip_addr hop, uint8_t *frame, size_t length);
 
 extern const uint8_t broadcast_mac[6];
+
+/* Print the ARP table. */
+void arp_list(void);
+
+/* "10.0.2.2" -> IP(10,0,2,2). False if it is not four numbers 0-255. */
+bool ip_parse(const char *text, ip_addr *out);
+
+/* Print an address as text: kprintf("%s", ip_text(a, buffer)). */
+const char *ip_text(ip_addr a, char buffer[16]);
+const char *mac_text(const uint8_t mac[6], char buffer[18]);
 ```
 
-In `src/net.c`, include `ip.h` with the other headers:
+And `src/net.c` with:
 
 ```c title="src/net.c"
+#include "net.h"
+#include "e1000e.h"
+#include "thread.h"
+#include "timer.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
 #include "ip.h"
-```
 
-Make `broadcast_mac` public and move `net_thread` up from the net thread's section, so that `arp_resolve` can see it:
+/* QEMU's "user" network: QEMU itself plays a router at 10.0.2.2, and
+   hands out 10.0.2.15 to the first machine that asks (step 48 asks; for
+   now we take it). */
+struct net_config net = {
+    .address = IP(10, 0, 2, 15),
+    .netmask = IP(255, 255, 255, 0),
+    .gateway = IP(10, 0, 2, 2),
+};
 
-```c title="src/net.c"
 const uint8_t broadcast_mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 static struct thread *net_thread;
-```
 
-(delete `static struct thread *net_thread;` from above `deliver`), and remove `static` from `arp_remember`:
+/* ---- Ethernet ------------------------------------------------------------ */
 
-```c title="src/net.c"
-void arp_remember(ip_addr ip, const uint8_t mac[6]) {
-```
+bool ethernet_send(const uint8_t mac[6], uint16_t type, uint8_t *frame, size_t length) {
+    struct ethernet_header *h = (struct ethernet_header *)frame;
+    memcpy(h->destination, mac, 6);
+    memcpy(h->source, net.mac, 6);
+    h->type = htons(type);
+    length += ETHERNET_HEADER;
+    if (length < 60) {                          /* the shortest frame Ethernet allows */
+        memset(frame + length, 0, 60 - length);
+        length = 60;
+    }
+    return e1000e_send(frame, length);
+}
 
-Replace `arp_resolve` with:
+/* ---- ARP: which MAC address has this IP address? ------------------------- */
 
-```c title="src/net.c"
+struct arp_packet {
+    uint16_t hardware_type;         /* 1: Ethernet                    */
+    uint16_t protocol_type;         /* 0x0800: IPv4                   */
+    uint8_t hardware_size;          /* 6: bytes in a MAC address      */
+    uint8_t protocol_size;          /* 4: bytes in an IPv4 address    */
+    uint16_t operation;             /* 1: request, 2: reply           */
+    uint8_t sender_mac[6];
+    uint32_t sender_ip;
+    uint8_t target_mac[6];
+    uint32_t target_ip;
+} __attribute__((packed));
+
+#define ARP_REQUEST 1
+#define ARP_REPLY   2
+#define ARP_ENTRIES 16
+#define ARP_LIFETIME 6000           /* ticks: forget an answer after 60 seconds */
+
+static struct arp_entry {
+    ip_addr ip;
+    uint8_t mac[6];
+    bool used;
+    uint64_t learned;               /* timer tick when we last heard from it */
+} arp_table[ARP_ENTRIES];
+static int arp_oldest;              /* replace entries round-robin when full */
+static struct lock arp_lock;
+
+/* An entry is only trusted for ARP_LIFETIME: the machine may have gone,
+   or a new card may now have its address. Then we ask again. */
+static bool arp_fresh(const struct arp_entry *e) {
+    return e->used && timer_ticks() - e->learned < ARP_LIFETIME;
+}
+
+static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
+    lock_acquire(&arp_lock);
+    struct arp_entry *slot = NULL;
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (arp_table[i].used && arp_table[i].ip == ip) slot = &arp_table[i];
+    }
+    for (int i = 0; i < ARP_ENTRIES && slot == NULL; i++) {
+        if (!arp_fresh(&arp_table[i])) slot = &arp_table[i];    /* a free or expired one */
+    }
+    if (slot == NULL) {
+        slot = &arp_table[arp_oldest];
+        arp_oldest = (arp_oldest + 1) % ARP_ENTRIES;
+    }
+    slot->ip = ip;
+    memcpy(slot->mac, mac, 6);
+    slot->used = true;
+    slot->learned = timer_ticks();
+    lock_release(&arp_lock);
+}
+
+static bool arp_lookup(ip_addr ip, uint8_t mac[6]) {
+    lock_acquire(&arp_lock);
+    bool found = false;
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (arp_fresh(&arp_table[i]) && arp_table[i].ip == ip) {
+            memcpy(mac, arp_table[i].mac, 6);
+            found = true;
+        }
+    }
+    lock_release(&arp_lock);
+    return found;
+}
+
+static void arp_send(uint16_t operation, const uint8_t to_mac[6], const uint8_t target_mac[6],
+                     ip_addr target_ip) {
+    uint8_t frame[FRAME_MAX];
+    struct arp_packet *a = (struct arp_packet *)(frame + ETHERNET_HEADER);
+    a->hardware_type = htons(1);
+    a->protocol_type = htons(ETHERTYPE_IPV4);
+    a->hardware_size = 6;
+    a->protocol_size = 4;
+    a->operation = htons(operation);
+    memcpy(a->sender_mac, net.mac, 6);
+    a->sender_ip = htonl(net.address);
+    memcpy(a->target_mac, target_mac, 6);
+    a->target_ip = htonl(target_ip);
+    ethernet_send(to_mac, ETHERTYPE_ARP, frame, sizeof(*a));
+}
+
+void arp_forget(ip_addr ip) {
+    lock_acquire(&arp_lock);
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (arp_table[i].ip == ip) arp_table[i].used = false;
+    }
+    lock_release(&arp_lock);
+}
+
+/* ---- Frames waiting for an ARP answer (step 47) ------------------------------ */
+
+/* Only the net thread uses these, so they need no lock. */
+#define WAITING_FRAMES 4
+static struct waiting_frame {
+    bool used;
+    ip_addr hop;
+    uint64_t since;                 /* timer tick when it started waiting */
+    size_t length;
+    uint8_t frame[FRAME_MAX];
+} waiting[WAITING_FRAMES];
+static uint64_t frames_waited;
+
+static bool keep_frame(ip_addr hop, const uint8_t *frame, size_t length) {
+    for (int i = 0; i < WAITING_FRAMES; i++) {
+        struct waiting_frame *w = &waiting[i];
+        /* A free slot, or one that waited a second for nothing. */
+        if (!w->used || timer_ticks() - w->since > 100) {
+            w->used = true;
+            w->hop = hop;
+            w->since = timer_ticks();
+            w->length = length;
+            memcpy(w->frame, frame, ETHERNET_HEADER + length);
+            frames_waited++;
+            return true;
+        }
+    }
+    return false;                   /* all full: drop it */
+}
+
+static void send_waiting(ip_addr hop, const uint8_t mac[6]) {
+    for (int i = 0; i < WAITING_FRAMES; i++) {
+        struct waiting_frame *w = &waiting[i];
+        if (w->used && w->hop == hop) {
+            ethernet_send(mac, ETHERTYPE_IPV4, w->frame, w->length);
+            w->used = false;
+        }
+    }
+}
+
+static void arp_receive(const uint8_t *data, size_t length) {
+    if (length < sizeof(struct arp_packet)) return;
+    const struct arp_packet *a = (const struct arp_packet *)data;
+    if (ntohs(a->hardware_type) != 1 || ntohs(a->protocol_type) != ETHERTYPE_IPV4) return;
+    ip_addr sender = ntohl(a->sender_ip), target = ntohl(a->target_ip);
+    if (target != net.address) return;          /* not about us */
+    /* Whoever asked or answered, we now know their MAC address. */
+    arp_remember(sender, a->sender_mac);
+    send_waiting(sender, a->sender_mac);        /* frames that waited for it (step 47) */
+    if (ntohs(a->operation) == ARP_REQUEST) {
+        arp_send(ARP_REPLY, a->sender_mac, a->sender_mac, sender);
+    }
+}
+
 bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms) {
     if (arp_lookup(ip, mac)) return true;
     /* The net thread must not wait: it is the one that would receive the
@@ -144,21 +375,136 @@ bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms) {
     } while ((timer_ticks() - start) * 10 < ms);
     return false;
 }
+
+bool net_send_ipv4(ip_addr hop, uint8_t *frame, size_t length) {
+    uint8_t mac[6];
+    if (thread_current() != net_thread) {
+        if (!arp_resolve(hop, mac, 1000)) return false;
+        return ethernet_send(mac, ETHERTYPE_IPV4, frame, length);
+    }
+    if (arp_resolve(hop, mac, 0)) return ethernet_send(mac, ETHERTYPE_IPV4, frame, length);
+    /* arp_resolve has sent the question; keep the frame for the answer. */
+    return keep_frame(hop, frame, length);
+}
+
+void arp_list(void) {
+    char ip_buffer[16], mac_buffer[18];
+    lock_acquire(&arp_lock);
+    struct arp_entry copy[ARP_ENTRIES];
+    uint64_t now = timer_ticks();
+    memcpy(copy, arp_table, sizeof(copy));      /* print without holding the lock */
+    lock_release(&arp_lock);
+    bool any = false;
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (!arp_fresh(&copy[i])) continue;
+        kprintf("  %s  is at  %s  (%lu s ago)\n", ip_text(copy[i].ip, ip_buffer),
+                mac_text(copy[i].mac, mac_buffer), (now - copy[i].learned) / 100);
+        any = true;
+    }
+    if (!any) kprintf("  (empty)\n");
+    if (frames_waited != 0) kprintf("  frames kept until ARP answered: %lu\n", frames_waited);
+}
+
+/* ---- The net thread -------------------------------------------------------- */
+
+/* One frame from the card: look at its type and pass it on. */
+static void deliver(const uint8_t *frame, size_t length) {
+    if (length < ETHERNET_HEADER) return;
+    const struct ethernet_header *h = (const struct ethernet_header *)frame;
+    const uint8_t *data = frame + ETHERNET_HEADER;
+    length -= ETHERNET_HEADER;
+    switch (ntohs(h->type)) {
+    case ETHERTYPE_ARP: arp_receive(data, length); break;
+    case ETHERTYPE_IPV4: ip_receive(data, length); break;   /* step 47 */
+    default: break;                 /* not a protocol we speak */
+    }
+}
+
+/* Frames are handled here, not in the interrupt handler: replying takes
+   locks and can wait for the card. The interrupt only wakes us. */
+static void net_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        while (e1000e_receive(deliver) > 0) { }
+        thread_block();             /* until net_wake */
+    }
+}
+
+void net_wake(void) {
+    if (net_thread != NULL) thread_unblock(net_thread);
+}
+
+void net_init(void) {
+    e1000e_mac(net.mac);
+    net_thread = thread_create_paused("net", net_main, NULL);
+    if (net_thread != NULL) thread_resume(net_thread);
+}
+
+/* ---- Addresses as text ------------------------------------------------------ */
+
+bool ip_parse(const char *text, ip_addr *out) {
+    ip_addr result = 0;
+    for (int part = 0; part < 4; part++) {
+        if (*text < '0' || *text > '9') return false;
+        uint32_t value = 0;
+        while (*text >= '0' && *text <= '9') {
+            value = value * 10 + (*text++ - '0');
+            if (value > 255) return false;
+        }
+        result = (result << 8) | value;
+        if (part < 3 && *text++ != '.') return false;
+    }
+    if (*text != '\0') return false;
+    *out = result;
+    return true;
+}
+
+static char *put_number(char *p, uint32_t value) {
+    char digits[4];
+    int n = 0;
+    do { digits[n++] = '0' + value % 10; value /= 10; } while (value);
+    while (n) *p++ = digits[--n];
+    return p;
+}
+
+const char *ip_text(ip_addr a, char buffer[16]) {
+    char *p = buffer;
+    for (int part = 3; part >= 0; part--) {
+        p = put_number(p, (a >> (8 * part)) & 0xFF);
+        if (part) *p++ = '.';
+    }
+    *p = '\0';
+    return buffer;
+}
+
+const char *mac_text(const uint8_t mac[6], char buffer[18]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 6; i++) {
+        buffer[3 * i] = hex[mac[i] >> 4];
+        buffer[3 * i + 1] = hex[mac[i] & 15];
+        buffer[3 * i + 2] = i < 5 ? ':' : '\0';
+    }
+    return buffer;
+}
 ```
 
-And in `deliver`, pass IPv4 packets on:
-
-```c title="src/net.c"
-    case ETHERTYPE_IPV4: ip_receive(h->source, data, length); break;   /* step 47 */
-```
+<ExampleFile path="step-47/src/net.c" />
 
 <CodeInfo>
 <What>
+- **`arp_forget`** marks an address's entry unused, so the next frame for it needs a new ARP question.
+- **The waiting frames** are a table of 4. `keep_frame` copies a frame in, with the address it waits for and the tick it started waiting; a slot that has waited more than a second is taken over, since its answer is not coming. `frames_waited` counts them for `arp`.
+- **`send_waiting`** sends every kept frame for an address, now that we know its MAC. `arp_receive` calls it right after remembering the sender.
 - **`arp_resolve`** on the net thread asks once and gives up straight away (`ms = 0`). Everywhere else it works as before. The loop became a `do`/`while`, so that it sends at least one request even when `ms` is 0.
-- **`deliver`** hands the payload of IPv4 frames, and the sender's MAC address, to `ip_receive`.
+- **`net_send_ipv4`** sends an IPv4 frame to `hop`, a machine on our network. Off the net thread it waits up to a second for ARP. On the net thread, if the MAC is not known, `arp_resolve` has just sent the question, and the frame is kept.
+- **`deliver`** hands the payload of IPv4 frames to `ip_receive`.
 </What>
 <Why>
-**What happens to the packet then?** It is dropped, as a real stack would drop it after a while. The ARP reply arrives, fills the table, and the next try (the other side will try again) goes through.
+**Why do the waiting frames need no lock?** Only the net thread touches them: `net_send_ipv4` keeps frames only when it runs on the net thread, and `arp_receive` always runs there.
+
+**Why so small a queue?** It only has to bridge the time for one ARP answer, a millisecond or so on a local network. Linux keeps a few frames per address too, and drops the rest.
+
+**Why not learn the MAC from the packet itself?** An echo request from 10.0.2.16 arrives in a frame from 10.0.2.16's card, so its source MAC is what ARP would say. It is tempting to remember it, but anyone can put any address in an IP header, so one forged packet could redirect our traffic for another machine. Real stacks leave MAC addresses to ARP alone, where entries expire and are checked again. (ARP can be forged too, "ARP spoofing", which is why managed network switches can be told to check it.)
 </Why>
 </CodeInfo>
 
@@ -207,7 +553,7 @@ uint16_t ip_checksum(const void *data, size_t length, uint32_t start);
 bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length);
 
 /* A received IPv4 packet, from the net thread. */
-void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length);
+void ip_receive(const uint8_t *data, size_t length);
 
 /* Send one echo request (a ping) and wait up to `ms` for the reply.
    Returns the round trip in microseconds, or -1. */
@@ -242,15 +588,6 @@ static uint16_t next_id;
 
 bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length) {
     if (length > IP_PAYLOAD_MAX) return false;
-    /* On our network we can reach `to` directly; anything else goes to
-       the gateway, which passes it on. */
-    bool local = (to & net.netmask) == (net.address & net.netmask);
-    uint8_t mac[6];
-    if (to == 0xFFFFFFFF) {
-        memcpy(mac, broadcast_mac, 6);          /* everyone (DHCP, step 48) */
-    } else if (!arp_resolve(local ? to : net.gateway, mac, 1000)) {
-        return false;
-    }
     struct ipv4_header *h = (struct ipv4_header *)(frame + ETHERNET_HEADER);
     h->version_length = 0x45;
     h->tos = 0;
@@ -263,12 +600,18 @@ bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length) {
     h->source = htonl(net.address);
     h->destination = htonl(to);
     h->checksum = ip_checksum(h, IP_HEADER, 0);
-    return ethernet_send(mac, ETHERTYPE_IPV4, frame, IP_HEADER + length);
+    if (to == 0xFFFFFFFF) {                     /* everyone (DHCP, step 48) */
+        return ethernet_send(broadcast_mac, ETHERTYPE_IPV4, frame, IP_HEADER + length);
+    }
+    /* On our network we can reach `to` directly; anything else goes to
+       the gateway, which passes it on. */
+    bool local = (to & net.netmask) == (net.address & net.netmask);
+    return net_send_ipv4(local ? to : net.gateway, frame, IP_HEADER + length);
 }
 
 static void icmp_receive(ip_addr from, const struct ipv4_header *h, const uint8_t *data, size_t length);
 
-void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length) {
+void ip_receive(const uint8_t *data, size_t length) {
     if (length < IP_HEADER) return;
     const struct ipv4_header *h = (const struct ipv4_header *)data;
     size_t header = (h->version_length & 0x0F) * 4;
@@ -280,9 +623,6 @@ void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length)
     if (ntohs(h->fragment) & 0x3FFF) return;
     ip_addr from = ntohl(h->source), to = ntohl(h->destination);
     if (to != net.address && to != 0xFFFFFFFF) return;   /* not for us */
-    /* A neighbour on our network sent this: remember its MAC, so that the
-       answer needs no ARP. */
-    if ((from & net.netmask) == (net.address & net.netmask)) arp_remember(from, source_mac);
     const uint8_t *payload = data + header;
     size_t payload_length = total - header;
     switch (h->protocol) {
@@ -399,14 +739,12 @@ int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl) {
 <CodeInfo>
 <What>
 - **`ip_checksum`** adds the data as big-endian 16-bit words into a 32-bit sum, folds the carries back in, and returns the NOT of it in network byte order, ready to store. An odd last byte counts as if a zero followed it. `start` lets UDP and TCP add a "pseudo-header" first (steps 48 and 49).
-- **`ip_send`** picks the next hop (the destination itself if it is on our network, else the gateway), finds its MAC with ARP (waiting up to a second), fills in the IPv4 header and its checksum, and passes the frame to `ethernet_send`. Callers leave room for both headers at the start of the frame, so nothing is copied.
-- **`ip_receive`** checks the version, the lengths and the checksum, drops fragments and packets for other addresses, remembers the sender's MAC if the sender is on our network, and passes ICMP to `icmp_receive`.
+- **`ip_send`** fills in the IPv4 header and its checksum, then picks the next hop (the destination itself if it is on our network, else the gateway) and hands the frame to `net_send_ipv4`, which finds the MAC. Callers leave room for both headers at the start of the frame, so nothing is copied.
+- **`ip_receive`** checks the version, the lengths and the checksum, drops fragments and packets for other addresses, and passes ICMP to `icmp_receive`.
 - **`icmp_receive`** answers an echo request by copying it, changing the type to 0 and fixing the checksum. An echo reply that matches the ping we are waiting for (our identifier, the right address and sequence number) is recorded, with its TTL.
 - **`icmp_ping`** builds an echo request with 32 bytes of data, sends it, and waits for the reply: for the first 50 ms it watches closely (with `pause`), then it sleeps 10 ms between looks. It returns the round trip in microseconds, from the time-stamp counter.
 </What>
 <Why>
-**Why learn MACs from IP packets?** An echo request from 10.0.2.16 came in a frame from 10.0.2.16's card, so the frame's source MAC is the answer ARP would give. Remembering it means the reply never needs ARP, which matters on the net thread, where `arp_resolve` cannot wait. Only senders on our network count: a packet from far away arrives from the gateway's MAC.
-
 **Why check that a reply matches?** Other pings could be going on (from the other side, or a late reply to an earlier one). The identifier 0x4f53 ("OS") marks ours, and the sequence number says which.
 
 **Why watch closely, then sleep?** Sleeping, even for one tick, would add up to 10 ms to a round trip that really took 0.3 ms. Spinning for the whole second would waste a CPU when nobody answers.
@@ -417,7 +755,7 @@ int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl) {
 
 ## The ping command: src/cmd_net.c
 
-`cmd_net.c` gets `ping`, and `ifconfig` learns to set our address, which we need to put two machines on one network. The whole file:
+`cmd_net.c` gets `ping`, `arp -d`, and `ifconfig` learns to set our address, which we need to put two machines on one network. The whole file:
 
 ```c title="src/cmd_net.c"
 #include "shell.h"
@@ -459,13 +797,18 @@ static void cmd_ifconfig(int argc, char **argv) {
     kprintf("      %lu pings answered\n", icmp_answered());
 }
 
-/* arp [IP]: show the ARP table, or find one address's MAC. */
+/* arp [IP]: show the ARP table, or find one address's MAC.
+   arp -d IP: forget it (step 47). */
 static void cmd_arp(int argc, char **argv) {
     if (argc == 1) {
         arp_list();
         return;
     }
     ip_addr ip;
+    if (argc == 3 && strcmp(argv[1], "-d") == 0 && ip_parse(argv[2], &ip)) {
+        arp_forget(ip);
+        return;
+    }
     if (argc != 2 || !ip_parse(argv[1], &ip)) {
         shell_usage(argv[0]);
         return;
@@ -517,7 +860,7 @@ static void cmd_ping(int argc, char **argv) {
 
 const struct command net_commands[] = {
     { "ifconfig", "ifconfig [IP]",   "show the network card, or set our address", NEEDS_NOTHING, cmd_ifconfig },
-    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
+    { "arp",    "arp [-d] [IP]",     "show the ARP table, look up or forget an address", NEEDS_NOTHING, cmd_arp },
     { "ping",   "ping IP [COUNT]",   "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };
@@ -527,6 +870,7 @@ const struct command net_commands[] = {
 <What>
 - **`ifconfig IP`** changes our address. With no argument it still shows the settings, and now how many pings we answered.
 - **`ping IP [COUNT]`** sends COUNT echo requests (4 if not given), one a second, and prints each round trip in milliseconds with three decimals. Ctrl+C stops it between pings.
+- **`arp -d IP`** forgets one address, with `arp_forget`.
 - **`parse_count`** reads a whole decimal number.
 </What>
 <Why>
@@ -552,17 +896,17 @@ QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand,+fsgsbase -smp 4 -device edu
 ```text
 root:/home> ping 10.0.2.2
 PING 10.0.2.2: 32 bytes of data
-reply from 10.0.2.2: seq=1 ttl=255 time=12.265 ms
-reply from 10.0.2.2: seq=2 ttl=255 time=0.299 ms
-reply from 10.0.2.2: seq=3 ttl=255 time=0.330 ms
-reply from 10.0.2.2: seq=4 ttl=255 time=0.533 ms
+reply from 10.0.2.2: seq=1 ttl=255 time=10.903 ms
+reply from 10.0.2.2: seq=2 ttl=255 time=0.405 ms
+reply from 10.0.2.2: seq=3 ttl=255 time=0.407 ms
+reply from 10.0.2.2: seq=4 ttl=255 time=0.457 ms
 4 sent, 4 received
 root:/home> ping 10.0.2.99 1
 PING 10.0.2.99: 32 bytes of data
 no reply from 10.0.2.99: seq=1
 1 sent, 0 received
 root:/home> arp
-  10.0.2.2  is at  52:55:0a:00:02:02
+  10.0.2.2  is at  52:55:0a:00:02:02  (12 s ago)
 root:/home> ifconfig
 eth0  MAC 52:54:00:12:34:56
       IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
@@ -589,9 +933,8 @@ In a second terminal, in the same folder:
 make run NIC="-nic socket,mcast=230.0.0.1:1234,model=e1000e,mac=52:54:00:12:34:57 -snapshot"
 ```
 
-In the second copy, take the address 10.0.2.16. Then ping it from the first:
+In the second copy, take the address 10.0.2.16:
 
-<Checkpoint>
 ```text
 root:/home> ifconfig 10.0.2.16
 eth0  MAC 52:54:00:12:34:57
@@ -600,42 +943,71 @@ eth0  MAC 52:54:00:12:34:57
       0 pings answered
 ```
 
-In the first copy:
+Then ping it from the first copy:
 
+<Checkpoint>
 ```text
 root:/home> ping 10.0.2.16 3
 PING 10.0.2.16: 32 bytes of data
-reply from 10.0.2.16: seq=1 ttl=64 time=12.807 ms
-reply from 10.0.2.16: seq=2 ttl=64 time=0.955 ms
-reply from 10.0.2.16: seq=3 ttl=64 time=0.526 ms
+reply from 10.0.2.16: seq=1 ttl=64 time=11.478 ms
+reply from 10.0.2.16: seq=2 ttl=64 time=0.679 ms
+reply from 10.0.2.16: seq=3 ttl=64 time=0.772 ms
 3 sent, 3 received
 root:/home> arp
-  10.0.2.16  is at  52:54:00:12:34:57
+  10.0.2.16  is at  52:54:00:12:34:57  (2 s ago)
 ```
+- The TTL is now 64: the replies came from our own kernel.
+</Checkpoint>
 
-And back in the second:
+Now make the second copy forget the first one's MAC, so that its next reply has to wait for ARP. In the second copy:
 
 ```text
+root:/home> arp
+  10.0.2.15  is at  52:54:00:12:34:56  (9 s ago)
+root:/home> arp -d 10.0.2.15
+root:/home> arp
+  (empty)
+```
+
+Ping it again from the first copy:
+
+```text
+root:/home> ping 10.0.2.16 2
+PING 10.0.2.16: 32 bytes of data
+reply from 10.0.2.16: seq=1 ttl=64 time=1.645 ms
+reply from 10.0.2.16: seq=2 ttl=64 time=8.023 ms
+2 sent, 2 received
+```
+
+And look in the second copy:
+
+<Checkpoint>
+```text
+root:/home> arp
+  10.0.2.15  is at  52:54:00:12:34:56  (9 s ago)
+  frames kept until ARP answered: 1
 root:/home> ifconfig
 eth0  MAC 52:54:00:12:34:57
       IP 10.0.2.16  netmask 255.255.255.0  gateway 10.0.2.2
-      4 frames sent, 4 received, 0 dropped
-      3 pings answered
+      7 frames sent, 8 received, 0 dropped
+      5 pings answered
 ```
-- The TTL is now 64: the replies came from our own kernel.
-- The second copy received an ARP request and three echo requests, and sent an ARP reply and three echo replies. It never had to ARP itself: the request taught it the first copy's MAC.
+- The second copy learned the first one's MAC the first time from the first copy's ARP request (whoever asks for us is about to talk to us).
+- After `arp -d`, the first echo reply had to wait: the net thread sent an ARP request, kept the reply, and sent it when the answer came. Nothing was lost.
+- 7 frames sent: 5 echo replies, 1 ARP reply and 1 ARP request.
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
 - **Every ping says "no reply", but `arp` finds the router**: QEMU drops packets with a wrong IP checksum without a word. Check `ip_checksum` and that the checksum field is 0 while it is computed.
 - **QEMU answers ARP but never ICMP**: check the ICMP checksum (it covers the ICMP header and data, not the IP header) and the total length in the IP header.
 - **`ping` from the other copy hangs the net thread**: `arp_resolve` must not wait on the net thread (`thread_current() == net_thread`).
+- **After `arp -d`, the first ping gets no reply**: `arp_receive` must call `send_waiting` after `arp_remember`, and `keep_frame` must copy the Ethernet header space too (`ETHERNET_HEADER + length`).
 - **The times are all about 10 ms**: the wait sleeps straight away. It should spin (`pause`) for the first 50 ms.
 - **The two copies cannot see each other**: both need exactly the same `mcast=` address and port, and different MACs. Some networks block multicast between processes; try `-nic socket,listen=:1234` in one and `-nic socket,connect=127.0.0.1:1234` in the other.
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux puts packets waiting for ARP in a short queue and sends them when the reply comes, instead of dropping them. It reassembles fragments, keeps a routing table with many routes instead of one gateway, sends ICMP errors ("destination unreachable", "time exceeded") when it drops packets, and limits how fast it answers so it cannot be used to flood someone else. Ping itself is a user program that opens an ICMP socket.
+Linux reassembles fragments, keeps a routing table with many routes instead of one gateway, sends ICMP errors ("destination unreachable", "time exceeded") when it drops packets, and limits how fast it answers so it cannot be used to flood someone else. Ping itself is a user program that opens an ICMP socket.
 </Callout>
 
 ## What have we learned?
@@ -644,7 +1016,7 @@ Linux puts packets waiting for ARP in a short queue and sends them when the repl
 - IPv4 adds addresses that work across networks, a TTL, and a checksummed header.
 - The Internet checksum is a ones' complement sum; checking a block that includes it gives 0.
 - On our network we send straight to the destination's MAC; everything else goes to the gateway's.
-- A packet from a neighbour tells us its MAC, so the answer needs no ARP.
+- The net thread never waits for ARP: it keeps the frame and sends it when the answer arrives.
 - ICMP echo request and echo reply make `ping`; the identifier and sequence number match them up.
 - The time-stamp counter measures times far shorter than a timer tick.
 </Summary>

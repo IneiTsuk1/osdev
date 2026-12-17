@@ -6,7 +6,7 @@ Last review: 2026-12-16, at commit 0d95d20, when the guide had 54 steps. Step nu
 
 ## Open
 
-### 1. Leftover typed input leaks into the next program (steps 28 to 49)
+### 1. Leftover typed input leaks into the next program (steps 28 to 51)
 
 **What happens:** a program that reads only part of a line typed on the keyboard leaves the rest in the kernel's buffer. The next program that reads the keyboard gets those leftover characters first, as if the user had typed them for it.
 

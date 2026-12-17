@@ -1,0 +1,2424 @@
+---
+title: "Step 51: Give programs sockets"
+description: "Let user programs use the network through sockets: socket, bind, listen, accept, connect, sendto and recvfrom system calls on file descriptors, with read, write and close too. Then move the web server out of the kernel into a user program, and write a web client and a DNS resolver that run in user mode."
+type: guide
+difficulty: advanced
+category: network
+order: 51
+estimatedTime: 100
+architecture: x86-64
+prerequisites:
+  - make-tcp-fast-and-complete
+related:
+  - networking
+  - user-mode-and-system-calls
+sources:
+  - title: POSIX – socket, bind, listen, accept, connect, sendto, recvfrom
+    url: https://pubs.opengroup.org/onlinepubs/9799919799/functions/socket.html
+  - title: Linux man-pages – socket(7)
+    url: https://man7.org/linux/man-pages/man7/socket.7.html
+  - title: Linux man-pages – resolv.conf(5)
+    url: https://man7.org/linux/man-pages/man5/resolv.conf.5.html
+  - title: Linux man-pages – syscall(2), the registers each architecture uses
+    url: https://man7.org/linux/man-pages/man2/syscall.2.html
+  - title: RFC 1035 – Domain Names, Implementation and Specification
+    url: https://www.rfc-editor.org/rfc/rfc1035
+---
+
+<LearningObjectives title="In this step you will">
+- Add **sockets**: a socket is a file descriptor, so `read`, `write_file` and `close` work on it too.
+- Add the socket system calls **`socket`, `bind`, `listen`, `accept`, `connect`, `sendto`, `recvfrom`** and a receive **timeout**, with a fourth argument in `r10`.
+- Queue UDP datagrams for a program until it reads them, and keep the net thread safe from sockets that close at any moment.
+- Close a program's sockets when it ends, even when it is killed while it waits.
+- Move the **web server** out of the kernel into a user program, and write **`get`** (a web client) and **`nslookup`** (a DNS resolver) as user programs.
+</LearningObjectives>
+
+## Why sockets?
+
+Until now only kernel code could use the network: the web server was a kernel thread, and `fetch` and `host` were shell commands built into the kernel. Every network program had to be part of the kernel, and a bug in any of them could crash it.
+
+Unix's answer, from BSD in 1983, is the **socket**: an end of a conversation, which a program gets from the kernel as a **file descriptor**, just like an open file. A few new system calls set it up, and after that the old ones work: `read` takes bytes that arrived, `write` sends, `close` hangs up. Every operating system you are likely to use (Linux, macOS, Windows) has this interface, and most network programs are written for it.
+
+| Call | What it does |
+| --- | --- |
+| `socket(type)` | a new, unconnected socket: TCP (a stream) or UDP (datagrams) |
+| `bind(s, port)` | choose the socket's own port |
+| `listen(s)` | TCP: accept connections to that port from now on |
+| `accept(s, &from)` | TCP: wait for a connection, and get a **new** socket for it |
+| `connect(s, &to)` | TCP: open a connection to a server |
+| `sendto(s, data, n, &to)` | UDP: send one datagram |
+| `recvfrom(s, buf, n, &from)` | UDP: wait for one datagram, and learn who sent it |
+| `read`, `write`, `close` | as for files |
+
+<Diagram caption="The system calls a server and a client make." chart={`
+sequenceDiagram
+  participant C as Client program
+  participant K as Kernel
+  participant S as Server program
+  S->>K: socket, bind 80, listen
+  S->>K: accept (waits)
+  C->>K: socket, connect to 10.0.2.15 port 80
+  Note over K: SYN, SYN+ACK, ACK
+  K-->>S: accept returns a new socket
+  K-->>C: connect returns 0
+  C->>K: write "GET / ..."
+  S->>K: read, then write the page
+  S->>K: close
+  C->>K: read until 0, close
+`} />
+
+Our version takes a few shortcuts from the real interface. Addresses are a small `struct net_address` (an IPv4 address and a port) instead of a `struct sockaddr` that fits every kind of network, there are no options except a receive timeout, and the C library functions that real programs use on top (`getaddrinfo`, `inet_pton`) are a few helpers in a header.
+
+## How it fits in the kernel
+
+A socket is a `struct socket`, behind a file descriptor: `struct open_file`, which so far stood for a file or standard input and output, gets a new kind, `FILE_SOCKET`. A new file, `socket.c`, does the networking with TCP and UDP underneath. The system calls in `syscall.c` only find the socket, check the program's pointers and copy data in and out of user memory, as they do for files.
+
+Three things need care.
+
+**UDP datagrams arrive before anyone asks for them.** The net thread receives them, but the program may not be reading yet. So each UDP socket has a small queue: the net thread adds datagrams (through the handler from step 48, which now gets the socket as a `context` pointer), and `recvfrom` takes them out.
+
+**A socket can be closed at any moment, on another CPU.** If the net thread had just found a socket's handler, and the program closed and freed the socket before the handler ran, the handler would write into freed memory. So `udp.c` now runs the handler while it still holds its lock, and `udp_unbind` must take that lock: once `udp_unbind` returns, no handler can be running for that socket.
+
+**Programs end while they wait.** Ctrl+C or `kill` can end a program in the middle of `accept` or `connect`. Its open files are closed afterwards by the idle thread, which frees dead threads, and the idle thread must never wait. So closing a socket must never wait: `tcp_close` already does not (step 50). And a connection being opened must belong to the socket **while** the program waits for the handshake, or nobody would ever close it: `tcp_connect` is split into `tcp_open` and `tcp_wait_open`.
+
+## A context for UDP handlers: src/udp.h and src/udp.c
+
+Replace `src/udp.h` with:
+
+```c title="src/udp.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "ip.h"
+
+/* UDP (step 48): ports on top of IPv4, one datagram at a time. */
+
+struct udp_header {
+    uint16_t source_port;
+    uint16_t destination_port;
+    uint16_t length;                /* header and data, in bytes */
+    uint16_t checksum;              /* 0 means "not computed"   */
+} __attribute__((packed));
+
+#define UDP_HEADER sizeof(struct udp_header)
+#define UDP_PAYLOAD_OFFSET (IP_PAYLOAD_OFFSET + UDP_HEADER)
+#define UDP_PAYLOAD_MAX    (IP_PAYLOAD_MAX - UDP_HEADER)
+
+/* Called on the net thread with each datagram that arrives for a port.
+   `context` is what was given to udp_bind (step 51: the socket). */
+typedef void (*udp_handler)(void *context, ip_addr from, uint16_t from_port,
+                            const uint8_t *data, size_t length);
+
+/* Deliver datagrams for `port` to `handler`, passing it `context`. False
+   if the port is taken or the table is full. udp_unbind gives the port
+   back; once it returns, the handler is not running and is never called
+   for that port again. */
+bool udp_bind(uint16_t port, udp_handler handler, void *context);
+void udp_unbind(uint16_t port);
+
+/* Send `length` bytes, at UDP_PAYLOAD_OFFSET in `frame`. */
+bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, size_t length);
+
+/* A received UDP datagram, from ip_receive. False if nobody listens on
+   its port, so that ip_receive can say so with ICMP. */
+bool udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+
+/* The echo service on port 7: sends every datagram straight back. */
+void udp_echo_init(void);
+uint64_t udp_echoed(void);
+```
+
+And `src/udp.c` with:
+
+```c title="src/udp.c"
+#include "udp.h"
+#include "e1000e.h"
+#include "lock.h"
+#include "string.h"
+
+/* ---- Ports -------------------------------------------------------------------- */
+
+#define MAX_BINDINGS 8
+
+static struct {
+    uint16_t port;                  /* 0: free slot */
+    udp_handler handler;
+    void *context;                  /* passed to the handler (step 51) */
+} bindings[MAX_BINDINGS];
+static struct lock bindings_lock;
+
+bool udp_bind(uint16_t port, udp_handler handler, void *context) {
+    if (port == 0) return false;
+    lock_acquire(&bindings_lock);
+    int free_slot = -1;
+    for (int i = 0; i < MAX_BINDINGS; i++) {
+        if (bindings[i].port == port) free_slot = -2;          /* taken */
+        if (bindings[i].port == 0 && free_slot == -1) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        bindings[free_slot].handler = handler;
+        bindings[free_slot].context = context;
+        bindings[free_slot].port = port;
+    }
+    lock_release(&bindings_lock);
+    return free_slot >= 0;
+}
+
+void udp_unbind(uint16_t port) {
+    lock_acquire(&bindings_lock);
+    for (int i = 0; i < MAX_BINDINGS; i++) {
+        if (bindings[i].port == port) bindings[i].port = 0;
+    }
+    lock_release(&bindings_lock);
+}
+
+/* Call the handler for `port`, if there is one. The lock stays held
+   while it runs (step 51): a program's socket may be closed and freed at
+   any moment on another CPU, and udp_unbind has to wait for the lock, so
+   it can never free a socket that a handler is still using. */
+static bool deliver(uint16_t port, ip_addr from, uint16_t from_port,
+                    const uint8_t *data, size_t length) {
+    bool found = false;
+    lock_acquire(&bindings_lock);
+    for (int i = 0; i < MAX_BINDINGS && !found; i++) {
+        if (bindings[i].port == port) {
+            bindings[i].handler(bindings[i].context, from, from_port, data, length);
+            found = true;
+        }
+    }
+    lock_release(&bindings_lock);
+    return found;
+}
+
+/* ---- Sending and receiving ---------------------------------------------------- */
+
+/* The UDP checksum also covers a "pseudo-header": both addresses, the
+   protocol and the length. Its sum is where ip_checksum starts. */
+static uint32_t pseudo_header(ip_addr from, ip_addr to, size_t udp_length) {
+    return (from >> 16) + (from & 0xFFFF) + (to >> 16) + (to & 0xFFFF) +
+           IP_PROTOCOL_UDP + (uint32_t)udp_length;
+}
+
+bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, size_t length) {
+    if (length > UDP_PAYLOAD_MAX) return false;
+    struct udp_header *h = (struct udp_header *)(frame + IP_PAYLOAD_OFFSET);
+    size_t udp_length = UDP_HEADER + length;
+    h->source_port = htons(from_port);
+    h->destination_port = htons(to_port);
+    h->length = htons(udp_length);
+    h->checksum = 0;
+    uint16_t sum = ip_checksum(h, udp_length, pseudo_header(net.address, to, udp_length));
+    h->checksum = sum == 0 ? 0xFFFF : sum;         /* 0 would mean "none" */
+    return ip_send(to, IP_PROTOCOL_UDP, frame, udp_length);
+}
+
+bool udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
+    if (length < UDP_HEADER) return true;
+    const struct udp_header *h = (const struct udp_header *)data;
+    size_t udp_length = ntohs(h->length);
+    if (udp_length < UDP_HEADER || udp_length > length) return true;
+    if (h->checksum != 0 && ip_checksum(data, udp_length, pseudo_header(from, to, udp_length)) != 0) {
+        return true;                                /* damaged on the way: just drop it */
+    }
+    return deliver(ntohs(h->destination_port), from, ntohs(h->source_port),
+                   data + UDP_HEADER, udp_length - UDP_HEADER);   /* false: nobody listening */
+}
+
+/* ---- The echo service (RFC 862) ------------------------------------------------ */
+
+static uint64_t echoed;
+
+static void echo(void *context, ip_addr from, uint16_t from_port,
+                 const uint8_t *data, size_t length) {
+    (void)context;
+    uint8_t frame[FRAME_MAX];
+    memcpy(frame + UDP_PAYLOAD_OFFSET, data, length);
+    if (udp_send(from, 7, from_port, frame, length)) echoed++;
+}
+
+void udp_echo_init(void) {
+    udp_bind(7, echo, NULL);
+}
+
+uint64_t udp_echoed(void) {
+    return echoed;
+}
+```
+
+In `src/dhcp.c`, the handler takes the new argument. The start of `got_reply` becomes (the rest of it stays as it is):
+
+```c title="src/dhcp.c"
+static void got_reply(void *context, ip_addr from, uint16_t from_port,
+                      const uint8_t *data, size_t length) {
+    (void)context;
+    (void)from;
+```
+
+and in `dhcp_configure`:
+
+```c title="src/dhcp.c"
+    if (!udp_bind(CLIENT_PORT, got_reply, NULL)) return false;
+```
+
+The same in `src/dns.c`, at the start of `got_answer`:
+
+```c title="src/dns.c"
+static void got_answer(void *context, ip_addr from, uint16_t from_port,
+                       const uint8_t *data, size_t length) {
+    (void)context;
+```
+
+and in `dns_lookup`:
+
+```c title="src/dns.c"
+    } else if (udp_bind(OUR_PORT, got_answer, NULL)) {
+```
+
+<CodeInfo>
+<What>
+- **`udp_handler`** gets a first argument, `context`: whatever was passed to `udp_bind`. Kernel handlers pass `NULL`; a socket passes itself.
+- **`deliver`** replaces `find_handler`. It finds the port's binding and calls the handler without releasing `bindings_lock` first.
+</What>
+<Why>
+**Why not just copy the handler and context, and call it after unlocking, as before?** Then nothing would stop `socket_close` from freeing the socket between the copy and the call. Holding the lock is the simplest cure. It is fine here because every handler is short and never waits. Linux solves the same problem without a lock on the fast path, with RCU and reference counts, so that many CPUs can receive at once.
+</Why>
+</CodeInfo>
+
+## Listening, opening and reading for sockets: src/tcp.h and src/tcp.c
+
+Replace `src/tcp.h` with:
+
+```c title="src/tcp.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "ip.h"
+
+/* TCP (steps 49 and 50): reliable byte streams. Step 49 accepted
+   connections and sent one batch at a time; step 50 keeps many segments
+   in flight, controls congestion, measures round trips, keeps segments
+   that arrive early, lingers in TIME_WAIT, and opens connections too. */
+
+struct tcp_header {
+    uint16_t source_port;
+    uint16_t destination_port;
+    uint32_t seq;                   /* the number of our first data byte here */
+    uint32_t ack;                   /* the next byte we expect from them      */
+    uint8_t data_offset;            /* header length in 4-byte words, << 4    */
+    uint8_t flags;
+    uint16_t window;                /* how many more bytes they may send us   */
+    uint16_t checksum;
+    uint16_t urgent;
+} __attribute__((packed));
+
+#define TCP_HEADER sizeof(struct tcp_header)
+#define TCP_FIN 0x01                /* no more data from me     */
+#define TCP_SYN 0x02                /* let's start; my first seq */
+#define TCP_RST 0x04                /* this connection is over  */
+#define TCP_PSH 0x08                /* hand the data on now     */
+#define TCP_ACK 0x10                /* the ack field is valid    */
+
+struct tcp_connection;
+
+/* Accept connections to `port` from now on. False if something already
+   listens there (step 51) or the table is full. */
+bool tcp_listen(uint16_t port);
+
+/* Stop listening on `port`, closing connections nobody accepted yet.
+   Never waits. Step 51. */
+void tcp_unlisten(uint16_t port);
+
+/* Wait for the next connection to `port`. */
+struct tcp_connection *tcp_accept(uint16_t port);
+
+/* Open a connection to `to`:`port`, waiting up to `ms` for the handshake.
+   NULL if they refused (RST) or did not answer. Step 50. */
+struct tcp_connection *tcp_connect(ip_addr to, uint16_t port, uint64_t ms);
+
+/* tcp_connect in two halves (step 51), so that whoever opens a connection
+   holds it while waiting: tcp_open sends the SYN and returns at once, NULL
+   if no slot is free. tcp_wait_open waits up to `ms` for the handshake;
+   if it says false, tcp_close the connection. */
+struct tcp_connection *tcp_open(ip_addr to, uint16_t port);
+bool tcp_wait_open(struct tcp_connection *c, uint64_t ms);
+
+/* The address and port at the other end. Step 51. */
+void tcp_peer(const struct tcp_connection *c, ip_addr *ip, uint16_t *port);
+
+/* Start the timer thread that resends lost segments, sends delayed ACKs
+   and ends TIME_WAIT. Call once, after net_init. Step 50. */
+void tcp_init(void);
+
+/* Wait up to `ms` for data (0: as long as it takes). Returns how many
+   bytes were read, 0 when the other side has closed and everything is
+   read, or -1 on a reset or when the time runs out. */
+int64_t tcp_read(struct tcp_connection *c, void *buffer, size_t size, uint64_t ms);
+
+/* Queue all `length` bytes for sending, waiting while the send buffer is
+   full. False if the connection was reset or they stopped answering. */
+bool tcp_write(struct tcp_connection *c, const void *data, size_t length);
+
+/* Say we are done. The rest of the data and our FIN go out afterwards;
+   `c` must not be used again. Never waits. */
+void tcp_close(struct tcp_connection *c);
+
+/* A segment from ip_receive. */
+void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+
+/* Print every connection, like netstat. */
+void tcp_list(void);
+```
+
+In `src/tcp.c`, move `is_listening` above `tcp_listen`, and make `tcp_listen` refuse a port that already listens:
+
+```c title="src/tcp.c"
+static bool is_listening(uint16_t port) {
+    for (int i = 0; i < 4; i++) {
+        if (listening[i] == port) return true;
+    }
+    return false;
+}
+```
+
+```c title="src/tcp.c"
+bool tcp_listen(uint16_t port) {
+    bool ok = false;
+    lock_acquire(&tcp_lock);
+    for (int i = 0; i < 4 && !ok && port != 0 && !is_listening(port); i++) {
+        if (listening[i] == 0) {
+            listening[i] = port;
+            ok = true;
+        }
+    }
+    lock_release(&tcp_lock);
+    return ok;
+}
+```
+
+Replace `tcp_connect` with these four functions:
+
+```c title="src/tcp.c"
+struct tcp_connection *tcp_open(ip_addr to, uint16_t port) {
+    lock_acquire(&tcp_lock);
+    struct tcp_connection *c = new_connection();
+    if (c != NULL) {
+        uint16_t local_port;
+        do {                                    /* a port no connection to `to` uses */
+            local_port = next_port;
+            next_port = next_port == 65535 ? 49152 : next_port + 1;
+        } while (find(to, port, local_port) != NULL);
+        start_connection(c, to, port, local_port, TCP_SYN_SENT);
+        c->owned = true;
+    }
+    lock_release(&tcp_lock);
+    if (c != NULL) output(c);                   /* the SYN */
+    return c;
+}
+
+bool tcp_wait_open(struct tcp_connection *c, uint64_t ms) {
+    uint64_t give_up = timer_ticks() + ms / 10;
+    for (;;) {
+        lock_acquire(&tcp_lock);
+        bool open = c->state == TCP_ESTABLISHED;
+        bool failed = !open && (c->reset || c->state == TCP_CLOSED || timer_ticks() >= give_up);
+        lock_release(&tcp_lock);
+        if (open) return true;
+        if (failed) return false;
+        thread_sleep(10);
+    }
+}
+
+struct tcp_connection *tcp_connect(ip_addr to, uint16_t port, uint64_t ms) {
+    struct tcp_connection *c = tcp_open(to, port);
+    if (c != NULL && !tcp_wait_open(c, ms)) {
+        tcp_close(c);                           /* gives the slot back */
+        c = NULL;
+    }
+    return c;
+}
+
+void tcp_peer(const struct tcp_connection *c, ip_addr *ip, uint16_t *port) {
+    *ip = c->remote;
+    *port = c->remote_port;
+}
+```
+
+In `tcp_read`, a time of 0 now means "wait as long as it takes". Its first line becomes:
+
+```c title="src/tcp.c"
+    uint64_t give_up = timer_ticks() + ms / 10;     /* ms 0: no limit (step 51) */
+```
+
+and the time test near its end:
+
+```c title="src/tcp.c"
+        if (ms != 0 && timer_ticks() >= give_up) return -1;
+```
+
+Add `tcp_unlisten` after `tcp_close`:
+
+```c title="src/tcp.c"
+void tcp_unlisten(uint16_t port) {
+    lock_acquire(&tcp_lock);
+    for (int i = 0; i < 4; i++) {
+        if (listening[i] == port) listening[i] = 0;
+    }
+    /* Connections that arrived but were never accepted: nobody ever will
+       now. Close them like tcp_close does; the timer thread says goodbye. */
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        struct tcp_connection *c = &connections[i];
+        if (c->state != TCP_FREE && c->local_port == port && !c->accepted && !c->owned &&
+            !c->closing) {
+            c->closing = true;
+            if (c->state == TCP_ESTABLISHED) c->state = TCP_FIN_WAIT_1;
+            else if (c->state == TCP_CLOSE_WAIT) c->state = TCP_LAST_ACK;
+            else if (c->state == TCP_SYN_RECEIVED) c->state = TCP_CLOSED;
+            maybe_free(c);
+        }
+    }
+    lock_release(&tcp_lock);
+}
+```
+
+<CodeInfo>
+<What>
+- **`tcp_listen`** fails if the port already listens, so a second web server gets an error instead of sharing port 80 by accident.
+- **`tcp_open`** is the first half of the old `tcp_connect`: it takes a slot and an ephemeral port, marks the connection `owned` and sends the SYN. **`tcp_wait_open`** is the second half: it waits for ESTABLISHED, a reset or the time limit. It no longer frees the slot on failure; the caller does that with `tcp_close`.
+- **`tcp_connect`** is now just the two halves, for the kernel's own `fetch`.
+- **`tcp_peer`** says who is at the other end, for `accept`.
+- **`tcp_unlisten`** stops listening, and closes connections that arrived but were never accepted, the way `tcp_close` would.
+</What>
+<Why>
+**Why must `tcp_wait_open` leave freeing to the caller?** The socket keeps the connection pointer. If `tcp_wait_open` freed the slot, a new connection could take it while the socket still pointed at it, and closing the socket would close a stranger's connection.
+</Why>
+</CodeInfo>
+
+## Sockets: src/socket.h and src/socket.c
+
+Create `src/socket.h`:
+
+```c title="src/socket.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "net.h"
+
+/* Sockets (step 51): the network, for user programs. A socket is what a
+   file descriptor stands for after a program calls socket(). syscall.c
+   checks the program's pointers and copies its data in and out; the
+   calls here do the networking, with TCP (steps 49 and 50) and UDP
+   (step 48) underneath. */
+
+#define SOCKET_TCP 1                /* a byte stream: connect, or listen and accept */
+#define SOCKET_UDP 2                /* single datagrams: sendto and recvfrom         */
+
+struct socket;
+
+/* A new socket of `type`, not yet connected or bound. NULL if the type is
+   wrong or memory ran out. */
+struct socket *socket_new(int type);
+
+/* Choose our port. A TCP socket listens there once socket_listen is
+   called; a UDP socket gets the datagrams sent to it from now on. */
+bool socket_bind(struct socket *s, uint16_t port);
+
+/* TCP: accept connections to the bound port from now on. */
+bool socket_listen(struct socket *s);
+
+/* TCP: wait for the next connection to a listening socket. Returns a new
+   socket for it and says who it is from, or NULL. */
+struct socket *socket_accept(struct socket *s, ip_addr *from, uint16_t *from_port);
+
+/* TCP: open a connection, waiting up to 3 seconds for the handshake. */
+bool socket_connect(struct socket *s, ip_addr to, uint16_t port);
+
+/* Send `length` bytes. TCP: on the connection, and `to` is not used.
+   UDP: as one datagram to `to`:`port`, from the bound port, or from a
+   port picked now if there is none. Returns `length`, or -1. */
+int64_t socket_send(struct socket *s, const void *data, size_t length, ip_addr to, uint16_t port);
+
+/* Receive up to `size` bytes, waiting no longer than the socket's
+   timeout. TCP: some bytes of the stream, 0 when it ended. UDP: one
+   datagram (cut to `size`), and who sent it if `from` is not NULL.
+   -1 if the time ran out or the connection broke. */
+int64_t socket_receive(struct socket *s, void *buffer, size_t size,
+                       ip_addr *from, uint16_t *from_port);
+
+/* How long socket_receive waits, in milliseconds; 0 means for ever. */
+void socket_set_timeout(struct socket *s, uint64_t ms);
+
+/* Close the socket and free it. Never waits, so the idle thread can call
+   it for a program that ended with sockets still open. */
+void socket_close(struct socket *s);
+```
+
+And `src/socket.c`:
+
+```c title="src/socket.c"
+#include "socket.h"
+#include "tcp.h"
+#include "udp.h"
+#include "e1000e.h"
+#include "heap.h"
+#include "lock.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+#define QUEUE_LENGTH 8              /* UDP datagrams kept until a program reads them */
+
+struct datagram {
+    ip_addr from;
+    uint16_t from_port;
+    uint16_t length;
+    uint8_t data[UDP_PAYLOAD_MAX];
+};
+
+struct socket {
+    int type;                       /* SOCKET_TCP or SOCKET_UDP              */
+    uint16_t port;                  /* our port, once bound (0: none yet)     */
+    bool listening;                 /* TCP: socket_listen was called          */
+    struct tcp_connection *connection;  /* TCP: after connect or accept       */
+    uint64_t timeout_ms;            /* how long receive waits; 0: for ever    */
+    /* UDP: datagrams that arrived and wait to be read. The net thread adds
+       to the queue and the program takes from it, so a lock guards it. */
+    struct lock lock;
+    struct datagram *queue;
+    size_t queue_start, queue_count;
+    uint64_t dropped;               /* arrived while the queue was full       */
+};
+
+static uint16_t next_udp_port = 49152;  /* ports for unbound UDP sockets */
+
+struct socket *socket_new(int type) {
+    if (type != SOCKET_TCP && type != SOCKET_UDP) return NULL;
+    struct socket *s = kmalloc(sizeof(*s));
+    if (s == NULL) return NULL;
+    memset(s, 0, sizeof(*s));
+    s->type = type;
+    if (type == SOCKET_UDP) {
+        s->queue = kmalloc(QUEUE_LENGTH * sizeof(struct datagram));
+        if (s->queue == NULL) {
+            kfree(s);
+            return NULL;
+        }
+    }
+    return s;
+}
+
+/* ---- UDP -------------------------------------------------------------------------- */
+
+/* On the net thread: keep a datagram for the program. When the queue is
+   full the datagram is dropped, as UDP allows: nothing was promised. */
+static void udp_arrived(void *context, ip_addr from, uint16_t from_port,
+                        const uint8_t *data, size_t length) {
+    struct socket *s = context;
+    lock_acquire(&s->lock);
+    if (s->queue_count == QUEUE_LENGTH) {
+        s->dropped++;
+    } else {
+        struct datagram *d = &s->queue[(s->queue_start + s->queue_count) % QUEUE_LENGTH];
+        d->from = from;
+        d->from_port = from_port;
+        d->length = (uint16_t)length;
+        memcpy(d->data, data, length);
+        s->queue_count++;
+    }
+    lock_release(&s->lock);
+}
+
+/* Give an unbound UDP socket a port of its own, as Unix does on the
+   first sendto. */
+static bool udp_pick_port(struct socket *s) {
+    for (int tries = 0; tries < 100; tries++) {
+        uint16_t port = next_udp_port;
+        next_udp_port = next_udp_port == 65535 ? 49152 : next_udp_port + 1;
+        if (udp_bind(port, udp_arrived, s)) {
+            s->port = port;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Both --------------------------------------------------------------------------- */
+
+bool socket_bind(struct socket *s, uint16_t port) {
+    if (s->port != 0 || s->connection != NULL || port == 0) return false;
+    if (s->type == SOCKET_UDP && !udp_bind(port, udp_arrived, s)) return false;
+    s->port = port;                 /* TCP: tcp_listen claims it in socket_listen */
+    return true;
+}
+
+bool socket_listen(struct socket *s) {
+    if (s->type != SOCKET_TCP || s->listening || s->port == 0) return false;
+    s->listening = tcp_listen(s->port);
+    return s->listening;
+}
+
+struct socket *socket_accept(struct socket *s, ip_addr *from, uint16_t *from_port) {
+    if (!s->listening) return NULL;
+    struct socket *new = socket_new(SOCKET_TCP);
+    if (new == NULL) return NULL;
+    new->connection = tcp_accept(s->port);
+    new->port = s->port;
+    tcp_peer(new->connection, from, from_port);
+    return new;
+}
+
+bool socket_connect(struct socket *s, ip_addr to, uint16_t port) {
+    if (s->type != SOCKET_TCP || s->connection != NULL || s->listening) return false;
+    /* Keep the connection in the socket before waiting: if the program
+       is killed meanwhile, socket_close still finds it and frees it. */
+    s->connection = tcp_open(to, port);
+    if (s->connection == NULL) return false;
+    if (!tcp_wait_open(s->connection, 3000)) {
+        tcp_close(s->connection);
+        s->connection = NULL;
+        return false;
+    }
+    return true;
+}
+
+int64_t socket_send(struct socket *s, const void *data, size_t length, ip_addr to, uint16_t port) {
+    if (s->type == SOCKET_TCP) {
+        if (s->connection == NULL) return -1;
+        return tcp_write(s->connection, data, length) ? (int64_t)length : -1;
+    }
+    if (length > UDP_PAYLOAD_MAX || port == 0) return -1;
+    if (s->port == 0 && !udp_pick_port(s)) return -1;
+    uint8_t frame[FRAME_MAX];
+    memcpy(frame + UDP_PAYLOAD_OFFSET, data, length);
+    return udp_send(to, s->port, port, frame, length) ? (int64_t)length : -1;
+}
+
+int64_t socket_receive(struct socket *s, void *buffer, size_t size,
+                       ip_addr *from, uint16_t *from_port) {
+    if (s->type == SOCKET_TCP) {
+        if (s->connection == NULL) return -1;
+        return tcp_read(s->connection, buffer, size, s->timeout_ms);
+    }
+    if (s->port == 0) return -1;    /* nobody could send to it */
+    uint64_t give_up = timer_ticks() + s->timeout_ms / 10;
+    for (;;) {
+        lock_acquire(&s->lock);
+        if (s->queue_count > 0) {
+            struct datagram *d = &s->queue[s->queue_start];
+            size_t n = d->length < size ? d->length : size;
+            memcpy(buffer, d->data, n);
+            if (from != NULL) *from = d->from;
+            if (from_port != NULL) *from_port = d->from_port;
+            s->queue_start = (s->queue_start + 1) % QUEUE_LENGTH;
+            s->queue_count--;
+            lock_release(&s->lock);
+            return (int64_t)n;
+        }
+        lock_release(&s->lock);
+        if (s->timeout_ms != 0 && timer_ticks() >= give_up) return -1;
+        /* As in tcp_read: a real kernel would sleep on a wait queue that
+           udp_arrived wakes. We look again every 10 ms. */
+        thread_sleep(10);
+    }
+}
+
+void socket_set_timeout(struct socket *s, uint64_t ms) {
+    s->timeout_ms = ms;
+}
+
+void socket_close(struct socket *s) {
+    if (s->type == SOCKET_UDP) {
+        /* After udp_unbind, udp_arrived can no longer run for this socket,
+           so freeing the queue is safe. */
+        if (s->port != 0) udp_unbind(s->port);
+        kfree(s->queue);
+    } else {
+        if (s->connection != NULL) tcp_close(s->connection);
+        if (s->listening) tcp_unlisten(s->port);
+    }
+    kfree(s);
+}
+```
+
+<ExampleFile path="step-51/src/socket.c" />
+
+<CodeInfo>
+<What>
+- **`struct socket`** holds the type, our port, whether it listens, the TCP connection (after `connect` or `accept`), the receive timeout, and for UDP a queue of 8 datagrams with its own lock.
+- **`socket_new`** allocates a socket, and for UDP its queue (8 times 1,480 bytes).
+- **`udp_arrived`** is the UDP handler, on the net thread. It copies the datagram into the queue, or counts it as dropped if the queue is full.
+- **`udp_pick_port`** binds a UDP socket that sends before it was bound to the next free port from 49152, as Unix does.
+- **`socket_bind`** records the port; for UDP it also binds it in `udp.c` right away. **`socket_listen`** claims the port with `tcp_listen`.
+- **`socket_accept`** waits in `tcp_accept` and wraps the connection in a new socket. **`socket_connect`** keeps the connection from `tcp_open` in the socket before waiting.
+- **`socket_send`** writes to the TCP connection, or sends one UDP datagram from the socket's port. **`socket_receive`** reads from the TCP connection, or takes the oldest datagram from the queue, waiting up to the timeout (or for ever).
+- **`socket_close`** unbinds and frees the queue, or closes the connection and stops listening, then frees the socket. None of it waits.
+</What>
+<Why>
+**Why drop datagrams when the queue is full?** UDP promises nothing, and a program that does not read must not make the kernel run out of memory. Linux does the same when a socket's receive buffer is full, and counts the drops (in `netstat -su`).
+
+**Why check every 10 ms instead of sleeping until data comes?** It is the same choice as in `tcp_read` (step 49): simple, and fast enough here. A real kernel puts the thread on a wait queue that `udp_arrived` wakes, so a waiting program costs nothing at all.
+</Why>
+</CodeInfo>
+
+## The system calls: src/syscall.h and src/syscall.c
+
+Replace `src/syscall.h` with:
+
+```c title="src/syscall.h"
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "idt.h"
+
+/* System call numbers: a user program puts one in rax before int 0x80.
+   Arguments go in rdi, rsi and rdx; the result comes back in rax.
+   -1 means the call failed. */
+#define SYS_EXIT        0   /* exit(code)                                */
+#define SYS_WRITE       1   /* write(text, length): to the screen        */
+#define SYS_SLEEP       2   /* sleep(milliseconds)                       */
+#define SYS_GETPID      3   /* getpid() -> thread id                     */
+#define SYS_UPTIME      4   /* uptime() -> milliseconds                  */
+#define SYS_OPEN        5   /* open(path, mode) -> file number           */
+#define SYS_READ        6   /* read(file, buffer, length) -> bytes read  */
+#define SYS_WRITE_FILE  7   /* write_file(file, data, length) -> bytes   */
+#define SYS_CLOSE       8   /* close(file)                               */
+#define SYS_ARGS        9   /* args(buffer, size) -> length              */
+#define SYS_GETENV     10   /* getenv(name, buffer, size) -> length      */
+#define SYS_BUGGY_PEEK 11   /* demo only: a kernel bug that reads a pointer (step 39) */
+#define SYS_BUGGY_CALL 12   /* demo only: a kernel bug that calls a pointer (step 39) */
+#define SYS_MEMORY     13   /* memory(pages) -> address: resize the heap (step 44) */
+/* Sockets (step 51). read, write_file and close work on them too. */
+#define SYS_SOCKET     14   /* socket(type) -> file number               */
+#define SYS_BIND       15   /* bind(socket, port)                        */
+#define SYS_LISTEN     16   /* listen(socket)                            */
+#define SYS_ACCEPT     17   /* accept(socket, address) -> file number    */
+#define SYS_CONNECT    18   /* connect(socket, address)                  */
+#define SYS_SENDTO     19   /* sendto(socket, data, length, address) -> bytes */
+#define SYS_RECVFROM   20   /* recvfrom(socket, buffer, size, address) -> bytes */
+#define SYS_TIMEOUT    21   /* timeout(socket, ms): how long reads wait  */
+
+/* An address and port, as programs pass them to the socket calls. */
+struct net_address {
+    uint32_t ip;                    /* 10.0.2.15 is 0x0A00020F            */
+    uint16_t port;
+    uint16_t unused;
+};
+
+/* The standard file descriptors every program starts with. */
+#define STDIN  0
+#define STDOUT 1
+#define STDERR 2
+
+/* Modes for SYS_OPEN. */
+#define OPEN_READ   0       /* read an existing file                     */
+#define OPEN_WRITE  1       /* write from the start: make it, or empty it */
+#define OPEN_APPEND 2       /* write at the end: make it if needed       */
+
+struct thread;
+
+/* Open standard input, output and errors (file descriptors 0, 1 and 2)
+   for a new program. False if out of memory. */
+bool syscall_open_standard(struct thread *t);
+
+/* Close every file a program that ended left open, sockets included
+   (step 51). Never waits: the idle thread calls it. */
+void syscall_close_all(struct thread *t);
+
+/* Called by interrupt_dispatch for vector 0x80. */
+void syscall_dispatch(struct interrupt_frame *frame);
+```
+
+And `src/syscall.c` with:
+
+```c title="src/syscall.c"
+#include <stdbool.h>
+#include "syscall.h"
+#include "thread.h"
+#include "timer.h"
+#include "vmm.h"
+#include "user.h"
+#include "vfs.h"
+#include "heap.h"
+#include "string.h"
+#include "print.h"
+#include "path.h"
+#include "line.h"
+#include "protect.h"
+#include "pmm.h"
+#include "memory.h"
+#include "tlb.h"
+#include "socket.h"
+
+#define WRITE_MAX 4096              /* the most one write may print      */
+#define IO_MAX    65536             /* the most one read or write may move */
+
+/* What a file descriptor stands for. */
+enum file_kind {
+    FILE_DISK,                      /* a file on a disk, from open      */
+    FILE_INPUT,                     /* standard input: a pipe or keys   */
+    FILE_OUTPUT,                    /* standard output                  */
+    FILE_ERRORS,                    /* standard error                   */
+    FILE_SOCKET,                    /* a socket, from socket or accept (step 51) */
+};
+
+/* A file a program has opened. Its number is its slot in thread->files. */
+struct open_file {
+    enum file_kind kind;
+    struct vfs_node node;           /* FILE_DISK only                    */
+    struct socket *socket;          /* FILE_SOCKET only                  */
+    uint64_t offset;                /* where the next read or write goes */
+    int mode;                       /* OPEN_READ, OPEN_WRITE or OPEN_APPEND */
+};
+
+bool syscall_open_standard(struct thread *t) {
+    static const enum file_kind kinds[3] = { FILE_INPUT, FILE_OUTPUT, FILE_ERRORS };
+    for (int fd = 0; fd < 3; fd++) {
+        struct open_file *f = kmalloc(sizeof(*f));
+        if (f == NULL) return false;             /* the reaper frees the others */
+        memset(f, 0, sizeof(*f));
+        f->kind = kinds[fd];
+        f->mode = fd == STDIN ? OPEN_READ : OPEN_WRITE;
+        t->files[fd] = f;
+    }
+    return true;
+}
+
+/* Is every byte from `address` to `address + length` user memory?
+   Never trust a pointer from a user program: it could point into the
+   kernel, or at nothing at all. With `writable`, the kernel is about to
+   write there, so the pages must be writable too. */
+static bool user_buffer_ok(uint64_t address, uint64_t length, bool writable) {
+    if (address + length < address) return false;            /* wraps around */
+    if (address + length > USER_SPACE_END) return false;     /* kernel half  */
+    for (uint64_t page = address & ~0xFFFull; page < address + length; page += 0x1000) {
+        if (!vmm_is_user_page(page, writable)) return false;
+    }
+    return true;
+}
+
+/* The only ways the kernel touches user memory (step 39). Each checks the
+   pointer, then opens the SMAP window just for the copy. Anywhere else, a
+   kernel bug that follows a user pointer faults at once. */
+static bool copy_from_user(void *to, uint64_t from, uint64_t length) {
+    if (!user_buffer_ok(from, length, false)) return false;
+    user_access_begin();
+    memcpy(to, (const void *)from, length);
+    user_access_end();
+    return true;
+}
+
+static bool copy_to_user(uint64_t to, const void *from, uint64_t length) {
+    if (!user_buffer_ok(to, length, true)) return false;
+    user_access_begin();
+    memcpy((void *)to, from, length);
+    user_access_end();
+    return true;
+}
+
+/* Copy a '\0'-terminated string from a program into `out`, checking each
+   page before touching it. False if it is not readable or too long. */
+static bool copy_string_from_user(char *out, uint64_t address, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        uint64_t at = address + i;
+        if ((i == 0 || (at & 0xFFF) == 0) && !user_buffer_ok(at, 1, false)) return false;
+        user_access_begin();
+        out[i] = *(const char *)at;
+        user_access_end();
+        if (out[i] == '\0') return true;
+    }
+    return false;
+}
+
+/* A kernel copy of `length` bytes of user memory, from kmalloc, or NULL
+   if the pointer is bad or memory ran out. kfree it when done. */
+static void *copy_in(uint64_t address, uint64_t length) {
+    void *copy = kmalloc(length ? length : 1);
+    if (copy != NULL && !copy_from_user(copy, address, length)) {
+        kfree(copy);
+        copy = NULL;
+    }
+    return copy;
+}
+
+/* The open file with number `fd`, or NULL if there is none. */
+static struct open_file *get_file(uint64_t fd) {
+    if (fd >= MAX_FILES) return NULL;
+    return thread_current()->files[fd];
+}
+
+/* The lowest free file number, or -1 if the program has too many open. */
+static int free_fd(struct thread *t) {
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (t->files[i] == NULL) return i;
+    }
+    return -1;
+}
+
+/* The old print call: the same as writing to standard output. */
+static int64_t sys_write(uint64_t text, uint64_t length) {
+    if (length > WRITE_MAX) return -1;
+    char *copy = copy_in(text, length);
+    if (copy == NULL) return -1;
+    print_bytes(copy, length, false);
+    kfree(copy);
+    return length;
+}
+
+/* Lines typed for a program's standard input, and how far it has read. */
+static char typed[LINE_MAX + 1];
+static size_t typed_length, typed_offset;
+
+/* End the running program with `code`, telling whoever waits for it. */
+static __attribute__((noreturn)) void exit_program(int64_t code) {
+    struct thread *t = thread_current();
+    if (t->exit_code) *t->exit_code = code;
+    if (t->prints_for == NULL) {                 /* started with "start": say so */
+        kprintf("[kernel] thread %d exited with code %ld\n", t->id, code);
+    }
+    thread_exit();                               /* the idle thread frees its files */
+}
+
+/* Read standard input: from the pipe, or a line at a time from the
+   keyboard, or nothing at all for a program running in the background. */
+static int64_t read_input(char *buffer, uint64_t length) {
+    struct thread *t = thread_current();
+    if (t->input) {
+        uint64_t left = t->input_length - t->input_offset;
+        if (length > left) length = left;
+        memcpy(buffer, t->input + t->input_offset, length);
+        t->input_offset += length;
+        return length;                           /* 0 at the end: end of file */
+    }
+    if (!t->keyboard_input) return 0;
+    if (typed_offset == typed_length) {          /* nothing left: read a line */
+        char line[LINE_MAX];
+        t->reading_keyboard = true;
+        enum line_result result = line_read("", line, NULL);
+        t->reading_keyboard = false;
+        if (result == LINE_CANCELLED) exit_program(130);   /* Ctrl+C */
+        if (result == LINE_END) return 0;                   /* Ctrl+D */
+        typed_length = strlen(line);
+        memcpy(typed, line, typed_length);
+        typed[typed_length++] = '\n';
+        typed_offset = 0;
+    }
+    uint64_t left = typed_length - typed_offset;
+    if (length > left) length = left;
+    memcpy(buffer, typed + typed_offset, length);
+    typed_offset += length;
+    return length;
+}
+
+static int64_t sys_open(uint64_t path_address, uint64_t mode) {
+    char given[PATH_MAX], path[PATH_MAX];
+    struct thread *t = thread_current();
+    if (mode > OPEN_APPEND || !copy_string_from_user(given, path_address, sizeof(given)) ||
+        !path_resolve(t->cwd, given, path)) {      /* relative to the program's cwd */
+        return -1;
+    }
+    int fd = free_fd(t);
+    if (fd < 0) return -1;                                   /* too many open */
+
+    struct open_file *f = kmalloc(sizeof(*f));
+    if (f == NULL) return -1;
+    f->kind = FILE_DISK;
+    bool exists = vfs_find(path, &f->node);
+    bool ok;
+    if (mode == OPEN_READ) {
+        ok = exists && !f->node.is_directory;
+    } else if (!exists) {
+        ok = vfs_create(path, false, &f->node);              /* make a new file */
+    } else {
+        ok = !f->node.is_directory &&
+             (mode == OPEN_APPEND || vfs_truncate(&f->node));
+    }
+    if (!ok) {
+        kfree(f);
+        return -1;
+    }
+    f->mode = mode;
+    f->offset = mode == OPEN_APPEND ? f->node.size : 0;
+    t->files[fd] = f;
+    return fd;
+}
+
+static int64_t socket_read(struct socket *s, uint64_t buffer, uint64_t length,
+                           uint64_t address);
+
+static int64_t sys_read(uint64_t fd, uint64_t buffer, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f != NULL && f->kind == FILE_SOCKET) {
+        return socket_read(f->socket, buffer, length, 0);   /* step 51 */
+    }
+    if (f == NULL || f->mode != OPEN_READ) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(buffer, length, true)) return -1;
+    if (f->kind == FILE_INPUT) {
+        /* On the stack, not kmalloc: Ctrl+C ends the program inside
+           read_input, and a kmalloc'd buffer would never be freed. */
+        char chunk[512];
+        if (length > sizeof(chunk)) length = sizeof(chunk);   /* a short read is allowed */
+        int64_t n = read_input(chunk, length);
+        if (n > 0 && !copy_to_user(buffer, chunk, n)) return -1;
+        return n;
+    }
+    /* Read into the kernel's own buffer, then copy it out: the disk driver
+       must not write to user memory itself (SMAP would stop it). */
+    void *data = kmalloc(length ? length : 1);
+    if (data == NULL) return -1;
+    int64_t n = vfs_read(&f->node, f->offset, data, length);
+    if (n > 0 && !copy_to_user(buffer, data, n)) n = -1;
+    kfree(data);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+static int64_t sys_write_file(uint64_t fd, uint64_t data, uint64_t length) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL || (f->mode == OPEN_READ && f->kind != FILE_SOCKET)) return -1;
+    if (length > IO_MAX) length = IO_MAX;
+    char *copy = copy_in(data, length);
+    if (copy == NULL) return -1;
+    int64_t n = length;
+    if (f->kind == FILE_SOCKET) {
+        n = socket_send(f->socket, copy, length, 0, 0);     /* TCP only (step 51) */
+    } else if (f->kind == FILE_OUTPUT || f->kind == FILE_ERRORS) {
+        print_bytes(copy, length, f->kind == FILE_ERRORS);
+    } else {
+        n = vfs_write(&f->node, f->offset, copy, length);
+        if (n > 0) f->offset += n;
+    }
+    kfree(copy);
+    return n;
+}
+
+/* Free one open file, and close it first if it is a socket. */
+static void free_file(struct open_file *f) {
+    if (f != NULL && f->kind == FILE_SOCKET) socket_close(f->socket);
+    kfree(f);
+}
+
+static int64_t sys_close(uint64_t fd) {
+    struct open_file *f = get_file(fd);
+    if (f == NULL) return -1;
+    thread_current()->files[fd] = NULL;
+    free_file(f);
+    return 0;
+}
+
+void syscall_close_all(struct thread *t) {
+    for (int i = 0; i < MAX_FILES; i++) {
+        free_file(t->files[i]);
+        t->files[i] = NULL;
+    }
+}
+
+/* ---- Sockets (step 51) ---------------------------------------------------------- */
+
+/* Put `s` in the program's file table. Returns its number, or -1 (and
+   closes it) if the table is full. */
+static int64_t socket_fd(struct socket *s) {
+    struct thread *t = thread_current();
+    int fd = free_fd(t);
+    struct open_file *f = fd >= 0 ? kmalloc(sizeof(*f)) : NULL;
+    if (f == NULL) {
+        socket_close(s);
+        return -1;
+    }
+    memset(f, 0, sizeof(*f));
+    f->kind = FILE_SOCKET;
+    f->socket = s;
+    t->files[fd] = f;
+    return fd;
+}
+
+/* The socket with number `fd`, or NULL if that is not a socket. */
+static struct socket *get_socket(uint64_t fd) {
+    struct open_file *f = get_file(fd);
+    return f != NULL && f->kind == FILE_SOCKET ? f->socket : NULL;
+}
+
+static int64_t sys_socket(uint64_t type) {
+    struct socket *s = socket_new((int)type);
+    return s == NULL ? -1 : socket_fd(s);
+}
+
+static int64_t sys_bind(uint64_t fd, uint64_t port) {
+    struct socket *s = get_socket(fd);
+    return s != NULL && port <= 65535 && socket_bind(s, (uint16_t)port) ? 0 : -1;
+}
+
+static int64_t sys_listen(uint64_t fd) {
+    struct socket *s = get_socket(fd);
+    return s != NULL && socket_listen(s) ? 0 : -1;
+}
+
+/* accept(fd, address): wait for a connection, and if `address` is not 0,
+   say who it is from there. */
+static int64_t sys_accept(uint64_t fd, uint64_t address) {
+    struct socket *s = get_socket(fd);
+    if (s == NULL) return -1;
+    if (free_fd(thread_current()) < 0) return -1;     /* no room for it: don't take it */
+    struct net_address from = { 0 };
+    uint16_t port = 0;
+    struct socket *connection = socket_accept(s, &from.ip, &port);
+    if (connection == NULL) return -1;
+    from.port = port;
+    int64_t new_fd = socket_fd(connection);
+    if (new_fd >= 0 && address != 0 && !copy_to_user(address, &from, sizeof(from))) {
+        return -1;                  /* the program still has the connection as new_fd */
+    }
+    return new_fd;
+}
+
+static int64_t sys_connect(uint64_t fd, uint64_t address) {
+    struct socket *s = get_socket(fd);
+    struct net_address to;
+    if (s == NULL || !copy_from_user(&to, address, sizeof(to))) return -1;
+    return socket_connect(s, to.ip, to.port) ? 0 : -1;
+}
+
+/* sendto(fd, data, length, address): UDP needs the address, TCP not. */
+static int64_t sys_sendto(uint64_t fd, uint64_t data, uint64_t length, uint64_t address) {
+    struct socket *s = get_socket(fd);
+    struct net_address to = { 0 };
+    if (s == NULL || length > IO_MAX) return -1;
+    if (address != 0 && !copy_from_user(&to, address, sizeof(to))) return -1;
+    char *copy = copy_in(data, length);
+    if (copy == NULL) return -1;
+    int64_t n = socket_send(s, copy, length, to.ip, to.port);
+    kfree(copy);
+    return n;
+}
+
+/* Receive into the kernel's own buffer, then copy out, as sys_read does
+   for files. With `address`, say who sent it there (UDP). */
+static int64_t socket_read(struct socket *s, uint64_t buffer, uint64_t length,
+                           uint64_t address) {
+    if (length > IO_MAX) length = IO_MAX;
+    if (!user_buffer_ok(buffer, length, true)) return -1;
+    void *data = kmalloc(length ? length : 1);
+    if (data == NULL) return -1;
+    struct net_address from = { 0 };
+    uint16_t port = 0;
+    int64_t n = socket_receive(s, data, length, &from.ip, &port);
+    from.port = port;
+    if (n > 0 && !copy_to_user(buffer, data, n)) n = -1;
+    if (n >= 0 && address != 0 && !copy_to_user(address, &from, sizeof(from))) n = -1;
+    kfree(data);
+    return n;
+}
+
+static int64_t sys_recvfrom(uint64_t fd, uint64_t buffer, uint64_t length, uint64_t address) {
+    struct socket *s = get_socket(fd);
+    return s == NULL ? -1 : socket_read(s, buffer, length, address);
+}
+
+static int64_t sys_timeout(uint64_t fd, uint64_t ms) {
+    struct socket *s = get_socket(fd);
+    if (s == NULL) return -1;
+    socket_set_timeout(s, ms);
+    return 0;
+}
+
+/* Copy the value of exported variable `name` into `buffer`, or with an
+   empty name, all of them as "NAME=value" lines. */
+static int64_t sys_getenv(uint64_t name_address, uint64_t buffer, uint64_t size) {
+    char name[64];
+    if (!copy_string_from_user(name, name_address, sizeof(name))) return -1;
+    const char *env = thread_current()->env;
+    const char *value = env;
+    size_t length = strlen(env);
+    if (name[0]) {
+        size_t n = strlen(name);
+        value = NULL;
+        for (const char *line = env; *line; ) {  /* look for "NAME=" at a line start */
+            if (strncmp(line, name, n) == 0 && line[n] == '=') {
+                value = line + n + 1;
+                break;
+            }
+            while (*line && *line != '\n') line++;
+            if (*line) line++;
+        }
+        if (value == NULL) return -1;
+        length = 0;
+        while (value[length] && value[length] != '\n') length++;
+    }
+    if (size == 0 || length + 1 > size) return -1;
+    if (!copy_to_user(buffer, value, length) || !copy_to_user(buffer + length, "", 1)) return -1;
+    return length;
+}
+
+static int64_t sys_args(uint64_t buffer, uint64_t size) {
+    const char *args = thread_current()->args;
+    uint64_t length = strlen(args);
+    if (size == 0 || length + 1 > size || !copy_to_user(buffer, args, length + 1)) return -1;
+    return length;
+}
+
+/* Two deliberately buggy system calls, for the exploit demo (step 39).
+   Real kernels get bugs like these by accident: a pointer the kernel
+   trusts, that a program has made point into its own memory. */
+static int64_t sys_buggy_peek(uint64_t address) {
+    return *(volatile int64_t *)address;        /* bug: no copy_from_user */
+}
+
+static int64_t sys_buggy_call(uint64_t address) {
+    int64_t (*function)(void) = (int64_t (*)(void))address;
+    return function();                          /* bug: runs whatever it is given */
+}
+
+/* memory(pages): grow or shrink the program's heap (step 44). */
+#define USER_HEAP_START 0x10000000ull       /* below the stack, above the code */
+#define USER_HEAP_MAX   256                 /* pages: 1 MiB */
+
+static int64_t sys_memory(uint64_t pages) {
+    struct thread *t = thread_current();
+    if (pages > USER_HEAP_MAX) return -1;
+    while (t->heap_pages < pages) {                         /* grow */
+        uint64_t frame = pmm_alloc();
+        if (frame == 0) return -1;
+        memset(phys_to_virt(frame), 0, PAGE_SIZE);          /* never leak old data */
+        vmm_map_user(t->address_space, USER_HEAP_START + t->heap_pages * PAGE_SIZE, frame,
+                     PTE_WRITABLE | PTE_USER | PTE_NO_EXECUTE);
+        t->heap_pages++;
+    }
+    if (t->heap_pages > pages) {                            /* shrink */
+        uint64_t frames[USER_HEAP_MAX];
+        uint64_t count = 0;
+        uint64_t start = USER_HEAP_START + pages * PAGE_SIZE;
+        uint64_t end = USER_HEAP_START + t->heap_pages * PAGE_SIZE;
+        for (uint64_t page = start; page < end; page += PAGE_SIZE) {
+            uint64_t frame = vmm_unmap_user(t->address_space, page);
+            if (frame) frames[count++] = frame;
+        }
+        /* One flush for all the pages, and only then reuse the frames:
+           until it, a TLB could still reach them. */
+        tlb_user_flush(t, start, end);
+        for (uint64_t i = 0; i < count; i++) pmm_free(frames[i]);
+        t->heap_pages = pages;
+    }
+    return USER_HEAP_START;
+}
+
+void syscall_dispatch(struct interrupt_frame *frame) {
+    int64_t result = -1;            /* -1: unknown call or bad arguments */
+    switch (frame->rax) {
+    case SYS_EXIT:
+        exit_program((int64_t)frame->rdi);
+    case SYS_WRITE:
+        result = sys_write(frame->rdi, frame->rsi);
+        break;
+    case SYS_SLEEP:
+        thread_sleep(frame->rdi);
+        result = 0;
+        break;
+    case SYS_GETPID:
+        result = thread_current()->id;
+        break;
+    case SYS_UPTIME:
+        result = timer_ticks() * 10;
+        break;
+    case SYS_OPEN:
+        result = sys_open(frame->rdi, frame->rsi);
+        break;
+    case SYS_READ:
+        result = sys_read(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_WRITE_FILE:
+        result = sys_write_file(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_CLOSE:
+        result = sys_close(frame->rdi);
+        break;
+    case SYS_ARGS:
+        result = sys_args(frame->rdi, frame->rsi);
+        break;
+    case SYS_GETENV:
+        result = sys_getenv(frame->rdi, frame->rsi, frame->rdx);
+        break;
+    case SYS_BUGGY_PEEK:
+        result = sys_buggy_peek(frame->rdi);
+        break;
+    case SYS_BUGGY_CALL:
+        result = sys_buggy_call(frame->rdi);
+        break;
+    case SYS_MEMORY:
+        result = sys_memory(frame->rdi);
+        break;
+    /* Sockets (step 51). A fourth argument comes in r10, as on Linux. */
+    case SYS_SOCKET:
+        result = sys_socket(frame->rdi);
+        break;
+    case SYS_BIND:
+        result = sys_bind(frame->rdi, frame->rsi);
+        break;
+    case SYS_LISTEN:
+        result = sys_listen(frame->rdi);
+        break;
+    case SYS_ACCEPT:
+        result = sys_accept(frame->rdi, frame->rsi);
+        break;
+    case SYS_CONNECT:
+        result = sys_connect(frame->rdi, frame->rsi);
+        break;
+    case SYS_SENDTO:
+        result = sys_sendto(frame->rdi, frame->rsi, frame->rdx, frame->r10);
+        break;
+    case SYS_RECVFROM:
+        result = sys_recvfrom(frame->rdi, frame->rsi, frame->rdx, frame->r10);
+        break;
+    case SYS_TIMEOUT:
+        result = sys_timeout(frame->rdi, frame->rsi);
+        break;
+    }
+    frame->rax = result;            /* the stub's pops put this in the user's rax */
+}
+```
+
+<ExampleFile path="step-51/src/syscall.c" />
+
+<CodeInfo>
+<What>
+- **`FILE_SOCKET`** is a new kind of open file, with a `socket` pointer.
+- **`free_fd`** finds the lowest free file number; `sys_open` uses it too now.
+- **`sys_read`** hands sockets to `socket_read`; **`sys_write_file`** sends on them with `socket_send`. A socket is open for both, whatever its `mode`.
+- **`free_file`** closes a socket before freeing its open file; `sys_close` and the new **`syscall_close_all`** use it.
+- **`socket_fd`** puts a new socket in the program's file table, and closes it again if the table is full.
+- **`sys_socket`, `sys_bind`, `sys_listen`, `sys_accept`, `sys_connect`, `sys_sendto`, `sys_recvfrom`, `sys_timeout`** check the file number is a socket, copy addresses in or out with `copy_from_user` and `copy_to_user` (step 39), and call `socket.c`.
+- **`sys_accept`** makes sure there is a free file number before it accepts, so that it never takes a connection it cannot hand over.
+- **`socket_read`** receives into a kernel buffer and copies it out, as `sys_read` does for files, with the sender's address if one was asked for.
+- **`syscall_dispatch`** takes a fourth argument from `r10` for `sendto` and `recvfrom`.
+</What>
+<Why>
+**Why `r10` for the fourth argument?** The first three already use `rdi`, `rsi` and `rdx`, as in the C calling convention. Its fourth register is `rcx`, but the `syscall` instruction overwrites `rcx` with the return address, so Linux takes the fourth system call argument from `r10` instead. We use `int 0x80`, which keeps `rcx`, but the same registers keep us ready for `syscall`.
+
+**Why copy, instead of letting the network code use the program's buffer?** Much of the work happens later on other threads (the net thread, TCP's timer thread), which run in other address spaces, where the program's buffer is not mapped at all. And SMAP (step 39) stops the kernel from touching user memory except inside `copy_from_user` and `copy_to_user`. Linux copies too, for ordinary sockets.
+</Why>
+</CodeInfo>
+
+## Closing a program's sockets: src/thread.c
+
+In `src/thread.c`, include `syscall.h` with the other headers:
+
+```c title="src/thread.c"
+#include "syscall.h"
+```
+
+and in the reaper, where the idle thread frees what a dead program left behind, replace the line that freed its files with:
+
+```c title="src/thread.c"
+        syscall_close_all(dead);                /* files and sockets left open (step 51) */
+```
+
+## Telling programs where DNS is: src/dns.h, src/dns.c, src/main.c and src/cmd_net.c
+
+The kernel knows the DNS server from DHCP; a program needs to know it too. On Unix it is in the file `/etc/resolv.conf`, which the DHCP client writes. In `src/dns.h`, add:
+
+```c title="src/dns.h"
+/* Write the DNS server's address to /etc/resolv.conf, where user programs
+   look for it, as on Unix (step 51). False if there is no server or the
+   file could not be written. */
+bool dns_save_config(void);
+```
+
+In `src/dns.c`, include `vfs.h` after `timer.h`:
+
+```c title="src/dns.c"
+#include "vfs.h"
+```
+
+and add at the end:
+
+```c title="src/dns.c"
+bool dns_save_config(void) {
+    if (net.dns == 0) return false;
+    char line[32] = "nameserver ";
+    ip_text(net.dns, line + strlen(line));
+    memcpy(line + strlen(line), "\n", 2);
+    struct vfs_node node;
+    if (!vfs_find("/etc", &node) && !vfs_create("/etc", true, &node)) return false;
+    bool ok = vfs_find("/etc/resolv.conf", &node) ? vfs_truncate(&node)
+                                                  : vfs_create("/etc/resolv.conf", false, &node);
+    return ok && vfs_write(&node, 0, line, strlen(line)) == (int64_t)strlen(line);
+}
+```
+
+DHCP runs before the disks are mounted, so `kmain` writes the file afterwards. In `src/main.c`, include `dns.h` after `dhcp.h`:
+
+```c title="src/main.c"
+#include "dns.h"
+```
+
+remove `#include "httpd.h"` and the line `httpd_init();` (the web server is a user program now), and just before `shell_run`, add:
+
+```c title="src/main.c"
+    /* Tell user programs where the DNS server is (step 51). */
+    if (have_files && dns_save_config()) kprintf("dns: wrote /etc/resolv.conf\n");
+```
+
+In `src/cmd_net.c`, remove `#include "httpd.h"`. In `cmd_ifconfig`, the last line no longer counts web requests:
+
+```c title="src/cmd_net.c"
+    kprintf("      %lu pings answered, %lu UDP echoes\n", icmp_answered(), udp_echoed());
+```
+
+and in `cmd_dhcp`, write the file again after a new lease:
+
+```c title="src/cmd_net.c"
+    if (!e1000e_present() || !dhcp_configure()) shell_error("dhcp: failed\n");
+    else dns_save_config();                       /* user programs read it (step 51) */
+```
+
+Delete `src/httpd.c` and `src/httpd.h`.
+
+## The user side: the Makefile, user/syscall.h and user/net.h
+
+User programs may now include more headers than `syscall.h`. In the `Makefile`, rebuild a program when any of them changes:
+
+```makefile title="Makefile"
+user/build/%.elf: user/%.c user/start.c $(wildcard user/*.h) user/linker.ld
+```
+
+Replace `user/syscall.h` with:
+
+```c title="user/syscall.h"
+/* The system calls, wrapped as C functions for user programs.
+   Each one puts the call number in rax and the arguments in rdi and rsi,
+   runs int 0x80, and returns what the kernel left in rax. */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SYS_EXIT    0
+#define SYS_WRITE   1
+#define SYS_SLEEP   2
+#define SYS_GETPID  3
+#define SYS_UPTIME  4
+#define SYS_OPEN        5
+#define SYS_READ        6
+#define SYS_WRITE_FILE  7
+#define SYS_CLOSE       8
+#define SYS_ARGS        9
+#define SYS_GETENV     10
+#define SYS_BUGGY_PEEK 11              /* demo only (step 39) */
+#define SYS_BUGGY_CALL 12              /* demo only (step 39) */
+#define SYS_MEMORY     13              /* step 44 */
+#define SYS_SOCKET     14              /* sockets: step 51 */
+#define SYS_BIND       15
+#define SYS_LISTEN     16
+#define SYS_ACCEPT     17
+#define SYS_CONNECT    18
+#define SYS_SENDTO     19
+#define SYS_RECVFROM   20
+#define SYS_TIMEOUT    21
+
+/* Every program starts with these three open (step 28). */
+#define STDIN  0                    /* standard input: a pipe, or the keyboard */
+#define STDOUT 1                    /* standard output: the screen, or a pipe  */
+#define STDERR 2                    /* standard error: for error messages      */
+
+#define OPEN_READ   0       /* read an existing file                      */
+#define OPEN_WRITE  1       /* write from the start: make it, or empty it */
+#define OPEN_APPEND 2       /* write at the end: make it if needed        */
+
+static inline int64_t syscall2(uint64_t number, uint64_t arg1, uint64_t arg2) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2)
+                      : "memory");
+    return result;
+}
+
+/* The same, with a third argument in rdx. */
+static inline int64_t syscall3(uint64_t number, uint64_t arg1, uint64_t arg2, uint64_t arg3) {
+    int64_t result;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2), "d"(arg3)
+                      : "memory");
+    return result;
+}
+
+/* With a fourth argument, in r10 (step 51). Linux uses r10 too: its
+   syscall instruction overwrites rcx, where C would put it. */
+static inline int64_t syscall4(uint64_t number, uint64_t arg1, uint64_t arg2, uint64_t arg3,
+                               uint64_t arg4) {
+    int64_t result;
+    register uint64_t r10 __asm__("r10") = arg4;
+    __asm__ volatile ("int $0x80"
+                      : "=a"(result)
+                      : "a"(number), "D"(arg1), "S"(arg2), "d"(arg3), "r"(r10)
+                      : "memory");
+    return result;
+}
+
+static inline __attribute__((noreturn)) void exit(int code) {
+    syscall2(SYS_EXIT, code, 0);
+    for (;;) { }                    /* never reached */
+}
+
+static inline int64_t write(const char *text, uint64_t length) {
+    return syscall2(SYS_WRITE, (uint64_t)text, length);
+}
+
+static inline void sleep(uint64_t milliseconds) {
+    syscall2(SYS_SLEEP, milliseconds, 0);
+}
+
+static inline int getpid(void) {
+    return syscall2(SYS_GETPID, 0, 0);
+}
+
+static inline uint64_t uptime(void) {
+    return syscall2(SYS_UPTIME, 0, 0);
+}
+
+/* Files. Each returns -1 if it fails. */
+static inline int open(const char *path, int mode) {
+    return syscall2(SYS_OPEN, (uint64_t)path, mode);
+}
+
+static inline int64_t read(int file, void *buffer, uint64_t length) {
+    return syscall3(SYS_READ, file, (uint64_t)buffer, length);
+}
+
+static inline int64_t write_file(int file, const void *data, uint64_t length) {
+    return syscall3(SYS_WRITE_FILE, file, (uint64_t)data, length);
+}
+
+static inline int close(int file) {
+    return syscall2(SYS_CLOSE, file, 0);
+}
+
+/* Copy the program's arguments (the text after its name) into `buffer`. */
+static inline int64_t args(char *buffer, uint64_t size) {
+    return syscall2(SYS_ARGS, (uint64_t)buffer, size);
+}
+
+/* Copy the value of exported variable `name` into `buffer`. -1 if there
+   is no such variable. getenv("", ...) gives all of them, one per line. */
+static inline int64_t getenv(const char *name, char *buffer, uint64_t size) {
+    return syscall3(SYS_GETENV, (uint64_t)name, (uint64_t)buffer, size);
+}
+
+/* An error message: to standard error, so it is not lost in a pipe. */
+/* Make the program's heap `pages` pages long; 0 gives it all back.
+   Returns the heap's address, or -1 (step 44). */
+static inline void *memory(uint64_t pages) {
+    return (void *)syscall2(SYS_MEMORY, pages, 0);
+}
+
+/* ---- Sockets (step 51) ----------------------------------------------------
+   A socket is a file number, like an open file: read, write_file and
+   close work on a TCP socket once it is connected. Each call returns -1
+   if it fails. */
+#define SOCKET_TCP 1                /* a byte stream                    */
+#define SOCKET_UDP 2                /* single datagrams                 */
+
+/* An IPv4 address and a port. 10.0.2.2 is 0x0A000202. */
+struct net_address {
+    uint32_t ip;
+    uint16_t port;
+    uint16_t unused;
+};
+
+static inline int socket(int type) {
+    return syscall2(SYS_SOCKET, type, 0);
+}
+
+/* Choose the socket's own port: a server's, or where UDP replies come. */
+static inline int bind(int s, uint16_t port) {
+    return syscall2(SYS_BIND, s, port);
+}
+
+/* TCP: take connections to the bound port from now on. */
+static inline int listen(int s) {
+    return syscall2(SYS_LISTEN, s, 0);
+}
+
+/* TCP: wait for a connection. Returns a new socket for it, and puts who
+   it is from in *from (if from is not NULL). */
+static inline int accept(int s, struct net_address *from) {
+    return syscall2(SYS_ACCEPT, s, (uint64_t)from);
+}
+
+/* TCP: connect to a server, waiting up to 3 seconds. */
+static inline int connect(int s, const struct net_address *to) {
+    return syscall2(SYS_CONNECT, s, (uint64_t)to);
+}
+
+/* UDP: send one datagram to `to`. */
+static inline int64_t sendto(int s, const void *data, uint64_t length,
+                             const struct net_address *to) {
+    return syscall4(SYS_SENDTO, s, (uint64_t)data, length, (uint64_t)to);
+}
+
+/* UDP: wait for one datagram; who sent it goes in *from. */
+static inline int64_t recvfrom(int s, void *buffer, uint64_t size, struct net_address *from) {
+    return syscall4(SYS_RECVFROM, s, (uint64_t)buffer, size, (uint64_t)from);
+}
+
+/* Make reads on the socket give up after `ms` milliseconds (0: never). */
+static inline int timeout(int s, uint64_t ms) {
+    return syscall2(SYS_TIMEOUT, s, ms);
+}
+
+static inline void print_error(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write_file(STDERR, text, length);
+}
+
+/* Two helpers built on write: print a string, and print a number. */
+static inline void print(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    write(text, length);
+}
+
+static inline void print_number(uint64_t value) {
+    char digits[20];
+    int count = 0;
+    do {
+        digits[19 - count++] = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    write(digits + 20 - count, count);
+}
+
+static inline void print_hex(uint64_t value) {
+    char digits[18] = "0x";
+    for (int i = 0; i < 16; i++) {
+        digits[17 - i] = "0123456789abcdef"[value & 0xF];
+        value >>= 4;
+    }
+    write(digits, 18);
+}
+```
+
+Create `user/net.h`, the helpers that a C library would have:
+
+```c title="user/net.h"
+/* Helpers for network programs (step 51): text, addresses and a DNS
+   resolver, all in user mode on top of the socket calls. On Unix, the C
+   library has these (inet_pton, getaddrinfo); the kernel does not. */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "syscall.h"
+
+static inline uint64_t text_length(const char *text) {
+    uint64_t length = 0;
+    while (text[length]) length++;
+    return length;
+}
+
+static inline bool same_text(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static inline bool starts_with(const char *text, const char *start) {
+    while (*start) {
+        if (*text++ != *start++) return false;
+    }
+    return true;
+}
+
+/* Copy `text` to the end of `out`, a buffer of `size` bytes, cutting it
+   short rather than overflowing. */
+static inline void append(char *out, uint64_t size, const char *text) {
+    uint64_t at = text_length(out);
+    while (*text && at + 1 < size) out[at++] = *text++;
+    out[at] = '\0';
+}
+
+/* Write `value` in decimal into `out` (at least 21 bytes). */
+static inline char *number_text(uint64_t value, char *out) {
+    char digits[20];
+    int count = 0;
+    do { digits[count++] = '0' + value % 10; value /= 10; } while (value);
+    for (int i = 0; i < count; i++) out[i] = digits[count - 1 - i];
+    out[count] = '\0';
+    return out;
+}
+
+/* "1234" -> 1234. False if it is not a number. */
+static inline bool parse_number(const char *text, uint64_t *out) {
+    uint64_t value = 0;
+    if (*text == '\0') return false;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9' || value > 0xFFFFFFFFull) return false;
+        value = value * 10 + (uint64_t)(*text - '0');
+    }
+    *out = value;
+    return true;
+}
+
+/* "10.0.2.2" -> 0x0A000202. False if it is not an IPv4 address. */
+static inline bool parse_ip(const char *text, uint32_t *out) {
+    uint32_t result = 0;
+    for (int part = 0; part < 4; part++) {
+        if (*text < '0' || *text > '9') return false;
+        uint32_t value = 0;
+        while (*text >= '0' && *text <= '9') {
+            value = value * 10 + (uint32_t)(*text++ - '0');
+            if (value > 255) return false;
+        }
+        result = (result << 8) | value;
+        if (part < 3 && *text++ != '.') return false;
+    }
+    if (*text != '\0') return false;
+    *out = result;
+    return true;
+}
+
+/* 0x0A000202 -> "10.0.2.2". */
+static inline char *ip_text(uint32_t ip, char out[16]) {
+    out[0] = '\0';
+    for (int part = 3; part >= 0; part--) {
+        char number[21];
+        append(out, 16, number_text((ip >> (8 * part)) & 0xFF, number));
+        if (part) append(out, 16, ".");
+    }
+    return out;
+}
+
+/* Split the program's arguments at spaces into `words`. Returns how many. */
+static inline int split_args(char *text, char **words, int max) {
+    int count = 0;
+    while (*text && count < max) {
+        while (*text == ' ') text++;
+        if (*text == '\0') break;
+        words[count++] = text;
+        while (*text && *text != ' ') text++;
+        if (*text) *text++ = '\0';
+    }
+    return count;
+}
+
+/* ---- A DNS resolver ------------------------------------------------------
+   The same questions as the kernel's dns.c (step 48), asked from user
+   mode over a UDP socket. The server's address comes from
+   /etc/resolv.conf, which the kernel writes after DHCP. */
+
+/* The DNS server named in /etc/resolv.conf ("nameserver 10.0.2.3"). */
+static inline bool dns_server(uint32_t *out) {
+    char text[128];
+    int file = open("/etc/resolv.conf", OPEN_READ);
+    if (file < 0) return false;
+    int64_t n = read(file, text, sizeof(text) - 1);
+    close(file);
+    if (n <= 0) return false;
+    text[n] = '\0';
+    if (!starts_with(text, "nameserver ")) return false;
+    char *ip = text + 11, *end = ip;
+    while (*end && *end != '\n' && *end != ' ') end++;
+    *end = '\0';
+    return parse_ip(ip, out);
+}
+
+/* Turn "github.com" into 6 "github" 3 "com" 0. Returns the length, or 0
+   if the name is not valid. */
+static inline uint64_t dns_put_name(uint8_t *out, const char *name) {
+    uint64_t at = 0;
+    while (*name) {
+        uint64_t label = 0;
+        while (name[label] && name[label] != '.') label++;
+        if (label == 0 || label > 63 || at + label + 2 > 255) return 0;
+        out[at++] = (uint8_t)label;
+        for (uint64_t i = 0; i < label; i++) out[at++] = (uint8_t)name[i];
+        name += label;
+        if (*name == '.') name++;
+    }
+    out[at++] = 0;
+    return at > 1 ? at : 0;
+}
+
+/* Step over a name in an answer; names there may end in a 2-byte
+   pointer to an earlier name. Returns where it ends, or 0. */
+static inline uint64_t dns_skip_name(const uint8_t *m, uint64_t length, uint64_t at) {
+    while (at < length) {
+        if ((m[at] & 0xC0) == 0xC0) return at + 2;       /* pointer: the name ends */
+        if (m[at] == 0) return at + 1;
+        at += 1 + m[at];
+    }
+    return 0;
+}
+
+/* The first IPv4 address in an answer `a` of `n` bytes, into *out.
+   Returns NULL, or what went wrong. */
+static inline const char *dns_read_answer(const uint8_t *a, uint64_t n, uint32_t *out) {
+    if ((a[3] & 0x0F) == 3) return "no such name";
+    if ((a[3] & 0x0F) != 0) return "the server failed";
+    uint64_t at = dns_skip_name(a, n, 12);              /* past our question's name */
+    if (at == 0) return "a broken answer";
+    at += 4;                                            /* and its type and class   */
+    int answers = a[6] << 8 | a[7];
+    for (int i = 0; i < answers; i++) {
+        at = dns_skip_name(a, n, at);
+        if (at == 0 || at + 10 > n) break;
+        int type = a[at] << 8 | a[at + 1];
+        uint64_t data_length = (uint64_t)(a[at + 8] << 8 | a[at + 9]);
+        at += 10;
+        if (type == 1 && data_length == 4 && at + 4 <= n) {
+            *out = (uint32_t)a[at] << 24 | (uint32_t)a[at + 1] << 16 |
+                   (uint32_t)a[at + 2] << 8 | a[at + 3];
+            return 0;
+        }
+        at += data_length;                              /* a CNAME or such: skip it */
+    }
+    return "no IPv4 address";
+}
+
+/* Look `name` up. Returns NULL and the address in *out, or what went
+   wrong. A name that is already an address needs no question. */
+static inline const char *resolve(const char *name, uint32_t *out) {
+    if (parse_ip(name, out)) return 0;
+    uint32_t server;
+    if (!dns_server(&server)) return "no DNS server in /etc/resolv.conf";
+    uint8_t m[512];
+    uint64_t id = (uptime() * 2654435761u) & 0xFFFF;    /* different each time */
+    for (int i = 0; i < 12; i++) m[i] = 0;
+    m[0] = (uint8_t)(id >> 8); m[1] = (uint8_t)id;
+    m[2] = 0x01;                                         /* recursion desired */
+    m[5] = 1;                                            /* one question      */
+    uint64_t name_length = dns_put_name(m + 12, name);
+    if (name_length == 0) return "not a valid name";
+    uint64_t length = 12 + name_length;
+    m[length++] = 0; m[length++] = 1;                    /* type A: IPv4 */
+    m[length++] = 0; m[length++] = 1;                    /* class IN     */
+
+    int s = socket(SOCKET_UDP);
+    if (s < 0) return "no socket";
+    timeout(s, 2000);                                    /* recvfrom waits 2 s at most */
+    struct net_address to = { server, 53, 0 }, from;
+    const char *error = "no answer";
+    bool answered = false;
+    for (int attempt = 0; attempt < 2 && !answered; attempt++) {
+        if (sendto(s, m, length, &to) < 0) break;
+        uint8_t a[512];
+        int64_t n;
+        /* -1 when the 2 seconds are up. Skip anything that is not the
+           server answering our question: anyone can send to our port. */
+        while ((n = recvfrom(s, a, sizeof(a), &from)) >= 0) {
+            if (from.ip != server || from.port != 53 || n < 12 || a[0] != m[0] || a[1] != m[1]) {
+                continue;
+            }
+            answered = true;
+            error = dns_read_answer(a, (uint64_t)n, out);
+            break;
+        }
+    }
+    close(s);
+    return error;
+}
+```
+
+<CodeInfo>
+<What>
+- **`syscall4`** passes a fourth argument in `r10`. C has no constraint letter for `r10`, so it uses a register variable.
+- **`socket` to `timeout`** wrap the new system calls, and **`struct net_address`** matches the kernel's.
+- In `net.h`: **`text_length`, `same_text`, `starts_with`, `append`, `number_text`, `parse_number`** are small string helpers, since user programs have no C library. **`parse_ip`** and **`ip_text`** turn addresses into text and back. **`split_args`** splits the program's arguments at spaces.
+- **`dns_server`** reads `/etc/resolv.conf`. **`resolve`** is the DNS client from step 48, now in user mode over a UDP socket: it builds the question, sends it with `sendto`, waits 2 seconds with `recvfrom`, skips anything that is not the server answering our ID, and asks once more if nothing came. **`dns_read_answer`** walks the answer as `read_answer` did in the kernel.
+</What>
+<Why>
+**Why is the resolver not in the kernel?** It does not need to be. It is just a program sending a question and reading an answer, so it can live in a library and be fixed or replaced without touching the kernel. On Linux it is in the C library (`getaddrinfo`), which reads `/etc/resolv.conf` the same way.
+
+**Why every function `static inline` in a header?** Our user programs are each one `.c` file linked with `start.c`, with no library. A header of `static inline` functions gives each program its own copy of what it uses, and nothing it does not.
+</Why>
+</CodeInfo>
+
+## A web server in user mode: user/httpd.c
+
+Create `user/httpd.c`. It is step 49's server, using system calls instead of kernel functions:
+
+```c title="user/httpd.c"
+/* httpd: the web server from step 49, now a user program (step 51).
+   "start httpd" runs it in the background. It serves the files in /www
+   on TCP port 80, one connection at a time, using only system calls:
+   socket, bind, listen and accept for connections, read and write_file
+   on them, and open and read for the files. */
+#include "syscall.h"
+#include "net.h"
+
+static char buffer[4096];           /* static: the stack is only 16 KiB */
+static uint64_t requests;
+
+static bool ends_with(const char *text, const char *end) {
+    uint64_t a = text_length(text), b = text_length(end);
+    return a >= b && same_text(text + a - b, end);
+}
+
+static const char *content_type(const char *path) {
+    if (ends_with(path, ".html")) return "text/html; charset=utf-8";
+    if (ends_with(path, ".css")) return "text/css";
+    if (ends_with(path, ".txt")) return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+static void send_text(int c, const char *text) {
+    write_file(c, text, text_length(text));
+}
+
+/* The status line and headers. There is no Content-Length: this server
+   cannot ask how big a file is, and with HTTP/1.0 closing the connection
+   marks the end of the body just as well. */
+static void send_head(int c, const char *status, const char *type) {
+    char head[256];
+    head[0] = '\0';
+    append(head, sizeof(head), "HTTP/1.0 ");
+    append(head, sizeof(head), status);
+    append(head, sizeof(head), "\r\nServer: myos httpd (user mode)\r\nContent-Type: ");
+    append(head, sizeof(head), type);
+    append(head, sizeof(head), "\r\nConnection: close\r\n\r\n");
+    send_text(c, head);
+}
+
+static const char *send_error(int c, const char *status, const char *text) {
+    send_head(c, status, "text/plain; charset=utf-8");
+    send_text(c, text);
+    return status;
+}
+
+/* GET /status: made fresh for each request. */
+static const char *send_status(int c) {
+    char page[512], number[21];
+    uint64_t ms = uptime();
+    page[0] = '\0';
+    append(page, sizeof(page), "<!DOCTYPE html>\n<title>myos status</title>\n<h1>myos is up</h1>\n<ul>\n<li>Up for ");
+    append(page, sizeof(page), number_text(ms / 1000, number));
+    append(page, sizeof(page), " seconds</li>\n<li>");
+    append(page, sizeof(page), number_text(requests, number));
+    append(page, sizeof(page), " requests served</li>\n<li>Served by a user program, thread ");
+    append(page, sizeof(page), number_text((uint64_t)getpid(), number));
+    append(page, sizeof(page), "</li>\n</ul>\n");
+    send_head(c, "200 OK", "text/html; charset=utf-8");
+    send_text(c, page);
+    return "200 OK";
+}
+
+/* GET /path: the file /www/path. A path ending in / means its index.html. */
+static const char *send_file(int c, const char *path) {
+    char full[160];
+    if (text_length(path) > 140) return send_error(c, "414 URI Too Long", "That path is too long.\n");
+    full[0] = '\0';
+    append(full, sizeof(full), "/www");
+    append(full, sizeof(full), path);
+    if (ends_with(full, "/")) append(full, sizeof(full), "index.html");
+    int file = open(full, OPEN_READ);
+    if (file < 0) return send_error(c, "404 Not Found", "No such page.\n");
+    send_head(c, "200 OK", content_type(full));
+    int64_t n;
+    while ((n = read(file, buffer, sizeof(buffer))) > 0) {
+        if (write_file(c, buffer, (uint64_t)n) < 0) break;     /* they went away */
+    }
+    close(file);
+    return "200 OK";
+}
+
+/* Read one request from connection `c` and answer it. Returns the status
+   for the log, and puts the path in `path`. */
+static const char *serve(int c, char *path, uint64_t path_size) {
+    /* Read until the blank line that ends the request's headers. */
+    uint64_t length = 0;
+    bool complete = false;
+    path[0] = '\0';
+    while (!complete && length < sizeof(buffer) - 1) {
+        int64_t n = read(c, buffer + length, sizeof(buffer) - 1 - length);
+        if (n <= 0) break;          /* closed, or 5 s of silence (timeout) */
+        length += (uint64_t)n;
+        for (uint64_t i = 0; i + 3 < length; i++) {
+            if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' &&
+                buffer[i + 3] == '\n') {
+                complete = true;
+            }
+        }
+    }
+    if (!complete) return send_error(c, "400 Bad Request", "That was not a request I understand.\n");
+    buffer[length] = '\0';
+    requests++;
+    /* The first line is "METHOD /path HTTP/1.1". */
+    if (!starts_with(buffer, "GET ")) return send_error(c, "501 Not Implemented", "Only GET works here.\n");
+    char *start = buffer + 4, *end = start;
+    while (*end != ' ' && *end != '\r' && *end != '\0') end++;
+    *end = '\0';
+    append(path, path_size, start);
+    /* No ".." in paths: nobody gets out of /www. */
+    for (char *p = start; *p != '\0'; p++) {
+        if (p[0] == '.' && p[1] == '.') return send_error(c, "403 Forbidden", "No.\n");
+    }
+    if (start[0] != '/') return send_error(c, "400 Bad Request", "Paths start with /.\n");
+    if (same_text(start, "/status")) return send_status(c);
+    return send_file(c, start);
+}
+
+int main(void) {
+    int server = socket(SOCKET_TCP);
+    if (server < 0 || bind(server, 80) < 0 || listen(server) < 0) {
+        print_error("httpd: cannot listen on port 80 (is another httpd running?)\n");
+        return 1;
+    }
+    print("httpd: serving /www on port 80\n");
+    for (;;) {
+        struct net_address from;
+        int c = accept(server, &from);
+        if (c < 0) {                /* out of file numbers or memory: wait a bit */
+            sleep(100);
+            continue;
+        }
+        timeout(c, 5000);           /* a client that goes quiet: give up on it */
+        char path[64], ip[16];
+        const char *status = serve(c, path, sizeof(path));
+        close(c);
+        /* One line per request, like a web server's access log. */
+        print("httpd: ");
+        print(ip_text(from.ip, ip));
+        print(" GET ");
+        print(path);
+        print(" ");
+        print(status);
+        print("\n");
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- **`main`** makes a TCP socket, binds port 80 and listens. Then for ever: `accept` a connection, give its reads a 5-second timeout, `serve` it, `close` it, and print a log line with the client's address.
+- **`serve`** reads until the empty line that ends the request, as before, and answers with `send_status`, `send_file` or an error. It returns the status for the log.
+- **`send_file`** opens `/www/...` with `open` and copies it to the connection with `read` and `write_file`, 4 KiB at a time.
+- **`send_status`** builds the `/status` page with `uptime` and `getpid`.
+</What>
+<Why>
+**Why no `Content-Length` any more?** The program has no system call to ask how big a file is. HTTP/1.0 allows that: closing the connection marks the end of the body, and browsers and `curl` handle it.
+
+**What did we gain?** If this server crashes, only the program dies: the kernel goes on, and `start httpd` brings it back. It can be changed and restarted without rebooting. And the kernel no longer needs to know anything about HTTP.
+</Why>
+</CodeInfo>
+
+## A web client and a resolver: user/get.c and user/nslookup.c
+
+Create `user/get.c`, the user-mode twin of `fetch`:
+
+```c title="user/get.c"
+/* get HOST PORT PATH [FILE]: fetch a web page over a TCP socket, from
+   user mode (step 51). Prints the status line and the page, or saves the
+   page in FILE. The kernel's "fetch" command does the same in the kernel. */
+#include "syscall.h"
+#include "net.h"
+
+static char buffer[16384];          /* static: the stack is only 16 KiB */
+
+static void say(const char *a, const char *b, const char *c) {
+    print_error(a);
+    print_error(b);
+    print_error(c);
+}
+
+int main(void) {
+    char text[200];
+    char *words[5];
+    int count = 0;
+    if (args(text, sizeof(text)) > 0) count = split_args(text, words, 5);
+    uint64_t port;
+    if (count < 3 || count > 4 || !parse_number(words[1], &port) || port == 0 ||
+        port > 65535 || words[2][0] != '/') {
+        print_error("usage: get HOST PORT PATH [FILE]\n");
+        return 2;
+    }
+    struct net_address to = { 0, (uint16_t)port, 0 };
+    const char *error = resolve(words[0], &to.ip);
+    if (error != 0) {
+        say("get: ", words[0], ": ");
+        say(error, "\n", "");
+        return 1;
+    }
+    uint64_t start = uptime();
+    int s = socket(SOCKET_TCP);
+    if (s < 0 || connect(s, &to) < 0) {
+        say("get: could not connect to ", words[0], "\n");
+        return 1;
+    }
+    timeout(s, 5000);               /* a server that goes quiet: give up */
+
+    /* The request: HTTP/1.0, so the server closes when the page ends. */
+    char request[256];
+    request[0] = '\0';
+    append(request, sizeof(request), "GET ");
+    append(request, sizeof(request), words[2]);
+    append(request, sizeof(request), " HTTP/1.0\r\nHost: ");
+    append(request, sizeof(request), words[0]);
+    append(request, sizeof(request), "\r\nUser-Agent: myos-get\r\n\r\n");
+    if (write_file(s, request, text_length(request)) < 0) {
+        say("get: could not send the request\n", "", "");
+        close(s);
+        return 1;
+    }
+
+    /* Read the headers into `buffer`, up to the empty line after them. */
+    uint64_t length = 0, body = 0;
+    while (body == 0) {
+        int64_t n = read(s, buffer + length, sizeof(buffer) - 1 - length);
+        if (n <= 0) break;
+        length += (uint64_t)n;
+        for (uint64_t i = 0; i + 3 < length; i++) {
+            if (buffer[i] == '\r' && buffer[i + 1] == '\n' && buffer[i + 2] == '\r' &&
+                buffer[i + 3] == '\n') {
+                body = i + 4;
+                break;
+            }
+        }
+        if (length == sizeof(buffer) - 1) break;
+    }
+    if (body == 0) {
+        say("get: that was not an HTTP answer\n", "", "");
+        close(s);
+        return 1;
+    }
+    char status[128];               /* the first line: "HTTP/1.0 200 OK" */
+    uint64_t line_end = 0;
+    while (buffer[line_end] != '\r' && line_end < sizeof(status) - 1) {
+        status[line_end] = buffer[line_end];
+        line_end++;
+    }
+    status[line_end] = '\0';
+
+    /* Then the page: what came with the headers, and the rest as it
+       arrives, straight to the screen or the file. */
+    int file = STDOUT;
+    if (count == 4) {
+        file = open(words[3], OPEN_WRITE);
+        if (file < 0) {
+            say("get: cannot write ", words[3], "\n");
+            close(s);
+            return 1;
+        }
+    } else {
+        print(status);
+        print("\n");
+    }
+    uint64_t saved = length - body;
+    int64_t n = 0;
+    if (write_file(file, buffer + body, saved) < 0) n = -1;
+    while (n >= 0 && (n = read(s, buffer, sizeof(buffer))) > 0) {
+        if (write_file(file, buffer, (uint64_t)n) < 0) n = -1;
+        saved += (uint64_t)n;
+    }
+    close(s);
+    if (n < 0) {
+        say("get: the page did not arrive in full\n", "", "");
+        if (file != STDOUT) close(file);
+        return 1;
+    }
+    if (file != STDOUT) {
+        close(file);
+        uint64_t ms = uptime() - start;
+        if (ms == 0) ms = 1;
+        char number[21];
+        print(status);
+        print(": saved ");
+        print(number_text(saved, number));
+        print(" bytes to ");
+        print(words[3]);
+        print(" in ");
+        print(number_text(ms, number));
+        print(" ms (");
+        print(number_text(saved * 1000 / 1024 / ms, number));
+        print(" KiB/s)\n");
+    }
+    return 0;
+}
+```
+
+And `user/nslookup.c`, the user-mode twin of `host`:
+
+```c title="user/nslookup.c"
+/* nslookup NAME: look a name up with DNS, from user mode (step 51).
+   The kernel's "host" command does the same inside the kernel. */
+#include "syscall.h"
+#include "net.h"
+
+int main(void) {
+    char text[128];
+    char *words[2];
+    int64_t n = args(text, sizeof(text));
+    if (n <= 0 || split_args(text, words, 2) != 1) {
+        print_error("usage: nslookup NAME\n");
+        return 2;
+    }
+    uint32_t server, ip;
+    if (dns_server(&server)) {
+        char s[16];
+        print("Server: ");
+        print(ip_text(server, s));
+        print(" (from /etc/resolv.conf)\n");
+    }
+    const char *error = resolve(words[0], &ip);
+    if (error != 0) {
+        print_error("nslookup: ");
+        print_error(words[0]);
+        print_error(": ");
+        print_error(error);
+        print_error("\n");
+        return 1;
+    }
+    char a[16];
+    print(words[0]);
+    print(" has address ");
+    print(ip_text(ip, a));
+    print("\n");
+    return 0;
+}
+```
+
+<CodeInfo>
+<What>
+- **`get HOST PORT PATH [FILE]`** resolves HOST, connects, sends a GET, and reads the headers into a buffer until the empty line. Then it writes the body straight to the screen or to FILE as it arrives, so even a large download needs only a 16 KiB buffer, and reports the time with `uptime`.
+- **`nslookup NAME`** prints which server it asks (from `/etc/resolv.conf`) and the answer, or why there is none.
+</What>
+<Why>
+**Why is `buffer` static?** User programs have a 16 KiB stack (`USER_STACK_SIZE`). A 16 KiB array on it would leave no room for anything else.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+Rebuild the disk so that the new programs are on it (`rm root.img; make root.img`), then `make run`. Start your PC's web server as in [step 50](/build/make-tcp-fast-and-complete). The web server no longer starts at boot: start it as a program running in the background, and try the other two:
+
+<Checkpoint>
+```text
+VFS: mounted the FAT32 disk at /fat
+dns: wrote /etc/resolv.conf
+...
+root:/home> start httpd
+Started httpd as thread 4
+httpd: serving /www on port 80
+root:/home> start httpd
+Started httpd as thread 5
+httpd: cannot listen on port 80 (is another httpd running?)
+[kernel] thread 5 exited with code 1
+root:/home> cat /etc/resolv.conf
+nameserver 10.0.2.3
+root:/home> run nslookup github.com
+Server: 10.0.2.3 (from /etc/resolv.conf)
+github.com has address 140.82.114.4
+root:/home> run nslookup nothing.invalid
+Server: 10.0.2.3 (from /etc/resolv.conf)
+nslookup: nothing.invalid: no such name
+root:/home> run get 10.0.2.2 8000 /hello.txt
+HTTP/1.0 200 OK
+Hello from the PC's web server
+root:/home> run get 10.0.2.2 8000 /big.bin /www/big.bin
+HTTP/1.0 200 OK: saved 1048576 bytes to /www/big.bin in 680 ms (1505 KiB/s)
+root:/home> run get 10.0.2.2 8001 /
+get: could not connect to 10.0.2.2
+```
+- The second server could not `listen`: port 80 was taken, so `tcp_listen` said no.
+- `get` is slower than the kernel's `fetch`, which saves the whole file with one write at the end. `get` writes it 16 KiB at a time as it arrives, and every piece crosses into the kernel twice (once to read, once to write) and is copied each time.
+</Checkpoint>
+
+Now use the server from your PC:
+
+```text
+$ curl -i http://localhost:8080/status
+HTTP/1.0 200 OK
+Server: myos httpd (user mode)
+Content-Type: text/html; charset=utf-8
+Connection: close
+
+<!DOCTYPE html>
+<title>myos status</title>
+<h1>myos is up</h1>
+<ul>
+<li>Up for 80 seconds</li>
+<li>2 requests served</li>
+<li>Served by a user program, thread 4</li>
+</ul>
+$ curl -s -o back.bin -w "%{time_total}\n" http://localhost:8080/big.bin
+0.645707
+$ sha256sum back.bin
+d9d2c3ca3b9c21d57b8bec7e8cb87398f103d3947f3207b287fe77f3faafe4a6  back.bin
+```
+
+The server logs each request on the OS's screen. Then look at the connections, stop the server, and look again:
+
+<Checkpoint>
+```text
+httpd: 10.0.2.2 GET / 200 OK
+httpd: 10.0.2.2 GET /status 200 OK
+httpd: 10.0.2.2 GET /big.bin 200 OK
+root:/home> netstat
+tcp  10.0.2.15:80  *:*  LISTEN
+tcp  10.0.2.15:80  10.0.2.2:55104  TIME_WAIT
+     rtt 9.024 ms  rto 200 ms  cwnd 15147  in flight 0
+tcp  10.0.2.15:80  10.0.2.2:55114  TIME_WAIT
+     rtt 5.412 ms  rto 200 ms  cwnd 14883  in flight 0
+tcp  10.0.2.15:80  10.0.2.2:55130  TIME_WAIT
+     rtt 0.213 ms  rto 200 ms  cwnd 16384  in flight 0
+0 timeouts, 0 fast retransmits, 0 segments kept out of order
+root:/home> kill 4
+root:/home> netstat
+tcp  10.0.2.15:80  10.0.2.2:55104  TIME_WAIT
+     rtt 9.024 ms  rto 200 ms  cwnd 15147  in flight 0
+tcp  10.0.2.15:80  10.0.2.2:55114  TIME_WAIT
+     rtt 5.412 ms  rto 200 ms  cwnd 14883  in flight 0
+tcp  10.0.2.15:80  10.0.2.2:55130  TIME_WAIT
+     rtt 0.213 ms  rto 200 ms  cwnd 16384  in flight 0
+0 timeouts, 0 fast retransmits, 0 segments kept out of order
+```
+- The served file is the one `get` saved, and its checksum matches the original: it crossed the network twice, through both directions of our TCP and two user programs.
+- `kill` ended the server while it waited in `accept`. The idle thread closed its listening socket, so LISTEN is gone. The finished connections stay in TIME_WAIT: that belongs to TCP, not to the program.
+</Checkpoint>
+
+Ctrl+C works the same way, also in the middle of opening a connection. 10.0.2.99 does not exist, so `get` waits there for its handshake:
+
+<Checkpoint>
+```text
+root:/home> run httpd
+httpd: serving /www on port 80
+^C
+root:/home> netstat
+no TCP connections
+0 timeouts, 0 fast retransmits, 0 segments kept out of order
+root:/home> run get 10.0.2.99 80 /
+^C
+root:/home> netstat
+no TCP connections
+0 timeouts, 0 fast retransmits, 0 segments kept out of order
+root:/home> start httpd
+Started httpd as thread 6
+httpd: serving /www on port 80
+```
+- No connection was left behind in SYN_SENT: the socket held it from `tcp_open` on, so closing the socket freed it.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Programs fail to link with "undefined symbol: memset" or "memcpy"**: the compiler turns a large initialised array or a structure copy into a call to these, and user programs have no C library. Fill buffers by hand, as `get.c` does with `request[0] = '\0'` and `append`.
+- **`sendto` sends to the wrong place**: the fourth argument must reach `r10`. Check `syscall4` and that `syscall_dispatch` reads `frame->r10`.
+- **`start httpd` works once, then says it cannot listen**: the listening socket was not closed when the program ended. The reaper must call `syscall_close_all`, and `socket_close` must call `tcp_unlisten`.
+- **The kernel crashes some time after a UDP program ends**: the net thread used a freed socket. `udp_unbind` must take `bindings_lock`, and `deliver` must call the handler with the lock held.
+- **`nslookup` says "no DNS server in /etc/resolv.conf"**: the file is written after the disks are mounted; check `dns: wrote /etc/resolv.conf` at boot, and that DHCP found a DNS server (`ifconfig`).
+- **Downloads with `get` stop after 16 KiB**: `read` on a socket may return fewer bytes than asked; keep reading until it returns 0.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Real sockets have many more options (`setsockopt`), non-blocking mode, and `poll`, `select` or `epoll` to wait on thousands of sockets in one thread, which is how busy servers work; ours serves one connection at a time. Linux sleeps on wait queues instead of checking every 10 ms, has an accept backlog, `shutdown` to close one direction, `SO_REUSEADDR` so a restarted server need not wait out TIME_WAIT, and socket buffers that grow as needed. Ports below 1024 need privilege (on Linux, `CAP_NET_BIND_SERVICE`), so not every program can pretend to be the web server. There are sockets for other families too: IPv6, Unix sockets between programs on one machine, and raw sockets with which `ping` sends ICMP from user mode. The C library's resolver also asks for IPv6 addresses, picks a random port and ID from a real random source, and caches answers.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A socket is a file descriptor for a network conversation: a few new calls set it up, then `read`, `write` and `close` work as for files.
+- A server calls `socket`, `bind`, `listen`, then `accept` for each client; a client calls `socket` and `connect`.
+- UDP sockets need a queue, because datagrams arrive before the program asks for them.
+- Code that the net thread calls must not be able to see a freed socket: the handler runs under the lock that `udp_unbind` takes.
+- When a program ends, the kernel closes its sockets for it, without waiting, so a connection must belong to the socket from the moment it is opened.
+- With sockets, network services such as web servers and DNS resolvers move out of the kernel into ordinary programs.
+</Summary>
+
+This is the end of Advanced 4, and of the guide so far. Your kernel drives a network card, answers pings, gets its address by DHCP, looks names up, runs a TCP with congestion control, and lets ordinary programs serve web pages to your browser. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.

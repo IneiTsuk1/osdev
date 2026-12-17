@@ -48,8 +48,15 @@ bool ethernet_send(const uint8_t mac[6], uint16_t type, uint8_t *frame, size_t l
    asking (broadcast) and waiting up to `ms` milliseconds for the answer. */
 bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms);
 
-/* Note that `ip` is at `mac` (from an ARP packet, or step 47's IPv4). */
-void arp_remember(ip_addr ip, const uint8_t mac[6]);
+/* Forget what we know about `ip` (arp -d). */
+void arp_forget(ip_addr ip);
+
+/* Send an IPv4 packet, which starts ETHERNET_HEADER bytes into `frame`,
+   to `hop`, a machine on our network (step 47). On most threads this
+   waits up to a second for ARP. The net thread cannot wait for an answer
+   that only it can receive: it keeps the frame and sends it when the
+   answer comes. */
+bool net_send_ipv4(ip_addr hop, uint8_t *frame, size_t length);
 
 extern const uint8_t broadcast_mac[6];
 

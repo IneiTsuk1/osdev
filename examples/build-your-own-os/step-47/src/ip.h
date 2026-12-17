@@ -38,7 +38,7 @@ uint16_t ip_checksum(const void *data, size_t length, uint32_t start);
 bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length);
 
 /* A received IPv4 packet, from the net thread. */
-void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length);
+void ip_receive(const uint8_t *data, size_t length);
 
 /* Send one echo request (a ping) and wait up to `ms` for the reply.
    Returns the round trip in microseconds, or -1. */

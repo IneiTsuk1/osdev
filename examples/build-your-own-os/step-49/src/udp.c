@@ -69,20 +69,18 @@ bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, 
     return ip_send(to, IP_PROTOCOL_UDP, frame, udp_length);
 }
 
-void udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
-    if (length < UDP_HEADER) return;
+bool udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
+    if (length < UDP_HEADER) return true;
     const struct udp_header *h = (const struct udp_header *)data;
     size_t udp_length = ntohs(h->length);
-    if (udp_length < UDP_HEADER || udp_length > length) return;
+    if (udp_length < UDP_HEADER || udp_length > length) return true;
     if (h->checksum != 0 && ip_checksum(data, udp_length, pseudo_header(from, to, udp_length)) != 0) {
-        return;                                     /* damaged on the way */
+        return true;                                /* damaged on the way: just drop it */
     }
     udp_handler handler = find_handler(ntohs(h->destination_port));
-    /* Nobody listening: a real stack answers with ICMP "port unreachable".
-       We just drop it. */
-    if (handler != NULL) {
-        handler(from, ntohs(h->source_port), data + UDP_HEADER, udp_length - UDP_HEADER);
-    }
+    if (handler == NULL) return false;              /* nobody listening */
+    handler(from, ntohs(h->source_port), data + UDP_HEADER, udp_length - UDP_HEADER);
+    return true;
 }
 
 /* ---- The echo service (RFC 862) ------------------------------------------------ */

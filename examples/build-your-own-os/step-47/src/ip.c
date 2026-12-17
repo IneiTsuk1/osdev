@@ -20,15 +20,6 @@ static uint16_t next_id;
 
 bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length) {
     if (length > IP_PAYLOAD_MAX) return false;
-    /* On our network we can reach `to` directly; anything else goes to
-       the gateway, which passes it on. */
-    bool local = (to & net.netmask) == (net.address & net.netmask);
-    uint8_t mac[6];
-    if (to == 0xFFFFFFFF) {
-        memcpy(mac, broadcast_mac, 6);          /* everyone (DHCP, step 48) */
-    } else if (!arp_resolve(local ? to : net.gateway, mac, 1000)) {
-        return false;
-    }
     struct ipv4_header *h = (struct ipv4_header *)(frame + ETHERNET_HEADER);
     h->version_length = 0x45;
     h->tos = 0;
@@ -41,12 +32,18 @@ bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length) {
     h->source = htonl(net.address);
     h->destination = htonl(to);
     h->checksum = ip_checksum(h, IP_HEADER, 0);
-    return ethernet_send(mac, ETHERTYPE_IPV4, frame, IP_HEADER + length);
+    if (to == 0xFFFFFFFF) {                     /* everyone (DHCP, step 48) */
+        return ethernet_send(broadcast_mac, ETHERTYPE_IPV4, frame, IP_HEADER + length);
+    }
+    /* On our network we can reach `to` directly; anything else goes to
+       the gateway, which passes it on. */
+    bool local = (to & net.netmask) == (net.address & net.netmask);
+    return net_send_ipv4(local ? to : net.gateway, frame, IP_HEADER + length);
 }
 
 static void icmp_receive(ip_addr from, const struct ipv4_header *h, const uint8_t *data, size_t length);
 
-void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length) {
+void ip_receive(const uint8_t *data, size_t length) {
     if (length < IP_HEADER) return;
     const struct ipv4_header *h = (const struct ipv4_header *)data;
     size_t header = (h->version_length & 0x0F) * 4;
@@ -58,9 +55,6 @@ void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length)
     if (ntohs(h->fragment) & 0x3FFF) return;
     ip_addr from = ntohl(h->source), to = ntohl(h->destination);
     if (to != net.address && to != 0xFFFFFFFF) return;   /* not for us */
-    /* A neighbour on our network sent this: remember its MAC, so that the
-       answer needs no ARP. */
-    if ((from & net.netmask) == (net.address & net.netmask)) arp_remember(from, source_mac);
     const uint8_t *payload = data + header;
     size_t payload_length = total - header;
     switch (h->protocol) {

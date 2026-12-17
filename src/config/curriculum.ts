@@ -194,8 +194,8 @@ export const buildParts: BuildPart[] = [
   {
     id: 'network',
     title: 'Talk to the network',
-    summary: 'Drive the e1000e network card with DMA rings, then build a network stack one layer at a time: Ethernet and ARP, IPv4 and ICMP, UDP with DHCP, and a small TCP with a web server.',
-    result: 'The kernel gets its address by DHCP, answers ping, echoes UDP from your PC, and serves web pages that you open in your own browser.',
+    summary: 'Drive the e1000e network card with DMA rings, then build a network stack one layer at a time: Ethernet and ARP, IPv4 and ICMP, UDP with DHCP and DNS, a TCP with congestion control, and sockets for user programs.',
+    result: 'The kernel gets its address by DHCP, answers ping, looks names up, downloads and serves a megabyte in under a second, and a web server running as an ordinary program serves pages to your own browser.',
     advanced: true,
   },
 ]

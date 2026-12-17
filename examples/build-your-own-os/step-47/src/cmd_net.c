@@ -37,13 +37,18 @@ static void cmd_ifconfig(int argc, char **argv) {
     kprintf("      %lu pings answered\n", icmp_answered());
 }
 
-/* arp [IP]: show the ARP table, or find one address's MAC. */
+/* arp [IP]: show the ARP table, or find one address's MAC.
+   arp -d IP: forget it (step 47). */
 static void cmd_arp(int argc, char **argv) {
     if (argc == 1) {
         arp_list();
         return;
     }
     ip_addr ip;
+    if (argc == 3 && strcmp(argv[1], "-d") == 0 && ip_parse(argv[2], &ip)) {
+        arp_forget(ip);
+        return;
+    }
     if (argc != 2 || !ip_parse(argv[1], &ip)) {
         shell_usage(argv[0]);
         return;
@@ -95,7 +100,7 @@ static void cmd_ping(int argc, char **argv) {
 
 const struct command net_commands[] = {
     { "ifconfig", "ifconfig [IP]",   "show the network card, or set our address", NEEDS_NOTHING, cmd_ifconfig },
-    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
+    { "arp",    "arp [-d] [IP]",     "show the ARP table, look up or forget an address", NEEDS_NOTHING, cmd_arp },
     { "ping",   "ping IP [COUNT]",   "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };

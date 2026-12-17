@@ -1,0 +1,1281 @@
+---
+title: "Step 50: Make TCP fast and complete"
+description: "Rewrite step 49's TCP the way real ones work: a sliding window of many segments in flight, congestion control with slow start and fast retransmit, timeouts from measured round trips, segments kept when they arrive out of order, Nagle and delayed ACKs, TIME_WAIT, and connections the kernel opens itself, tested with a fetch command."
+type: guide
+difficulty: advanced
+category: network
+order: 50
+estimatedTime: 100
+architecture: x86-64
+prerequisites:
+  - serve-web-pages-over-tcp
+related:
+  - networking
+sources:
+  - title: RFC 9293 – Transmission Control Protocol
+    url: https://www.rfc-editor.org/rfc/rfc9293
+  - title: RFC 5681 – TCP Congestion Control
+    url: https://www.rfc-editor.org/rfc/rfc5681
+  - title: RFC 6298 – Computing TCP's Retransmission Timer
+    url: https://www.rfc-editor.org/rfc/rfc6298
+  - title: RFC 6928 – Increasing TCP's Initial Window
+    url: https://www.rfc-editor.org/rfc/rfc6928
+  - title: RFC 1122 – Requirements for Internet Hosts (delayed ACK, Nagle)
+    url: https://www.rfc-editor.org/rfc/rfc1122
+  - title: RFC 896 – Congestion Control in IP/TCP Internetworks (Nagle's algorithm)
+    url: https://www.rfc-editor.org/rfc/rfc896
+---
+
+<LearningObjectives title="In this step you will">
+- Keep many segments **in flight** at once, as far as the other side's window allows: a **sliding window**.
+- Add **congestion control**: slow start, congestion avoidance, and **fast retransmit** after three duplicate ACKs.
+- **Measure round trips** and set the resend timeout from them, as RFC 6298 says.
+- Keep segments that arrive **out of order**, and acknowledge them in a way that tells the sender what is missing.
+- Combine small writes (**Nagle**) and acknowledgements (**delayed ACK**), and linger in **TIME_WAIT**.
+- **Open** connections from the kernel, and use that for a `fetch` command that downloads from a web server.
+</LearningObjectives>
+
+## Why step 49's TCP is slow
+
+Step 49's TCP sends a batch, then waits until every byte of it is acknowledged before it sends more. Each batch costs a full round trip of waiting with nothing on the wire. On QEMU's network that made a 1 MiB file take about 9.5 seconds. It also never opens a connection, resends after a fixed 0.2 seconds however slow the network is, and throws away any segment that arrives early. This step fixes all of that. The result serves the same 1 MiB in under a second.
+
+## The sliding window
+
+The receiver says in every segment how many more bytes it can take: its **window**. The sender may have that many bytes **in flight** (sent but not yet acknowledged), and need not wait for anything until it reaches that limit. Each ACK moves the start of the window forward, so the window "slides" along the stream, and new bytes can go out as soon as old ones are acknowledged.
+
+Three numbers describe the sender's side:
+
+| Name | Meaning |
+| --- | --- |
+| `snd_una` | the first byte not yet acknowledged |
+| `snd_nxt` | the next byte to send |
+| `snd_una + window` | the end of what we may send now |
+
+<Diagram caption="With a window, the sender keeps going while ACKs come back." chart={`
+sequenceDiagram
+  participant S as Sender
+  participant R as Receiver
+  S->>R: bytes 1-1460
+  S->>R: bytes 1461-2920
+  S->>R: bytes 2921-4380
+  R->>S: ACK 2921, window 32768
+  S->>R: bytes 4381-5840
+  S->>R: bytes 5841-7300
+  R->>S: ACK 5841, window 32768
+  Note over S,R: there is always data on the way
+`} />
+
+## Congestion control
+
+The receiver's window protects the **receiver**. The network in between has limits too: a router with a full queue drops packets. If every sender kept sending as fast as windows allowed, routers would drop more and more, senders would resend more and more, and almost nothing would get through. That really happened on the Internet in 1986. Since then every TCP also keeps a **congestion window** (`cwnd`), its own guess of how much the network can take, and sends no more than the smaller of the two windows.
+
+- **Slow start.** A new connection starts with a `cwnd` of 10 segments (RFC 6928). Each ACK adds one segment, so `cwnd` doubles every round trip. The name is old: it starts slowly compared with sending the whole window at once.
+- **Congestion avoidance.** Past the **slow-start threshold** (`ssthresh`), `cwnd` grows by only about one segment per round trip.
+- **Fast retransmit.** A receiver that gets a segment after a gap repeats its last ACK. Three such **duplicate ACKs** mean a segment was lost while later ones got through. The sender resends it at once, without waiting for a timeout, and halves its window: the network is busy, but not stuck.
+- **Timeout.** If nothing comes back for a whole timeout, things are bad. The sender drops `cwnd` to one segment and starts again from the first unacknowledged byte.
+
+<Diagram caption="How the congestion window changes." chart={`
+flowchart LR
+  S["Slow start<br/>+1 segment per ACK"] -->|"cwnd reaches ssthresh"| A["Congestion avoidance<br/>+1 segment per round trip"]
+  S -->|"3 duplicate ACKs"| F["Fast retransmit<br/>ssthresh = half, cwnd = ssthresh"]
+  A -->|"3 duplicate ACKs"| F
+  F --> A
+  S -->|"timeout"| T["cwnd = 1 segment<br/>resend from snd_una"]
+  A -->|"timeout"| T
+  T --> S
+`} />
+
+This is the classic scheme from RFC 5681, called Reno. Linux uses CUBIC, which grows the window by a cubic curve in time, and can use BBR, which estimates the bandwidth and round trip instead of reacting to losses. The windows and the reactions to loss are the same idea.
+
+## Timeouts from measured round trips
+
+How long to wait before resending? Too short, and we resend segments that were only slow. Too long, and a loss stalls the connection. The right answer depends on the network: 0.2 ms across QEMU, 100 ms across an ocean. So TCP measures. It notes when a segment leaves and when its ACK arrives, and keeps a smoothed round-trip time (`srtt`) and how much it varies (`rttvar`):
+
+```text
+first sample R:   srtt = R,  rttvar = R / 2
+each next R:      rttvar = 3/4 rttvar + 1/4 |srtt - R|
+                  srtt   = 7/8 srtt   + 1/8 R
+timeout (RTO):    srtt + 4 rttvar, at least 200 ms, at most 60 s
+```
+
+Two rules go with it. **Karn's rule**: never time a segment that was sent twice, since its ACK could be for either copy. And after each timeout, **double** the RTO, so a dead network is not flooded. A timer tick (10 ms) is far too coarse for a round trip of 0.2 ms, so we measure with the CPU's time-stamp counter, as `ping` does.
+
+## Out of order, Nagle and delayed ACKs
+
+**Out of order.** When a segment is lost, the ones after it still arrive. Step 49 threw them away, so the sender had to send them all again. Now they wait in the receive buffer, in their place, and a bitmap remembers which bytes are there. When the missing segment arrives, everything up to the next gap becomes readable at once, and one ACK covers it all. Each early segment is acknowledged straight away with a duplicate ACK, which is what drives the sender's fast retransmit.
+
+**Delayed ACK.** Acknowledging every segment on its own doubles the number of packets. A receiver may wait a little (we wait 40 ms) in case it has data to send anyway, which can carry the ACK. It must still acknowledge at least every second full segment, and anything unusual (a gap, a gap filled) at once.
+
+**Nagle's algorithm.** A program that writes one byte at a time (someone typing) would send a 41-byte packet for each byte. Nagle's rule: while data is in flight, hold back a small segment until the ACK comes or a full segment has collected. Programs that need every byte to go at once can switch it off (`TCP_NODELAY` on Linux).
+
+## Closing, and TIME_WAIT
+
+The side that closes first ends in **TIME_WAIT** after the last ACK, and stays there for twice the time a segment can live in the network (we use 30 seconds; Linux uses 60). Two reasons: if our last ACK was lost, the other side will resend its FIN, and we must still be there to acknowledge it. And a late, delayed segment from this connection must not be mistaken for part of a new connection with the same ports. If all our slots are full, we reuse the TIME_WAIT connection closest to its end. (Linux, when its table of TIME_WAIT connections is full, skips TIME_WAIT for new ones.)
+
+## Opening a connection
+
+Opening is the handshake from the other side: send SYN (state **SYN_SENT**), wait for SYN+ACK, answer with ACK, and the connection is **ESTABLISHED**. If the port is closed, the answer is RST: "connection refused". Our side needs a port too. A client takes a free **ephemeral** port, from 49152 up.
+
+<LearnMore slugs={['networking']} />
+
+## The new TCP: src/tcp.h and src/tcp.c
+
+The changes reach almost every function, so `tcp.c` is written again from the start. Replace `src/tcp.h` with:
+
+```c title="src/tcp.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "ip.h"
+
+/* TCP (steps 49 and 50): reliable byte streams. Step 49 accepted
+   connections and sent one batch at a time; step 50 keeps many segments
+   in flight, controls congestion, measures round trips, keeps segments
+   that arrive early, lingers in TIME_WAIT, and opens connections too. */
+
+struct tcp_header {
+    uint16_t source_port;
+    uint16_t destination_port;
+    uint32_t seq;                   /* the number of our first data byte here */
+    uint32_t ack;                   /* the next byte we expect from them      */
+    uint8_t data_offset;            /* header length in 4-byte words, << 4    */
+    uint8_t flags;
+    uint16_t window;                /* how many more bytes they may send us   */
+    uint16_t checksum;
+    uint16_t urgent;
+} __attribute__((packed));
+
+#define TCP_HEADER sizeof(struct tcp_header)
+#define TCP_FIN 0x01                /* no more data from me     */
+#define TCP_SYN 0x02                /* let's start; my first seq */
+#define TCP_RST 0x04                /* this connection is over  */
+#define TCP_PSH 0x08                /* hand the data on now     */
+#define TCP_ACK 0x10                /* the ack field is valid    */
+
+struct tcp_connection;
+
+/* Accept connections to `port` from now on. */
+bool tcp_listen(uint16_t port);
+
+/* Wait for the next connection to `port`. */
+struct tcp_connection *tcp_accept(uint16_t port);
+
+/* Open a connection to `to`:`port`, waiting up to `ms` for the handshake.
+   NULL if they refused (RST) or did not answer. Step 50. */
+struct tcp_connection *tcp_connect(ip_addr to, uint16_t port, uint64_t ms);
+
+/* Start the timer thread that resends lost segments, sends delayed ACKs
+   and ends TIME_WAIT. Call once, after net_init. Step 50. */
+void tcp_init(void);
+
+/* Wait up to `ms` for data. Returns how many bytes were read, 0 when the
+   other side has closed and everything is read, or -1 on a reset or
+   when the time runs out. */
+int64_t tcp_read(struct tcp_connection *c, void *buffer, size_t size, uint64_t ms);
+
+/* Queue all `length` bytes for sending, waiting while the send buffer is
+   full. False if the connection was reset or they stopped answering. */
+bool tcp_write(struct tcp_connection *c, const void *data, size_t length);
+
+/* Say we are done. The rest of the data and our FIN go out afterwards;
+   `c` must not be used again. Never waits. */
+void tcp_close(struct tcp_connection *c);
+
+/* A segment from ip_receive. */
+void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+
+/* Print every connection, like netstat. */
+void tcp_list(void);
+```
+
+And `src/tcp.c` with:
+
+```c title="src/tcp.c"
+#include "tcp.h"
+#include "e1000e.h"
+#include "lock.h"
+#include "print.h"
+#include "random.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+/* Step 50: a TCP that keeps many segments in flight (a sliding window),
+   slows down when segments are lost (congestion control), measures the
+   round trip to set its timeouts, keeps segments that arrive out of
+   order, delays and combines acknowledgements, lingers in TIME_WAIT, and
+   can open connections as well as accept them. */
+
+/* ---- Connections ---------------------------------------------------------------- */
+
+enum tcp_state {
+    TCP_FREE,                       /* slot not in use                          */
+    TCP_SYN_SENT,                   /* we sent SYN (tcp_connect)                */
+    TCP_SYN_RECEIVED,               /* they sent SYN, we answered SYN+ACK       */
+    TCP_ESTABLISHED,                /* both ways open                           */
+    TCP_CLOSE_WAIT,                 /* they sent FIN; we may still send         */
+    TCP_FIN_WAIT_1,                 /* we sent FIN, not yet acknowledged        */
+    TCP_FIN_WAIT_2,                 /* our FIN acknowledged; waiting for theirs */
+    TCP_CLOSING,                    /* both sent FIN; ours not yet acknowledged */
+    TCP_LAST_ACK,                   /* they closed, then we did; waiting for ack */
+    TCP_TIME_WAIT,                  /* all done; catching late segments         */
+    TCP_CLOSED,                     /* over; waits for tcp_close to free it     */
+};
+
+static const char *state_names[] = {
+    "FREE", "SYN_SENT", "SYN_RECEIVED", "ESTABLISHED", "CLOSE_WAIT", "FIN_WAIT_1",
+    "FIN_WAIT_2", "CLOSING", "LAST_ACK", "TIME_WAIT", "CLOSED",
+};
+
+#define MAX_CONNECTIONS 8
+#define RECEIVE_BUFFER 32768        /* also the most we let them send unread */
+#define SEND_BUFFER 16384           /* written, not yet acknowledged         */
+#define OUR_MSS 1460                /* 1500 - 20 (IPv4) - 20 (TCP)           */
+#define RTO_INITIAL 1000000         /* microseconds: 1 s before the first measurement */
+#define RTO_MIN 200000              /* Linux's minimum, 200 ms               */
+#define RTO_MAX 60000000            /* 60 s                                  */
+#define MAX_RETRIES 8               /* timeouts in a row before giving up    */
+#define DELAYED_ACK 40000           /* acknowledge within 40 ms              */
+#define TIME_WAIT_US 30000000       /* 30 s (twice the time a segment may live) */
+
+struct tcp_connection {
+    enum tcp_state state;
+    bool owned;                     /* a thread holds it (accept or connect)  */
+    bool accepted;                  /* tcp_accept has handed it out          */
+    bool reset;                     /* they sent RST, or stopped answering   */
+    bool peer_closed;               /* their FIN came: no more data          */
+    bool closing;                   /* tcp_close was called: FIN after the data */
+    bool fin_sent;                  /* our FIN is in flight                  */
+    bool send_syn;                  /* send (again) our SYN or SYN+ACK       */
+    bool ack_now;                   /* send an ACK without waiting           */
+    bool fast_retransmit;           /* resend the first unacknowledged segment */
+    bool probe;                     /* their window is 0: send one byte to ask */
+    ip_addr remote;
+    uint16_t remote_port, local_port;
+
+    /* Sending. Bytes before snd_una are acknowledged; snd_una up to snd_nxt
+       are in flight; the rest of the send buffer is not sent yet. snd_max
+       is the furthest we have ever sent. */
+    uint32_t iss, snd_una, snd_nxt, snd_max, fin_seq;
+    uint8_t out[SEND_BUFFER];       /* a ring: byte snd_una is at out_start */
+    size_t out_start, out_count;
+    uint32_t peer_window;           /* how much they will take               */
+    uint16_t peer_mss;              /* the biggest segment they want         */
+    uint32_t cwnd, ssthresh;        /* congestion window, slow-start threshold */
+    int dupacks;                    /* the same ACK again: a segment is missing */
+
+    /* Timers and the round trip, in microseconds. */
+    uint64_t retransmit_at;         /* 0: no timer                           */
+    uint64_t ack_due;               /* 0: no ACK owed                        */
+    uint64_t time_wait_until;
+    uint32_t rto, srtt, rttvar;     /* RFC 6298                              */
+    bool timing;                    /* measuring the bytes that end at rtt_seq */
+    uint32_t rtt_seq;
+    uint64_t rtt_start;
+    int retries;
+
+    /* Receiving: rcv_nxt is the next byte we expect. in_count bytes are
+       ready to read from in_start; bytes after them that arrived early are
+       stored in place and marked in `have`. */
+    uint32_t irs, rcv_nxt;
+    uint8_t in[RECEIVE_BUFFER];
+    uint8_t have[RECEIVE_BUFFER / 8];
+    size_t in_start, in_count;
+};
+
+static struct tcp_connection connections[MAX_CONNECTIONS];
+static uint16_t listening[4];
+static uint16_t next_port = 49152;  /* ports for tcp_connect: 49152 and up */
+static struct lock tcp_lock;        /* guards everything above */
+static uint64_t timeouts, fast_retransmits, out_of_order;
+
+/* Sequence numbers wrap around at 2^32, so compare them by difference. */
+static bool seq_before(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+static bool seq_after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+static uint32_t min32(uint32_t a, uint32_t b) { return a < b ? a : b; }
+static uint32_t max32(uint32_t a, uint32_t b) { return a > b ? a : b; }
+
+/* Microseconds from the time-stamp counter, measured against the timer in
+   tcp_init. A 10 ms timer tick is far too coarse for round trips. */
+static uint64_t tsc_per_us = 1;
+
+static uint64_t rdtsc(void) {
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+static uint64_t now_us(void) {
+    return rdtsc() / tsc_per_us;
+}
+
+static uint16_t window_of(const struct tcp_connection *c) {
+    return (uint16_t)min32((uint32_t)(RECEIVE_BUFFER - c->in_count), 65535);
+}
+
+bool tcp_listen(uint16_t port) {
+    bool ok = false;
+    lock_acquire(&tcp_lock);
+    for (int i = 0; i < 4 && !ok; i++) {
+        if (listening[i] == 0) {
+            listening[i] = port;
+            ok = true;
+        }
+    }
+    lock_release(&tcp_lock);
+    return ok;
+}
+
+static bool is_listening(uint16_t port) {
+    for (int i = 0; i < 4; i++) {
+        if (listening[i] == port) return true;
+    }
+    return false;
+}
+
+/* A free slot. If there is none, the TIME_WAIT connection closest to
+   its end: losing its last seconds is better than refusing a new one. */
+static struct tcp_connection *new_connection(void) {
+    struct tcp_connection *oldest = NULL;
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        struct tcp_connection *c = &connections[i];
+        if (c->state == TCP_FREE) return c;
+        if (c->state == TCP_TIME_WAIT &&
+            (oldest == NULL || c->time_wait_until < oldest->time_wait_until)) {
+            oldest = c;
+        }
+    }
+    return oldest;
+}
+
+/* Set up a slot for a new connection, with a random first sequence number. */
+static void start_connection(struct tcp_connection *c, ip_addr remote, uint16_t remote_port,
+                             uint16_t local_port, enum tcp_state state) {
+    memset(c, 0, sizeof(*c));
+    c->state = state;
+    c->remote = remote;
+    c->remote_port = remote_port;
+    c->local_port = local_port;
+    c->iss = (uint32_t)random_u64();
+    c->snd_una = c->iss;
+    c->snd_nxt = c->snd_max = c->iss + 1;       /* a SYN counts as one byte */
+    c->peer_mss = 536;                          /* until their SYN says otherwise */
+    c->cwnd = 10 * OUR_MSS;                     /* RFC 6928's first window */
+    c->ssthresh = 0xFFFFFFFF;
+    c->rto = RTO_INITIAL;
+    c->send_syn = true;
+    c->retransmit_at = now_us() + c->rto;
+}
+
+/* Their SYN: where their bytes start, and its options. */
+static void take_syn(struct tcp_connection *c, const struct tcp_header *h, const uint8_t *options,
+                     size_t length) {
+    c->irs = ntohl(h->seq);
+    c->rcv_nxt = c->irs + 1;
+    c->peer_window = ntohs(h->window);
+    size_t i = 0;
+    while (i < length && options[i] != 0) {            /* 0: end of options */
+        if (options[i] == 1) { i++; continue; }         /* 1: padding        */
+        if (i + 1 >= length || options[i + 1] < 2 || i + options[i + 1] > length) break;
+        if (options[i] == 2 && options[i + 1] == 4) {   /* 2: MSS            */
+            c->peer_mss = (uint16_t)min32((uint32_t)(options[i + 2] << 8 | options[i + 3]), OUR_MSS);
+        }
+        i += options[i + 1];
+    }
+}
+
+/* When nothing more can happen on a connection that no thread holds, free it. */
+static void maybe_free(struct tcp_connection *c) {
+    if (!c->owned && (c->state == TCP_CLOSED || (c->reset && c->state != TCP_TIME_WAIT))) {
+        c->state = TCP_FREE;
+    }
+}
+
+/* ---- Sending ------------------------------------------------------------------------ */
+
+struct segment {
+    ip_addr to;
+    uint16_t from_port, to_port;
+    uint32_t seq, ack;
+    uint8_t flags;
+    uint16_t window;
+    uint8_t data[OUR_MSS];
+    size_t length;
+};
+
+static bool transmit(const struct segment *s) {
+    uint8_t frame[FRAME_MAX];
+    struct tcp_header *h = (struct tcp_header *)(frame + IP_PAYLOAD_OFFSET);
+    size_t header = TCP_HEADER;
+    if (s->flags & TCP_SYN) {
+        /* Option 2 (MSS), 4 bytes: the biggest segment we take. */
+        uint8_t *option = (uint8_t *)(h + 1);
+        option[0] = 2;
+        option[1] = 4;
+        option[2] = OUR_MSS >> 8;
+        option[3] = OUR_MSS & 0xFF;
+        header += 4;
+    }
+    h->source_port = htons(s->from_port);
+    h->destination_port = htons(s->to_port);
+    h->seq = htonl(s->seq);
+    h->ack = htonl(s->ack);
+    h->data_offset = (uint8_t)((header / 4) << 4);
+    h->flags = s->flags;
+    h->window = htons(s->window);
+    h->checksum = 0;
+    h->urgent = 0;
+    if (s->length > 0) memcpy((uint8_t *)h + header, s->data, s->length);
+    size_t total = header + s->length;
+    uint32_t pseudo = (net.address >> 16) + (net.address & 0xFFFF) + (s->to >> 16) +
+                      (s->to & 0xFFFF) + IP_PROTOCOL_TCP + (uint32_t)total;
+    h->checksum = ip_checksum(h, total, pseudo);
+    return ip_send(s->to, IP_PROTOCOL_TCP, frame, total);
+}
+
+/* Copy `length` bytes of the send buffer, starting at sequence `seq`. */
+static void copy_out(const struct tcp_connection *c, uint32_t seq, uint8_t *to, size_t length) {
+    size_t at = c->out_start + (seq - c->snd_una);
+    for (size_t i = 0; i < length; i++) to[i] = c->out[(at + i) % SEND_BUFFER];
+}
+
+/* With tcp_lock held: work out the next segment `c` should send, if any.
+   The caller sends it after releasing the lock, since ip_send may wait. */
+static bool next_segment(struct tcp_connection *c, struct segment *s) {
+    s->to = c->remote;
+    s->from_port = c->local_port;
+    s->to_port = c->remote_port;
+    s->ack = c->rcv_nxt;
+    s->window = window_of(c);
+    s->length = 0;
+
+    if (c->send_syn) {
+        c->send_syn = false;
+        s->seq = c->iss;
+        s->flags = c->state == TCP_SYN_SENT ? TCP_SYN : TCP_SYN | TCP_ACK;
+        return true;
+    }
+    if (c->state == TCP_SYN_SENT || c->state == TCP_SYN_RECEIVED || c->state == TCP_FREE) {
+        return false;
+    }
+    uint32_t data_end = c->snd_una + (uint32_t)c->out_count;   /* after the last byte written */
+    if (c->fast_retransmit) {
+        /* Three duplicate ACKs: the segment at snd_una was lost. Send it
+           again now, without waiting for the timeout. */
+        c->fast_retransmit = false;
+        c->timing = false;                      /* Karn: never time a resent segment */
+        s->seq = c->snd_una;
+        s->length = min32(data_end - c->snd_una, c->peer_mss);
+        s->flags = TCP_ACK;
+        copy_out(c, s->seq, s->data, s->length);
+        c->ack_due = 0;
+        c->ack_now = false;
+        if (s->length > 0) return true;
+    }
+    /* New data: as much as their window and our congestion window allow. */
+    uint32_t in_flight = c->snd_nxt - c->snd_una;
+    uint32_t limit = min32(c->peer_window, c->cwnd);
+    if (c->probe && c->peer_window == 0 && in_flight == 0) limit = 1;   /* a window probe */
+    uint32_t room = limit > in_flight ? limit - in_flight : 0;
+    uint32_t unsent = seq_before(c->snd_nxt, data_end) ? data_end - c->snd_nxt : 0;
+    uint32_t length = min32(min32(unsent, room), c->peer_mss);
+    /* Nagle: while data is in flight, hold back a small segment until it is
+       acknowledged or a full one has collected. Closing sends everything. */
+    if (length > 0 && length < c->peer_mss && length == unsent && in_flight > 0 && !c->closing) {
+        length = 0;
+    }
+    if (length > 0 && !c->fin_sent) {
+        c->probe = false;
+        s->seq = c->snd_nxt;
+        s->length = length;
+        s->flags = TCP_ACK | (length == unsent ? TCP_PSH : 0);
+        copy_out(c, s->seq, s->data, s->length);
+        c->snd_nxt += length;
+        if (seq_after(c->snd_nxt, c->snd_max)) {
+            /* New bytes, not a resend: time them if nothing else is timed. */
+            if (!c->timing) {
+                c->timing = true;
+                c->rtt_seq = c->snd_nxt;
+                c->rtt_start = now_us();
+            }
+            c->snd_max = c->snd_nxt;
+        }
+        if (c->retransmit_at == 0) c->retransmit_at = now_us() + c->rto;
+        c->ack_due = 0;
+        c->ack_now = false;
+        return true;
+    }
+    /* Our FIN, once every byte written has been sent. */
+    if (c->closing && !c->fin_sent && c->snd_nxt == data_end) {
+        c->fin_sent = true;
+        c->fin_seq = c->snd_nxt;
+        s->seq = c->snd_nxt;
+        s->flags = TCP_FIN | TCP_ACK;
+        c->snd_nxt++;                           /* a FIN counts as one byte too */
+        if (seq_after(c->snd_nxt, c->snd_max)) c->snd_max = c->snd_nxt;
+        if (c->retransmit_at == 0) c->retransmit_at = now_us() + c->rto;
+        c->ack_due = 0;
+        c->ack_now = false;
+        return true;
+    }
+    /* Nothing to send, but an acknowledgement is owed. */
+    if (c->ack_now || (c->ack_due != 0 && now_us() >= c->ack_due)) {
+        c->ack_now = false;
+        c->ack_due = 0;
+        s->seq = c->snd_nxt;
+        s->flags = TCP_ACK;
+        return true;
+    }
+    return false;
+}
+
+/* Send whatever `c` has ready, one segment at a time. Call without the lock. */
+static void output(struct tcp_connection *c) {
+    for (;;) {
+        struct segment s;
+        lock_acquire(&tcp_lock);
+        bool go = next_segment(c, &s);
+        lock_release(&tcp_lock);
+        if (!go) return;
+        transmit(&s);
+    }
+}
+
+/* ---- Receiving (on the net thread) ------------------------------------------------- */
+
+static struct tcp_connection *find(ip_addr remote, uint16_t remote_port, uint16_t local_port) {
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        struct tcp_connection *c = &connections[i];
+        if (c->state != TCP_FREE && c->remote == remote && c->remote_port == remote_port &&
+            c->local_port == local_port) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* A new round-trip measurement, in microseconds (RFC 6298). */
+static void rtt_sample(struct tcp_connection *c, uint32_t rtt) {
+    if (c->srtt == 0) {
+        c->srtt = rtt;
+        c->rttvar = rtt / 2;
+    } else {
+        uint32_t difference = c->srtt > rtt ? c->srtt - rtt : rtt - c->srtt;
+        c->rttvar = (3 * c->rttvar + difference) / 4;       /* 3/4 old + 1/4 new */
+        c->srtt = (7 * c->srtt + rtt) / 8;                  /* 7/8 old + 1/8 new */
+    }
+    c->rto = min32(max32(c->srtt + 4 * c->rttvar, RTO_MIN), RTO_MAX);
+}
+
+/* They acknowledged everything before `ack`. */
+static void acknowledged(struct tcp_connection *c, uint32_t ack) {
+    uint32_t acked = ack - c->snd_una;
+    uint32_t data = min32(acked, (uint32_t)c->out_count);   /* the rest is our FIN */
+    c->out_start = (c->out_start + data) % SEND_BUFFER;
+    c->out_count -= data;
+    c->snd_una = ack;
+    if (seq_before(c->snd_nxt, ack)) c->snd_nxt = ack;
+    if (c->timing && !seq_before(ack, c->rtt_seq)) {
+        c->timing = false;
+        rtt_sample(c, (uint32_t)(now_us() - c->rtt_start));
+    }
+    /* Slow start: one more segment per ACK, doubling each round trip. Past
+       ssthresh, congestion avoidance: about one more per round trip. */
+    if (c->cwnd < c->ssthresh) c->cwnd += min32(acked, c->peer_mss);
+    else c->cwnd += max32(c->peer_mss * c->peer_mss / c->cwnd, 1);
+    /* No more can ever be in flight than the send buffer holds, so a
+       bigger window would mean nothing (and would grow without end). */
+    if (c->cwnd > SEND_BUFFER) c->cwnd = SEND_BUFFER;
+    c->dupacks = 0;
+    c->retries = 0;
+    c->retransmit_at = c->snd_una == c->snd_nxt ? 0 : now_us() + c->rto;
+}
+
+/* Keep `length` bytes that start at sequence `seq`, if they fit in our
+   window. Bytes in order become readable; early ones wait in place. */
+static void store(struct tcp_connection *c, uint32_t seq, const uint8_t *data, size_t length) {
+    if (seq_before(seq, c->rcv_nxt)) {                  /* some we already have */
+        uint32_t skip = c->rcv_nxt - seq;
+        if (skip >= length) return;
+        seq += skip;
+        data += skip;
+        length -= skip;
+    }
+    uint32_t offset = seq - c->rcv_nxt;                 /* how far past the next byte */
+    size_t room = RECEIVE_BUFFER - c->in_count;
+    if (offset >= room) return;
+    if (length > room - offset) length = room - offset;
+    if (offset > 0) out_of_order++;
+    for (size_t i = 0; i < length; i++) {
+        size_t at = (c->in_start + c->in_count + offset + i) % RECEIVE_BUFFER;
+        c->in[at] = data[i];
+        c->have[at / 8] |= (uint8_t)(1 << (at % 8));
+    }
+    /* Move every byte that is now in order to the readable part. */
+    for (;;) {
+        size_t at = (c->in_start + c->in_count) % RECEIVE_BUFFER;
+        if (c->in_count == RECEIVE_BUFFER || !(c->have[at / 8] & (1 << (at % 8)))) break;
+        c->have[at / 8] &= (uint8_t)~(1 << (at % 8));
+        c->in_count++;
+        c->rcv_nxt++;
+    }
+}
+
+void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
+    if (length < TCP_HEADER) return;
+    const struct tcp_header *h = (const struct tcp_header *)data;
+    size_t header = (size_t)(h->data_offset >> 4) * 4;
+    if (header < TCP_HEADER || header > length) return;
+    uint32_t pseudo = (from >> 16) + (from & 0xFFFF) + (to >> 16) + (to & 0xFFFF) +
+                      IP_PROTOCOL_TCP + (uint32_t)length;
+    if (ip_checksum(data, length, pseudo) != 0) return;     /* damaged */
+
+    uint16_t remote_port = ntohs(h->source_port), local_port = ntohs(h->destination_port);
+    uint32_t seq = ntohl(h->seq), ack = ntohl(h->ack);
+    uint8_t flags = h->flags;
+    const uint8_t *payload = data + header;
+    size_t payload_length = length - header;
+
+    lock_acquire(&tcp_lock);
+    struct tcp_connection *c = find(from, remote_port, local_port);
+
+    if (c == NULL) {
+        struct segment s = { .to = from, .from_port = local_port, .to_port = remote_port };
+        bool send_reset = false;
+        if ((flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN && is_listening(local_port) &&
+            (c = new_connection()) != NULL) {
+            /* Someone wants to connect: remember them, answer SYN+ACK. */
+            start_connection(c, from, remote_port, local_port, TCP_SYN_RECEIVED);
+            take_syn(c, h, data + TCP_HEADER, header - TCP_HEADER);
+        } else if (!(flags & TCP_RST)) {
+            /* Nobody here: say so with RST, as the standard asks. */
+            if (flags & TCP_ACK) {
+                s.seq = ack;
+                s.flags = TCP_RST;
+            } else {
+                s.ack = seq + (uint32_t)payload_length + ((flags & TCP_SYN) ? 1 : 0) +
+                        ((flags & TCP_FIN) ? 1 : 0);
+                s.flags = TCP_RST | TCP_ACK;
+            }
+            send_reset = true;
+        }
+        lock_release(&tcp_lock);
+        if (send_reset) transmit(&s);
+        else if (c != NULL) output(c);
+        return;
+    }
+
+    if (c->state == TCP_SYN_SENT) {
+        /* Waiting for SYN+ACK to our SYN. */
+        bool our_ack = (flags & TCP_ACK) && ack == c->iss + 1;
+        if ((flags & TCP_RST) && our_ack) {
+            c->reset = true;                    /* "connection refused" */
+            c->state = TCP_CLOSED;
+        } else if ((flags & TCP_SYN) && our_ack) {
+            take_syn(c, h, data + TCP_HEADER, header - TCP_HEADER);
+            c->snd_una = c->iss + 1;
+            c->retransmit_at = 0;
+            c->state = TCP_ESTABLISHED;
+            c->ack_now = true;                  /* the third part of the handshake */
+        }
+        lock_release(&tcp_lock);
+        output(c);
+        return;
+    }
+
+    if (flags & TCP_RST) {
+        /* Only believe an RST that fits where we are in their stream. */
+        if (seq == c->rcv_nxt) {
+            c->reset = true;
+            c->state = TCP_CLOSED;
+            maybe_free(c);
+        }
+        lock_release(&tcp_lock);
+        return;
+    }
+
+    if (flags & TCP_SYN) {
+        /* Their SYN again: our SYN+ACK was lost. Send it again. */
+        if (c->state == TCP_SYN_RECEIVED && seq == c->irs) c->send_syn = true;
+        lock_release(&tcp_lock);
+        output(c);
+        return;
+    }
+
+    if (flags & TCP_ACK) {
+        if (c->state == TCP_SYN_RECEIVED) {
+            if (ack != c->iss + 1) {
+                lock_release(&tcp_lock);
+                return;
+            }
+            c->snd_una = c->iss + 1;
+            c->retransmit_at = 0;
+            c->state = TCP_ESTABLISHED;         /* the handshake is done */
+        }
+        uint32_t old_window = c->peer_window;
+        c->peer_window = ntohs(h->window);
+        if (seq_after(ack, c->snd_una) && !seq_after(ack, c->snd_max)) {
+            acknowledged(c, ack);
+        } else if (ack == c->snd_una && payload_length == 0 && !(flags & TCP_FIN) &&
+                   c->snd_nxt != c->snd_una && c->peer_window == old_window) {
+            /* A duplicate ACK: they got something after a gap. The third
+               one means a segment is lost: resend it now, and halve. */
+            if (++c->dupacks == 3) {
+                uint32_t in_flight = c->snd_nxt - c->snd_una;
+                c->ssthresh = max32(in_flight / 2, 2 * c->peer_mss);
+                c->cwnd = c->ssthresh;
+                c->fast_retransmit = true;
+                fast_retransmits++;
+            }
+        }
+        bool fin_acked = c->fin_sent && !seq_before(c->snd_una, c->fin_seq + 1);
+        if (fin_acked) {
+            if (c->state == TCP_FIN_WAIT_1) {
+                c->state = TCP_FIN_WAIT_2;
+                /* Don't wait for ever for their FIN (Linux: 60 s). */
+                c->time_wait_until = now_us() + 2 * TIME_WAIT_US;
+            } else if (c->state == TCP_CLOSING) {
+                c->state = TCP_TIME_WAIT;
+                c->time_wait_until = now_us() + TIME_WAIT_US;
+            } else if (c->state == TCP_LAST_ACK) {
+                c->state = TCP_CLOSED;
+            }
+        }
+    }
+
+    bool can_receive = c->state == TCP_ESTABLISHED || c->state == TCP_FIN_WAIT_1 ||
+                       c->state == TCP_FIN_WAIT_2;
+    if (payload_length > 0 && can_receive) {
+        uint32_t before = c->rcv_nxt;
+        store(c, seq, payload, payload_length);
+        /* Acknowledge at once if this segment was not the next one in
+           order (so they learn where we are), if it filled a gap, or if
+           an ACK was already owed: every second segment. Otherwise wait up
+           to 40 ms, in case our answer can carry the ACK. */
+        if (seq != before || c->rcv_nxt != seq + (uint32_t)payload_length || c->ack_due != 0) {
+            c->ack_now = true;
+        } else {
+            c->ack_due = now_us() + DELAYED_ACK;
+        }
+    } else if (payload_length > 0) {
+        c->ack_now = true;
+    }
+
+    /* Their FIN, if it comes right after the data we have. */
+    if ((flags & TCP_FIN) && seq + (uint32_t)payload_length == c->rcv_nxt - (c->peer_closed ? 1 : 0) &&
+        c->state != TCP_SYN_RECEIVED) {
+        if (!c->peer_closed) {
+            c->rcv_nxt++;                           /* a FIN counts as one byte too */
+            c->peer_closed = true;
+            if (c->state == TCP_ESTABLISHED) c->state = TCP_CLOSE_WAIT;
+            else if (c->state == TCP_FIN_WAIT_1) c->state = TCP_CLOSING;
+            else if (c->state == TCP_FIN_WAIT_2) c->state = TCP_TIME_WAIT;
+        }
+        if (c->state == TCP_TIME_WAIT) c->time_wait_until = now_us() + TIME_WAIT_US;
+        c->ack_now = true;                          /* also when it is a repeat */
+    }
+    maybe_free(c);
+    bool more = c->state != TCP_FREE;
+    lock_release(&tcp_lock);
+    if (more) output(c);
+}
+
+/* ---- Timers: one thread looks at every connection every 10 ms ----------------------- */
+
+static void timeout(struct tcp_connection *c) {
+    if (++c->retries > MAX_RETRIES) {
+        c->reset = true;                    /* they stopped answering */
+        c->state = TCP_CLOSED;
+        c->retransmit_at = 0;
+        maybe_free(c);
+        return;
+    }
+    c->rto = min32(c->rto * 2, RTO_MAX);    /* wait twice as long next time */
+    c->retransmit_at = now_us() + c->rto;
+    c->timing = false;
+    if (c->state == TCP_SYN_SENT || c->state == TCP_SYN_RECEIVED) {
+        c->send_syn = true;
+        return;
+    }
+    if (c->peer_window == 0 && c->snd_nxt == c->snd_una) {
+        c->probe = true;                    /* not a loss: ask if they have room yet */
+        return;
+    }
+    if (c->snd_nxt == c->snd_una) {         /* nothing in flight after all */
+        c->retransmit_at = 0;
+        return;
+    }
+    /* Something was lost: start again from the first unacknowledged byte,
+       one segment at a time (RFC 5681). */
+    timeouts++;
+    c->ssthresh = max32((c->snd_nxt - c->snd_una) / 2, 2 * c->peer_mss);
+    c->cwnd = c->peer_mss;
+    c->snd_nxt = c->snd_una;
+    if (c->fin_sent && seq_before(c->snd_una, c->fin_seq + 1)) c->fin_sent = false;
+    c->dupacks = 0;
+}
+
+static void tcp_timer_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        thread_sleep(10);
+        bool busy[MAX_CONNECTIONS];
+        uint64_t now = now_us();
+        lock_acquire(&tcp_lock);
+        for (int i = 0; i < MAX_CONNECTIONS; i++) {
+            struct tcp_connection *c = &connections[i];
+            busy[i] = false;
+            if (c->state == TCP_FREE) continue;
+            if (c->state == TCP_TIME_WAIT || (c->state == TCP_FIN_WAIT_2 && !c->owned)) {
+                if (now >= c->time_wait_until) c->state = TCP_FREE;
+                continue;
+            }
+            if (c->retransmit_at != 0 && now >= c->retransmit_at) timeout(c);
+            /* Data waiting while their window is 0: ask now and then. */
+            if (c->state != TCP_FREE && c->peer_window == 0 && c->out_count > 0 &&
+                c->retransmit_at == 0) {
+                c->retransmit_at = now + c->rto;
+            }
+            busy[i] = c->state != TCP_FREE;
+        }
+        lock_release(&tcp_lock);
+        for (int i = 0; i < MAX_CONNECTIONS; i++) {
+            if (busy[i]) output(&connections[i]);
+        }
+    }
+}
+
+void tcp_init(void) {
+    uint64_t start = rdtsc();
+    thread_sleep(100);
+    tsc_per_us = (rdtsc() - start) / 100000;
+    if (tsc_per_us == 0) tsc_per_us = 1;
+    thread_create("tcp", tcp_timer_main, NULL);
+}
+
+/* ---- The calls a program makes (on its own thread) ----------------------------------- */
+
+struct tcp_connection *tcp_accept(uint16_t port) {
+    for (;;) {
+        lock_acquire(&tcp_lock);
+        for (int i = 0; i < MAX_CONNECTIONS; i++) {
+            struct tcp_connection *c = &connections[i];
+            if (c->local_port == port && !c->accepted && !c->owned &&
+                (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)) {
+                c->accepted = true;
+                c->owned = true;
+                lock_release(&tcp_lock);
+                return c;
+            }
+        }
+        lock_release(&tcp_lock);
+        /* A real kernel puts the thread on a wait queue that the net
+           thread wakes. Like arp_resolve, we look again every 10 ms. */
+        thread_sleep(10);
+    }
+}
+
+struct tcp_connection *tcp_connect(ip_addr to, uint16_t port, uint64_t ms) {
+    lock_acquire(&tcp_lock);
+    struct tcp_connection *c = new_connection();
+    if (c != NULL) {
+        uint16_t local_port;
+        do {                                    /* a port no connection to `to` uses */
+            local_port = next_port;
+            next_port = next_port == 65535 ? 49152 : next_port + 1;
+        } while (find(to, port, local_port) != NULL);
+        start_connection(c, to, port, local_port, TCP_SYN_SENT);
+        c->owned = true;
+    }
+    lock_release(&tcp_lock);
+    if (c == NULL) return NULL;
+    output(c);                                  /* the SYN */
+    uint64_t give_up = timer_ticks() + ms / 10;
+    for (;;) {
+        lock_acquire(&tcp_lock);
+        bool open = c->state == TCP_ESTABLISHED;
+        bool failed = !open && (c->reset || c->state == TCP_CLOSED || timer_ticks() >= give_up);
+        if (failed) c->state = TCP_FREE;
+        lock_release(&tcp_lock);
+        if (open) return c;
+        if (failed) return NULL;
+        thread_sleep(10);
+    }
+}
+
+int64_t tcp_read(struct tcp_connection *c, void *buffer, size_t size, uint64_t ms) {
+    uint64_t give_up = timer_ticks() + ms / 10;
+    for (;;) {
+        lock_acquire(&tcp_lock);
+        if (c->in_count > 0) {
+            bool was_small = window_of(c) < c->peer_mss;
+            size_t n = c->in_count < size ? c->in_count : size;
+            for (size_t i = 0; i < n; i++) {
+                ((uint8_t *)buffer)[i] = c->in[(c->in_start + i) % RECEIVE_BUFFER];
+            }
+            c->in_start = (c->in_start + n) % RECEIVE_BUFFER;
+            c->in_count -= n;
+            /* If our window had shrunk below a segment, tell them it opened. */
+            if (was_small && window_of(c) >= c->peer_mss) c->ack_now = true;
+            lock_release(&tcp_lock);
+            output(c);
+            return (int64_t)n;
+        }
+        bool over = c->reset || c->peer_closed || c->state == TCP_CLOSED;
+        bool reset = c->reset;
+        lock_release(&tcp_lock);
+        if (over) return reset ? -1 : 0;
+        if (timer_ticks() >= give_up) return -1;
+        thread_sleep(10);
+    }
+}
+
+bool tcp_write(struct tcp_connection *c, const void *data, size_t length) {
+    const uint8_t *bytes = data;
+    while (length > 0) {
+        lock_acquire(&tcp_lock);
+        bool open = !c->reset && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT);
+        size_t n = 0;
+        if (open) {
+            /* Copy what fits into the send buffer; output sends it as
+               their window and the congestion window allow. */
+            n = SEND_BUFFER - c->out_count;
+            if (n > length) n = length;
+            for (size_t i = 0; i < n; i++) {
+                c->out[(c->out_start + c->out_count + i) % SEND_BUFFER] = bytes[i];
+            }
+            c->out_count += n;
+        }
+        lock_release(&tcp_lock);
+        if (!open) return false;
+        output(c);
+        bytes += n;
+        length -= n;
+        if (length > 0 && n == 0) thread_sleep(10);     /* full: wait for ACKs */
+    }
+    return true;
+}
+
+void tcp_close(struct tcp_connection *c) {
+    /* Like close() on Unix, this does not wait: the data still in the send
+       buffer and our FIN go out from the timer thread, within 10 ms, resent
+       if needed, and the slot is freed after TIME_WAIT or the last ACK. It
+       does not send anything itself, because sending can wait for ARP, and
+       tcp_close must never wait. */
+    lock_acquire(&tcp_lock);
+    c->owned = false;
+    c->closing = true;
+    if (c->state == TCP_ESTABLISHED) c->state = TCP_FIN_WAIT_1;
+    else if (c->state == TCP_CLOSE_WAIT) c->state = TCP_LAST_ACK;
+    else if (c->state == TCP_SYN_RECEIVED || c->state == TCP_SYN_SENT) c->state = TCP_CLOSED;
+    maybe_free(c);
+    lock_release(&tcp_lock);
+}
+
+void tcp_list(void) {
+    char a[16], b[16];
+    bool any = false;
+    /* Copy what we print, so we don't print with the lock held. */
+    struct {
+        enum tcp_state state;
+        ip_addr remote;
+        uint16_t local_port, remote_port;
+        uint32_t srtt, rto, cwnd, in_flight;
+    } copy[MAX_CONNECTIONS];
+    lock_acquire(&tcp_lock);
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        struct tcp_connection *c = &connections[i];
+        copy[i].state = c->state;
+        copy[i].remote = c->remote;
+        copy[i].local_port = c->local_port;
+        copy[i].remote_port = c->remote_port;
+        copy[i].srtt = c->srtt;
+        copy[i].rto = c->rto;
+        copy[i].cwnd = c->cwnd;
+        copy[i].in_flight = c->snd_nxt - c->snd_una;
+    }
+    uint16_t ports[4];
+    memcpy(ports, listening, sizeof(ports));
+    uint64_t lost = timeouts, fast = fast_retransmits, early = out_of_order;
+    lock_release(&tcp_lock);
+    for (int i = 0; i < 4; i++) {
+        if (ports[i] != 0) {
+            kprintf("tcp  %s:%u  *:*  LISTEN\n", ip_text(net.address, a), ports[i]);
+            any = true;
+        }
+    }
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        if (copy[i].state == TCP_FREE) continue;
+        kprintf("tcp  %s:%u  %s:%u  %s\n", ip_text(net.address, a), copy[i].local_port,
+                ip_text(copy[i].remote, b), copy[i].remote_port, state_names[copy[i].state]);
+        kprintf("     rtt %u.%03u ms  rto %u ms  cwnd %u  in flight %u\n", copy[i].srtt / 1000,
+                copy[i].srtt % 1000, copy[i].rto / 1000, copy[i].cwnd, copy[i].in_flight);
+        any = true;
+    }
+    if (!any) kprintf("no TCP connections\n");
+    kprintf("%lu timeouts, %lu fast retransmits, %lu segments kept out of order\n", lost, fast,
+            early);
+}
+```
+
+<ExampleFile path="step-50/src/tcp.c" />
+
+<CodeInfo>
+<What>
+- **`struct tcp_connection`** now has a send ring `out` (bytes from `snd_una` on) and a receive ring `in` with a bitmap `have` for bytes that arrived early. `snd_max` is the furthest byte ever sent, so that a resend can be told from new data. `owned` says a thread holds the connection (from `tcp_accept` or `tcp_connect`); only connections nobody holds are freed.
+- **`now_us`** turns the time-stamp counter into microseconds, with the rate measured in `tcp_init`.
+- **`start_connection`** sets up a slot: a random first sequence number, an MSS of 536 until their SYN says more, `cwnd` of 10 segments, `ssthresh` as large as possible, and an RTO of 1 second.
+- **`take_syn`** reads their first sequence number, window and MSS option.
+- **`next_segment`** decides what to send next, with the lock held, and fills in a `struct segment`. In order: our SYN or SYN+ACK; a fast retransmit; new data, as much as the smaller window allows, held back by Nagle if it is small; our FIN once all data has been sent; or a bare ACK if one is owed. It starts timing new data if nothing is being timed, and starts the resend timer.
+- **`output`** calls `next_segment` and `transmit` until there is nothing left to send. It sends with the lock released.
+- **`rtt_sample`** applies RFC 6298's formulas; **`acknowledged`** frees acknowledged bytes, takes a round-trip sample, grows `cwnd` (slow start or congestion avoidance) and restarts the resend timer.
+- **`store`** puts received bytes in their place in the ring, marks them in `have`, then moves every byte that is now in order to the readable part.
+- **`tcp_receive`** handles a new SYN on a listening port, the answer to our own SYN (`SYN_SENT`), RSTs, ACKs (counting duplicates, and on the third, halving and asking for a fast retransmit), data (acknowledged now or within 40 ms), and FINs, then sends what is due.
+- **`timeout`** gives up after 8 timeouts in a row, doubles the RTO, resends a SYN, probes a zero window, or, for real loss, drops `cwnd` to one segment and goes back to `snd_una`.
+- **`tcp_timer_main`** is a kernel thread that looks at every connection every 10 ms: it ends TIME_WAIT, fires resend timers, and sends delayed ACKs and anything else ready.
+- **`tcp_connect`** takes a free slot and an ephemeral port, sends SYN and waits for the handshake. **`tcp_read`**, **`tcp_write`** and **`tcp_close`** work on the rings; `tcp_close` does not wait, like `close` on Unix.
+- **`tcp_list`** prints each connection's round trip, RTO, `cwnd` and bytes in flight, and the totals of timeouts, fast retransmits and early segments.
+</What>
+<Why>
+**Why work out a segment under the lock, but send it after?** `ip_send` may wait up to a second for ARP. Holding a spinlock that long would stop every other CPU that touches TCP, and the net thread could never take the lock to deliver the ARP answer.
+
+**Why never send in `tcp_close`?** Sending can wait for ARP, and `tcp_close` must never wait (step 51 calls it from the idle thread, which may not sleep). The timer thread sends the FIN within 10 ms.
+
+**Why is `cwnd` capped at the send buffer?** No more than 16 KiB can ever be in flight, because that is all the send buffer holds. Without a cap, a long transfer with no losses would grow `cwnd` without end, and a later loss would halve a meaningless number.
+
+**Why is the receive buffer 32 KiB?** Our window can be no larger than the free space in it. With 8 KiB, a single lost segment filled the window with early segments, the sender stopped, and waited for its timeout. With 32 KiB there is room for the gap to be filled by a fast retransmit.
+
+**Why a thread for timers?** Timers need to fire even when no segments arrive, which is exactly when something has gone wrong. A thread that wakes every 10 ms is simple, and costs almost nothing when it has nothing to do.
+</Why>
+</CodeInfo>
+
+## Starting the timers: src/main.c
+
+In `src/main.c`, include the header after `httpd.h`:
+
+```c title="src/main.c"
+#include "tcp.h"
+```
+
+and start TCP's timer thread before the web server:
+
+```c title="src/main.c"
+        tcp_init();                         /* TCP's timers (step 50) */
+        httpd_init();                       /* serve web pages on TCP port 80 (step 49) */
+```
+
+## A client: the fetch command in src/cmd_net.c
+
+`fetch HOST PORT PATH [FILE]` opens a connection with `tcp_connect`, sends an HTTP/1.0 GET, and reads the answer until the server closes the connection. It prints the status line and the page, or saves the page in FILE and says how fast it came. In `src/cmd_net.c`, include two more headers after `httpd.h`:
+
+```c title="src/cmd_net.c"
+#include "heap.h"
+#include "timer.h"
+```
+
+Add the command after `cmd_netstat`:
+
+```c title="src/cmd_net.c"
+/* fetch HOST PORT PATH [FILE]: get a web page with HTTP, over our own
+   tcp_connect (step 50). Prints it, or saves its body in FILE. */
+static void cmd_fetch(int argc, char **argv) {
+    ip_addr to;
+    uint32_t port;
+    if (argc < 4 || argc > 5 || !parse_count(argv[2], &port) || port == 0 || port > 65535 ||
+        argv[3][0] != '/') {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!find_address(argv[0], argv[1], &to)) return;
+    uint64_t start = timer_ticks();
+    struct tcp_connection *c = tcp_connect(to, (uint16_t)port, 3000);
+    if (c == NULL) {
+        shell_error("fetch: could not connect to %s port %u\n", argv[1], port);
+        return;
+    }
+    struct captured request = { 0 };
+    print_capture_start(&request, NULL);
+    kprintf("GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: myos\r\n\r\n", argv[3], argv[1]);
+    print_capture_stop();
+    bool sent = request.data != NULL && tcp_write(c, request.data, request.length);
+    kfree(request.data);
+    /* Read until they close the connection (HTTP/1.0 marks the end that
+       way), growing the buffer as needed, up to 8 MiB. */
+    size_t size = 16384, length = 0;
+    char *answer = sent ? kmalloc(size + 1) : NULL;
+    bool complete = false;
+    while (answer != NULL) {
+        if (length == size) {
+            char *bigger = size < 8 * 1024 * 1024 ? kmalloc(2 * size + 1) : NULL;
+            if (bigger == NULL) break;
+            memcpy(bigger, answer, length);
+            kfree(answer);
+            answer = bigger;
+            size *= 2;
+        }
+        int64_t n = tcp_read(c, answer + length, size - length, 5000);
+        if (n <= 0) {
+            complete = n == 0;
+            break;
+        }
+        length += (size_t)n;
+    }
+    tcp_close(c);
+    uint64_t ticks = timer_ticks() - start;
+    if (answer == NULL || !complete) {
+        shell_error("fetch: the answer did not arrive in full\n");
+        kfree(answer);
+        return;
+    }
+    answer[length] = '\0';
+    /* The headers end with an empty line. */
+    char *body = answer;
+    while (*body != '\0' && strncmp(body, "\r\n\r\n", 4) != 0) body++;
+    if (*body == '\0') {
+        shell_error("fetch: that was not an HTTP answer\n");
+        kfree(answer);
+        return;
+    }
+    *body = '\0';
+    body += 4;
+    size_t body_length = length - (size_t)(body - answer);
+    char *line_end = answer;
+    while (*line_end != '\0' && *line_end != '\r') line_end++;
+    *line_end = '\0';
+    if (argc == 5) {
+        if (shell_write_file(argv[4], body, body_length, false)) {
+            uint64_t ms = ticks * 10 > 0 ? ticks * 10 : 10;
+            kprintf("%s: saved %lu bytes to %s in %lu ms (%lu KiB/s)\n", answer, body_length,
+                    argv[4], ms, body_length * 1000 / 1024 / ms);
+        }
+    } else {
+        kprintf("%s\n", answer);                   /* the status line */
+        for (size_t i = 0; i < body_length; i++) kprintf("%c", body[i]);
+    }
+    kfree(answer);
+}
+```
+
+and its line at the end of the table, after `netstat`:
+
+```c title="src/cmd_net.c"
+    { "fetch",  "fetch HOST PORT PATH [FILE]", "get a web page, or save it in FILE", NEEDS_NOTHING, cmd_fetch },
+```
+
+<CodeInfo>
+<What>
+- **`find_address`** (from step 48) lets HOST be a name or an address.
+- The request is made with `print_capture_start`, which collects `kprintf` output in memory.
+- The answer goes into a buffer that doubles when full, up to 8 MiB. A read returning 0 means the server closed: the page is complete. -1 means a reset or 5 seconds of silence.
+- The headers end at the first empty line (`\r\n\r\n`). The body after it is printed byte by byte, or saved with `shell_write_file`, the same function `>` uses.
+</What>
+<Why>
+**Why HTTP/1.0?** With 1.0 the server closes the connection after one answer, so "closed" means "complete", and we need not understand `Content-Length` or chunked bodies.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+For the downloads you need a web server on your PC. In a folder with a file or two, run `python3 -m http.server 8000` (any small server will do). Make a 1 MiB file of random bytes to test with, for example `head -c 1048576 /dev/urandom > big.bin`. Then `make run`, and in the OS:
+
+<Checkpoint>
+```text
+root:/home> fetch 10.0.2.2 8000 /hello.txt
+HTTP/1.0 200 OK
+Hello from the PC's web server
+root:/home> fetch 10.0.2.2 8000 /big.bin /www/big.bin
+HTTP/1.0 200 OK: saved 1048576 bytes to /www/big.bin in 330 ms (3103 KiB/s)
+root:/home> fetch 10.0.2.2 8001 /
+fetch: could not connect to 10.0.2.2 port 8001
+```
+- 10.0.2.2 is your PC, as seen from QEMU's network (step 48). `hello.txt` here is a file in the folder the PC's server runs in.
+- Nothing listens on port 8001 on your PC, so QEMU answered our SYN with RST: "connection refused".
+</Checkpoint>
+
+The big file is now in `/www`, so the OS's own web server can send it back. From your PC, time it and check that every byte survived the round trip:
+
+```text
+$ curl -s -o back.bin -w "%{time_total}\n" http://localhost:8080/big.bin
+0.772873
+$ sha256sum big.bin back.bin
+d9d2c3ca3b9c21d57b8bec7e8cb87398f103d3947f3207b287fe77f3faafe4a6  big.bin
+d9d2c3ca3b9c21d57b8bec7e8cb87398f103d3947f3207b287fe77f3faafe4a6  back.bin
+```
+
+Step 49's TCP took 9.5 seconds for the same file. Then look at the connection in the OS:
+
+<Checkpoint>
+```text
+root:/home> netstat
+tcp  10.0.2.15:80  *:*  LISTEN
+tcp  10.0.2.15:80  10.0.2.2:39546  TIME_WAIT
+     rtt 0.137 ms  rto 200 ms  cwnd 16384  in flight 0
+0 timeouts, 0 fast retransmits, 0 segments kept out of order
+```
+- We closed first, so the connection waits in TIME_WAIT for 30 seconds, then disappears.
+- The round trip was measured at 0.137 ms, so the RTO is at its minimum of 200 ms. With no losses, `cwnd` grew to the 16 KiB cap.
+</Checkpoint>
+
+<Callout type="tip" title="Try it: lose some segments">
+As in step 49, QEMU loses nothing, so make our side lose some segments on purpose. In `tcp.c`, put this in front of `transmit`, and the first line of `transmit` with it:
+
+```c
+static int test_sent, test_received;    /* TEST ONLY: lose some segments */
+
+static bool transmit(const struct segment *s) {
+    if (s->length > 0 && ++test_sent % 50 == 0) return true;
+```
+
+and in `tcp_receive`, right after the checksum test, drop every 100th segment that carries data:
+
+```c
+    if (length > header && ++test_received % 100 == 0) return;
+```
+
+Then fetch the big file again, and fetch it from your PC:
+
+```text
+root:/home> fetch 10.0.2.2 8000 /big.bin /www/big.bin
+HTTP/1.0 200 OK: saved 1048576 bytes to /www/big.bin in 2900 ms (353 KiB/s)
+root:/home> netstat
+tcp  10.0.2.15:80  *:*  LISTEN
+tcp  10.0.2.15:80  10.0.2.2:35274  TIME_WAIT
+     rtt 0.219 ms  rto 200 ms  cwnd 10657  in flight 0
+0 timeouts, 20 fast retransmits, 48 segments kept out of order
+```
+
+```text
+$ curl -s -o back.bin -w "%{http_code} %{size_download} bytes in %{time_total} s\n" http://localhost:8080/big.bin
+200 1048576 bytes in 0.878036 s
+```
+
+Each segment we lost while sending (one in 50) was found by three duplicate ACKs and sent again at once: 20 fast retransmits and not a single timeout, so sending the file took hardly longer. On the way in, 48 segments arrived after a gap and were kept, not thrown away. `cwnd` is below its cap because each loss halved it. Take the three lines out again afterwards.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **Downloads stall for a second at a time**: fast retransmit is not happening. A duplicate ACK must carry no data, no FIN, the same window, and come while data is in flight. On the receiving side, a segment after a gap must be acknowledged at once (`ack_now`), not delayed.
+- **Every round trip is 0 or huge**: `tsc_per_us` is measured in `tcp_init`, which must run before any connection, with the timer running.
+- **The connection hangs when the file is larger than the buffers**: `tcp_read` must send an ACK when the window opens again from below one segment, or the sender never learns it may go on.
+- **`fetch` says "could not connect" to a server that is there**: check that `tcp_receive` handles `SYN_SENT` before the general RST test, and that our SYN carries the MSS option with the header length set to 24 bytes.
+- **Old connections pile up in `netstat`**: TIME_WAIT and an unowned FIN_WAIT_2 must end in `tcp_timer_main`, and `maybe_free` must run when an owner lets go.
+- **Data arrives damaged**: the rings wrap at `SEND_BUFFER` and `RECEIVE_BUFFER`. Check `copy_out` and `store`, which index with `% size`.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux also does **SACK** (selective acknowledgement), an option with which the receiver lists exactly which blocks it holds, so the sender resends only what is missing, even several segments in one round trip. **Window scaling** lets windows grow past 64 KiB, needed for fast, long links. **Timestamps** in every segment allow round-trip samples even from resent segments, and protect against old sequence numbers on very fast links. It uses CUBIC or BBR, paces segments out evenly instead of in bursts, can send data with the SYN (TCP Fast Open), can offload segmenting to the card, and keeps an accept queue and SYN cookies so a flood of SYNs cannot fill its table. Its buffers grow and shrink with the connection's needs.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A sliding window keeps many segments in flight; the receiver's window limits it.
+- The congestion window guesses what the network can take: it grows by slow start and congestion avoidance, and shrinks on loss.
+- Three duplicate ACKs mean a lost segment, resent at once; a timeout means worse trouble.
+- The resend timeout comes from measured round trips (RFC 6298), never timing a resent segment (Karn).
+- Keeping out-of-order segments, delaying ACKs and combining small writes (Nagle) all save packets.
+- The side that closes first waits in TIME_WAIT, so late segments cannot confuse a new connection.
+- A client opens a connection from an ephemeral port with SYN, and RST means nobody listens.
+</Summary>
+
+Next, [step 51](/build/give-programs-sockets) lets user programs use all this through sockets, and moves the web server out of the kernel.

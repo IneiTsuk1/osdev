@@ -558,20 +558,31 @@ struct arp_packet {
 #define ARP_REQUEST 1
 #define ARP_REPLY   2
 #define ARP_ENTRIES 16
+#define ARP_LIFETIME 6000           /* ticks: forget an answer after 60 seconds */
 
 static struct arp_entry {
     ip_addr ip;
     uint8_t mac[6];
     bool used;
+    uint64_t learned;               /* timer tick when we last heard from it */
 } arp_table[ARP_ENTRIES];
 static int arp_oldest;              /* replace entries round-robin when full */
 static struct lock arp_lock;
+
+/* An entry is only trusted for ARP_LIFETIME: the machine may have gone,
+   or a new card may now have its address. Then we ask again. */
+static bool arp_fresh(const struct arp_entry *e) {
+    return e->used && timer_ticks() - e->learned < ARP_LIFETIME;
+}
 
 static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
     lock_acquire(&arp_lock);
     struct arp_entry *slot = NULL;
     for (int i = 0; i < ARP_ENTRIES; i++) {
         if (arp_table[i].used && arp_table[i].ip == ip) slot = &arp_table[i];
+    }
+    for (int i = 0; i < ARP_ENTRIES && slot == NULL; i++) {
+        if (!arp_fresh(&arp_table[i])) slot = &arp_table[i];    /* a free or expired one */
     }
     if (slot == NULL) {
         slot = &arp_table[arp_oldest];
@@ -580,6 +591,7 @@ static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
     slot->ip = ip;
     memcpy(slot->mac, mac, 6);
     slot->used = true;
+    slot->learned = timer_ticks();
     lock_release(&arp_lock);
 }
 
@@ -587,7 +599,7 @@ static bool arp_lookup(ip_addr ip, uint8_t mac[6]) {
     lock_acquire(&arp_lock);
     bool found = false;
     for (int i = 0; i < ARP_ENTRIES; i++) {
-        if (arp_table[i].used && arp_table[i].ip == ip) {
+        if (arp_fresh(&arp_table[i]) && arp_table[i].ip == ip) {
             memcpy(mac, arp_table[i].mac, 6);
             found = true;
         }
@@ -645,12 +657,14 @@ void arp_list(void) {
     char ip_buffer[16], mac_buffer[18];
     lock_acquire(&arp_lock);
     struct arp_entry copy[ARP_ENTRIES];
+    uint64_t now = timer_ticks();
     memcpy(copy, arp_table, sizeof(copy));      /* print without holding the lock */
     lock_release(&arp_lock);
     bool any = false;
     for (int i = 0; i < ARP_ENTRIES; i++) {
-        if (!copy[i].used) continue;
-        kprintf("  %s  is at  %s\n", ip_text(copy[i].ip, ip_buffer), mac_text(copy[i].mac, mac_buffer));
+        if (!arp_fresh(&copy[i])) continue;
+        kprintf("  %s  is at  %s  (%lu s ago)\n", ip_text(copy[i].ip, ip_buffer),
+                mac_text(copy[i].mac, mac_buffer), (now - copy[i].learned) / 100);
         any = true;
     }
     if (!any) kprintf("  (empty)\n");
@@ -748,7 +762,7 @@ const char *mac_text(const uint8_t mac[6], char buffer[18]) {
 - **`ip_addr`** keeps an IPv4 address as a plain number in our byte order, so `10.0.2.15` is `0x0A00020F` and comparing addresses is just `==`. We swap it only when it goes into or out of a packet.
 - **`struct net_config net`** holds our MAC address, IP address, netmask and gateway.
 - **`ethernet_send`** fills in the 14-byte Ethernet header in front of the payload and pads the frame to 60 bytes.
-- **The ARP table** has 16 entries. `arp_remember` updates an entry or takes the next one round-robin; `arp_lookup` finds one.
+- **The ARP table** has 16 entries, and each one is trusted for 60 seconds (`ARP_LIFETIME`) after it was learned: `arp_fresh` says whether it still is. `arp_remember` updates the entry for that address, or takes a free or expired one, or if all 16 are fresh, the next one round-robin. `arp_lookup` only finds fresh entries, and `arp_list` prints how long ago each was learned.
 - **`arp_receive`** ignores ARP packets about other addresses. For one about us, it remembers the sender (whoever asks for us is about to talk to us) and, for a request, sends a reply.
 - **`arp_resolve`** looks in the table, and if the address is not there, broadcasts a request every half second until the answer arrives or the time runs out.
 - **`net_main`** is the net thread: it receives every waiting frame, then blocks until `net_wake` (called by the receive interrupt) unblocks it.
@@ -758,6 +772,8 @@ const char *mac_text(const uint8_t mac[6], char buffer[18]) {
 **Why a thread and not the interrupt handler?** Answering an ARP request means sending, which takes `tx_lock`, and later protocols need more locks and may wait. An interrupt handler must not wait for anything, so it only wakes the thread. Linux works the same way at heart: its interrupt handler schedules "NAPI" polling, which runs later and processes many frames at once.
 
 **Why can't a wake-up be lost?** If the interrupt comes after `e1000e_receive` returned 0 but before `thread_block`, `thread_unblock` sees the thread is not blocked yet and leaves it a note (`wakeup_pending`, step 34), so `thread_block` returns at once and the loop looks again.
+
+**Why forget answers after a minute?** An answer can go out of date: the machine may be switched off, or a new card may now have its address (a repaired PC, or a virtual machine started again with another MAC). Frames sent to the old MAC would vanish without a word. Asking again now and then costs one broadcast. Linux works with the same idea, but more carefully: an entry it has not been able to confirm for a while becomes "stale", and it checks a stale entry with a direct question before it broadcasts.
 
 **Why the frame buffer on the stack?** `uint8_t frame[FRAME_MAX]` is 1514 bytes. Kernel stacks are 16 KiB, so this is fine, and it means no allocation and no lock for each packet.
 </Why>
@@ -902,8 +918,8 @@ root:/home> arp 10.0.2.3
 root:/home> arp 10.0.2.99
 arp: no answer from 10.0.2.99
 root:/home> arp
-  10.0.2.2  is at  52:55:0a:00:02:02
-  10.0.2.3  is at  52:55:0a:00:02:03
+  10.0.2.2  is at  52:55:0a:00:02:02  (9 s ago)
+  10.0.2.3  is at  52:55:0a:00:02:03  (5 s ago)
 root:/home> ifconfig
 eth0  MAC 52:54:00:12:34:56
       IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
@@ -911,6 +927,19 @@ eth0  MAC 52:54:00:12:34:56
 ```
 - QEMU's router and DNS server answered with their MAC addresses, which QEMU makes from their IP addresses (`0a:00:02:02` is 10.0.2.2).
 - Nobody has 10.0.2.99, so we asked 4 times (once every half second for 2 seconds) and gave up: 1 + 1 + 4 = 6 frames sent.
+</Checkpoint>
+
+Wait a minute, and look again. The answers have expired, so the next lookup asks again:
+
+<Checkpoint>
+```text
+root:/home> arp
+  (empty)
+root:/home> arp 10.0.2.2
+10.0.2.2 is at 52:55:0a:00:02:02
+root:/home> arp
+  10.0.2.2  is at  52:55:0a:00:02:02  (2 s ago)
+```
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
@@ -922,7 +951,7 @@ eth0  MAC 52:54:00:12:34:56
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-A real driver uses the card's newer descriptor formats, which can also check and fill in TCP and UDP checksums, and split large sends into frames itself (segmentation offload). It allocates a fresh buffer for each frame and passes it up the stack instead of copying, recycles buffers in batches, and with NAPI switches the receive interrupt off while a burst is being processed. ARP entries also expire, so a machine that changes its card is found again.
+A real driver uses the card's newer descriptor formats, which can also check and fill in TCP and UDP checksums, and split large sends into frames itself (segmentation offload). It allocates a fresh buffer for each frame and passes it up the stack instead of copying, recycles buffers in batches, and with NAPI switches the receive interrupt off while a burst is being processed. Its ARP table ("neighbour table") does more than expire entries: TCP's acknowledgements count as proof that a neighbour is still there, a stale entry is checked with a direct question first, and a machine that changes its address announces it to everyone at once (gratuitous ARP).
 </Callout>
 
 ## What have we learned?

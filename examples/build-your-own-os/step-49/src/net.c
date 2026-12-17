@@ -51,20 +51,31 @@ struct arp_packet {
 #define ARP_REQUEST 1
 #define ARP_REPLY   2
 #define ARP_ENTRIES 16
+#define ARP_LIFETIME 6000           /* ticks: forget an answer after 60 seconds */
 
 static struct arp_entry {
     ip_addr ip;
     uint8_t mac[6];
     bool used;
+    uint64_t learned;               /* timer tick when we last heard from it */
 } arp_table[ARP_ENTRIES];
 static int arp_oldest;              /* replace entries round-robin when full */
 static struct lock arp_lock;
 
-void arp_remember(ip_addr ip, const uint8_t mac[6]) {
+/* An entry is only trusted for ARP_LIFETIME: the machine may have gone,
+   or a new card may now have its address. Then we ask again. */
+static bool arp_fresh(const struct arp_entry *e) {
+    return e->used && timer_ticks() - e->learned < ARP_LIFETIME;
+}
+
+static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
     lock_acquire(&arp_lock);
     struct arp_entry *slot = NULL;
     for (int i = 0; i < ARP_ENTRIES; i++) {
         if (arp_table[i].used && arp_table[i].ip == ip) slot = &arp_table[i];
+    }
+    for (int i = 0; i < ARP_ENTRIES && slot == NULL; i++) {
+        if (!arp_fresh(&arp_table[i])) slot = &arp_table[i];    /* a free or expired one */
     }
     if (slot == NULL) {
         slot = &arp_table[arp_oldest];
@@ -73,6 +84,7 @@ void arp_remember(ip_addr ip, const uint8_t mac[6]) {
     slot->ip = ip;
     memcpy(slot->mac, mac, 6);
     slot->used = true;
+    slot->learned = timer_ticks();
     lock_release(&arp_lock);
 }
 
@@ -80,7 +92,7 @@ static bool arp_lookup(ip_addr ip, uint8_t mac[6]) {
     lock_acquire(&arp_lock);
     bool found = false;
     for (int i = 0; i < ARP_ENTRIES; i++) {
-        if (arp_table[i].used && arp_table[i].ip == ip) {
+        if (arp_fresh(&arp_table[i]) && arp_table[i].ip == ip) {
             memcpy(mac, arp_table[i].mac, 6);
             found = true;
         }
@@ -105,6 +117,54 @@ static void arp_send(uint16_t operation, const uint8_t to_mac[6], const uint8_t 
     ethernet_send(to_mac, ETHERTYPE_ARP, frame, sizeof(*a));
 }
 
+void arp_forget(ip_addr ip) {
+    lock_acquire(&arp_lock);
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (arp_table[i].ip == ip) arp_table[i].used = false;
+    }
+    lock_release(&arp_lock);
+}
+
+/* ---- Frames waiting for an ARP answer (step 47) ------------------------------ */
+
+/* Only the net thread uses these, so they need no lock. */
+#define WAITING_FRAMES 4
+static struct waiting_frame {
+    bool used;
+    ip_addr hop;
+    uint64_t since;                 /* timer tick when it started waiting */
+    size_t length;
+    uint8_t frame[FRAME_MAX];
+} waiting[WAITING_FRAMES];
+static uint64_t frames_waited;
+
+static bool keep_frame(ip_addr hop, const uint8_t *frame, size_t length) {
+    for (int i = 0; i < WAITING_FRAMES; i++) {
+        struct waiting_frame *w = &waiting[i];
+        /* A free slot, or one that waited a second for nothing. */
+        if (!w->used || timer_ticks() - w->since > 100) {
+            w->used = true;
+            w->hop = hop;
+            w->since = timer_ticks();
+            w->length = length;
+            memcpy(w->frame, frame, ETHERNET_HEADER + length);
+            frames_waited++;
+            return true;
+        }
+    }
+    return false;                   /* all full: drop it */
+}
+
+static void send_waiting(ip_addr hop, const uint8_t mac[6]) {
+    for (int i = 0; i < WAITING_FRAMES; i++) {
+        struct waiting_frame *w = &waiting[i];
+        if (w->used && w->hop == hop) {
+            ethernet_send(mac, ETHERTYPE_IPV4, w->frame, w->length);
+            w->used = false;
+        }
+    }
+}
+
 static void arp_receive(const uint8_t *data, size_t length) {
     if (length < sizeof(struct arp_packet)) return;
     const struct arp_packet *a = (const struct arp_packet *)data;
@@ -113,6 +173,7 @@ static void arp_receive(const uint8_t *data, size_t length) {
     if (target != net.address) return;          /* not about us */
     /* Whoever asked or answered, we now know their MAC address. */
     arp_remember(sender, a->sender_mac);
+    send_waiting(sender, a->sender_mac);        /* frames that waited for it (step 47) */
     if (ntohs(a->operation) == ARP_REQUEST) {
         arp_send(ARP_REPLY, a->sender_mac, a->sender_mac, sender);
     }
@@ -138,19 +199,33 @@ bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms) {
     return false;
 }
 
+bool net_send_ipv4(ip_addr hop, uint8_t *frame, size_t length) {
+    uint8_t mac[6];
+    if (thread_current() != net_thread) {
+        if (!arp_resolve(hop, mac, 1000)) return false;
+        return ethernet_send(mac, ETHERTYPE_IPV4, frame, length);
+    }
+    if (arp_resolve(hop, mac, 0)) return ethernet_send(mac, ETHERTYPE_IPV4, frame, length);
+    /* arp_resolve has sent the question; keep the frame for the answer. */
+    return keep_frame(hop, frame, length);
+}
+
 void arp_list(void) {
     char ip_buffer[16], mac_buffer[18];
     lock_acquire(&arp_lock);
     struct arp_entry copy[ARP_ENTRIES];
+    uint64_t now = timer_ticks();
     memcpy(copy, arp_table, sizeof(copy));      /* print without holding the lock */
     lock_release(&arp_lock);
     bool any = false;
     for (int i = 0; i < ARP_ENTRIES; i++) {
-        if (!copy[i].used) continue;
-        kprintf("  %s  is at  %s\n", ip_text(copy[i].ip, ip_buffer), mac_text(copy[i].mac, mac_buffer));
+        if (!arp_fresh(&copy[i])) continue;
+        kprintf("  %s  is at  %s  (%lu s ago)\n", ip_text(copy[i].ip, ip_buffer),
+                mac_text(copy[i].mac, mac_buffer), (now - copy[i].learned) / 100);
         any = true;
     }
     if (!any) kprintf("  (empty)\n");
+    if (frames_waited != 0) kprintf("  frames kept until ARP answered: %lu\n", frames_waited);
 }
 
 /* ---- The net thread -------------------------------------------------------- */
@@ -163,7 +238,7 @@ static void deliver(const uint8_t *frame, size_t length) {
     length -= ETHERNET_HEADER;
     switch (ntohs(h->type)) {
     case ETHERTYPE_ARP: arp_receive(data, length); break;
-    case ETHERTYPE_IPV4: ip_receive(h->source, data, length); break;   /* step 47 */
+    case ETHERTYPE_IPV4: ip_receive(data, length); break;   /* step 47 */
     default: break;                 /* not a protocol we speak */
     }
 }

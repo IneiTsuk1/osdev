@@ -28,8 +28,9 @@ void udp_unbind(uint16_t port);
 /* Send `length` bytes, at UDP_PAYLOAD_OFFSET in `frame`. */
 bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, size_t length);
 
-/* A received UDP datagram, from ip_receive. */
-void udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+/* A received UDP datagram, from ip_receive. False if nobody listens on
+   its port, so that ip_receive can say so with ICMP. */
+bool udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
 
 /* The echo service on port 7: sends every datagram straight back. */
 void udp_echo_init(void);

@@ -393,6 +393,16 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['3.6.1 Sockets', '16.5.4 Connection Strategies'] },
     { book: 'stallings', parts: ['17.3 Sockets'] },
   ],
+  'make-tcp-fast-and-complete': [
+    { book: 'ostep', parts: ['47.3 Reliable Communication Layers'] },
+    { book: 'osc', parts: ['16.6 Communication Protocols'] },
+    { book: 'stallings', parts: ['17.2 The TCP/IP Protocol Architecture'] },
+  ],
+  'give-programs-sockets': [
+    { book: 'ostep', parts: ['47.2 Unreliable Communication Layers (a UDP client and server with sockets)'] },
+    { book: 'osc', parts: ['3.6.1 Sockets'] },
+    { book: 'stallings', parts: ['17.3 Sockets', '17.4 Linux Networking'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

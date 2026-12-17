@@ -31,7 +31,7 @@ static const char *content_type(const char *path) {
 static bool send_head(struct tcp_connection *c, const char *status, const char *type,
                       uint64_t length) {
     struct captured head = { 0 };
-    print_capture_start(&head, NULL);       /* kprintf into memory (step 25) */
+    print_capture_start(&head, NULL);       /* kprintf into memory (step 30) */
     kprintf("HTTP/1.0 %s\r\nServer: myos\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
             "Connection: close\r\n\r\n", status, type, length);
     print_capture_stop();

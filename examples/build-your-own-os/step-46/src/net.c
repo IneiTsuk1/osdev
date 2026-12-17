@@ -49,20 +49,31 @@ struct arp_packet {
 #define ARP_REQUEST 1
 #define ARP_REPLY   2
 #define ARP_ENTRIES 16
+#define ARP_LIFETIME 6000           /* ticks: forget an answer after 60 seconds */
 
 static struct arp_entry {
     ip_addr ip;
     uint8_t mac[6];
     bool used;
+    uint64_t learned;               /* timer tick when we last heard from it */
 } arp_table[ARP_ENTRIES];
 static int arp_oldest;              /* replace entries round-robin when full */
 static struct lock arp_lock;
+
+/* An entry is only trusted for ARP_LIFETIME: the machine may have gone,
+   or a new card may now have its address. Then we ask again. */
+static bool arp_fresh(const struct arp_entry *e) {
+    return e->used && timer_ticks() - e->learned < ARP_LIFETIME;
+}
 
 static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
     lock_acquire(&arp_lock);
     struct arp_entry *slot = NULL;
     for (int i = 0; i < ARP_ENTRIES; i++) {
         if (arp_table[i].used && arp_table[i].ip == ip) slot = &arp_table[i];
+    }
+    for (int i = 0; i < ARP_ENTRIES && slot == NULL; i++) {
+        if (!arp_fresh(&arp_table[i])) slot = &arp_table[i];    /* a free or expired one */
     }
     if (slot == NULL) {
         slot = &arp_table[arp_oldest];
@@ -71,6 +82,7 @@ static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
     slot->ip = ip;
     memcpy(slot->mac, mac, 6);
     slot->used = true;
+    slot->learned = timer_ticks();
     lock_release(&arp_lock);
 }
 
@@ -78,7 +90,7 @@ static bool arp_lookup(ip_addr ip, uint8_t mac[6]) {
     lock_acquire(&arp_lock);
     bool found = false;
     for (int i = 0; i < ARP_ENTRIES; i++) {
-        if (arp_table[i].used && arp_table[i].ip == ip) {
+        if (arp_fresh(&arp_table[i]) && arp_table[i].ip == ip) {
             memcpy(mac, arp_table[i].mac, 6);
             found = true;
         }
@@ -136,12 +148,14 @@ void arp_list(void) {
     char ip_buffer[16], mac_buffer[18];
     lock_acquire(&arp_lock);
     struct arp_entry copy[ARP_ENTRIES];
+    uint64_t now = timer_ticks();
     memcpy(copy, arp_table, sizeof(copy));      /* print without holding the lock */
     lock_release(&arp_lock);
     bool any = false;
     for (int i = 0; i < ARP_ENTRIES; i++) {
-        if (!copy[i].used) continue;
-        kprintf("  %s  is at  %s\n", ip_text(copy[i].ip, ip_buffer), mac_text(copy[i].mac, mac_buffer));
+        if (!arp_fresh(&copy[i])) continue;
+        kprintf("  %s  is at  %s  (%lu s ago)\n", ip_text(copy[i].ip, ip_buffer),
+                mac_text(copy[i].mac, mac_buffer), (now - copy[i].learned) / 100);
         any = true;
     }
     if (!any) kprintf("  (empty)\n");

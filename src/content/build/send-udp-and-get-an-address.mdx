@@ -1,6 +1,6 @@
 ---
 title: "Step 48: Send UDP and get an address with DHCP"
-description: "Add UDP ports on top of IPv4, with the pseudo-header checksum, then use UDP to ask the network for an address with DHCP at boot, run an echo service, and trade datagrams with programs on your own PC."
+description: "Add UDP ports on top of IPv4, with the pseudo-header checksum, then use UDP to ask the network for an address with DHCP at boot, run an echo service, answer closed ports with ICMP, look names up with DNS, and trade datagrams with programs on your own PC."
 type: guide
 difficulty: advanced
 category: network
@@ -18,6 +18,10 @@ sources:
     url: https://www.rfc-editor.org/rfc/rfc2131
   - title: RFC 2132 – DHCP Options and BOOTP Vendor Extensions
     url: https://www.rfc-editor.org/rfc/rfc2132
+  - title: RFC 1035 – Domain Names, Implementation and Specification
+    url: https://www.rfc-editor.org/rfc/rfc1035
+  - title: RFC 1122 – Requirements for Internet Hosts (ICMP port unreachable)
+    url: https://www.rfc-editor.org/rfc/rfc1122
   - title: RFC 862 – Echo Protocol
     url: https://www.rfc-editor.org/rfc/rfc862
   - title: QEMU documentation – Network emulation (hostfwd)
@@ -29,6 +33,8 @@ sources:
 - Compute a checksum that also covers a **pseudo-header** of IP addresses.
 - Let the kernel **bind** a port to a handler, and run an **echo service** on port 7.
 - Ask the network for our address, netmask, gateway and DNS server with **DHCP**, at boot.
+- Answer a datagram for a closed port with ICMP **"port unreachable"**, and report those we get.
+- Turn names like `github.com` into addresses with **DNS**, so that `host` and `ping` take names.
 - Forward a port from your PC into QEMU, and trade datagrams with `nc` on your PC.
 </LearningObjectives>
 
@@ -69,6 +75,25 @@ The REQUEST is broadcast too, so that any other server that made an offer learns
 
 QEMU's user network lets the guest start conversations, but your PC cannot reach into it on its own. `hostfwd` opens a port on your PC and forwards it to one inside: with `hostfwd=udp::5555-:7`, a datagram sent to port 5555 on your PC arrives at port 7 in our kernel, as if from 10.0.2.2. The other way, a datagram our kernel sends to 10.0.2.2 goes to your PC's own address (127.0.0.1), on the same port.
 
+## When nobody listens: ICMP "port unreachable"
+
+A datagram for a port nobody has bound cannot be delivered. Dropping it in silence would leave the sender waiting for an answer that never comes, so the receiver sends back an **ICMP "destination unreachable"** message (type 3) with code 3, **port unreachable**. It quotes the IP header and the first 8 bytes of the datagram that failed, which hold both UDP ports, so the sender can tell which of its datagrams it was about. Linux sends one (RFC 1122 says a host should), and so will we. We stay quiet about broadcasts, which every machine on the network receives: hundreds of answers to one DHCP question would help nobody.
+
+## DNS: names to addresses
+
+People use names such as `github.com`; IP needs addresses. The **Domain Name System** is a worldwide database of names, spread over many servers. A program asks one nearby server, the **resolver** that DHCP told us about (10.0.2.3 on QEMU's network), and the resolver finds the answer, asking other servers on the way if it has to.
+
+The question is one UDP datagram to port 53: a 12-byte header (with a random **ID** that the answer repeats), then the name and what we want to know about it (type A: an IPv4 address). A name is written as **labels**, each with its length in front: `github.com` becomes `6 g i t h u b 3 c o m 0`. The answer repeats the question and adds **records**. To save space, a name in an answer may be just a 2-byte **pointer** (its top two bits set) to the same name earlier in the message.
+
+<Diagram caption="Looking up a name with DNS." chart={`
+sequenceDiagram
+  participant K as Our kernel (port 40053)
+  participant D as DNS resolver (10.0.2.3, port 53)
+  K->>D: ID 0x1a2b, recursion desired: github.com, type A?
+  Note over D: asks other servers if it must
+  D->>K: ID 0x1a2b, answer: github.com A 140.82.113.3
+`} />
+
 <LearnMore slugs={['networking']} />
 
 ## UDP: src/udp.h and src/udp.c
@@ -106,8 +131,9 @@ void udp_unbind(uint16_t port);
 /* Send `length` bytes, at UDP_PAYLOAD_OFFSET in `frame`. */
 bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, size_t length);
 
-/* A received UDP datagram, from ip_receive. */
-void udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+/* A received UDP datagram, from ip_receive. False if nobody listens on
+   its port, so that ip_receive can say so with ICMP. */
+bool udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
 
 /* The echo service on port 7: sends every datagram straight back. */
 void udp_echo_init(void);
@@ -188,20 +214,18 @@ bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, 
     return ip_send(to, IP_PROTOCOL_UDP, frame, udp_length);
 }
 
-void udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
-    if (length < UDP_HEADER) return;
+bool udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
+    if (length < UDP_HEADER) return true;
     const struct udp_header *h = (const struct udp_header *)data;
     size_t udp_length = ntohs(h->length);
-    if (udp_length < UDP_HEADER || udp_length > length) return;
+    if (udp_length < UDP_HEADER || udp_length > length) return true;
     if (h->checksum != 0 && ip_checksum(data, udp_length, pseudo_header(from, to, udp_length)) != 0) {
-        return;                                     /* damaged on the way */
+        return true;                                /* damaged on the way: just drop it */
     }
     udp_handler handler = find_handler(ntohs(h->destination_port));
-    /* Nobody listening: a real stack answers with ICMP "port unreachable".
-       We just drop it. */
-    if (handler != NULL) {
-        handler(from, ntohs(h->source_port), data + UDP_HEADER, udp_length - UDP_HEADER);
-    }
+    if (handler == NULL) return false;              /* nobody listening */
+    handler(from, ntohs(h->source_port), data + UDP_HEADER, udp_length - UDP_HEADER);
+    return true;
 }
 
 /* ---- The echo service (RFC 862) ------------------------------------------------ */
@@ -234,44 +258,295 @@ uint64_t udp_echoed(void) {
 <Why>
 **Why handlers instead of sockets?** A socket would let a program wait for data. Our users here are kernel code, which can just as well be called with the data on the net thread. Step 49 shows the other way, a server thread that waits.
 
-**Why does the echo handler not wait for ARP?** It runs on the net thread, where `arp_resolve` cannot wait (step 47). It does not need to: `ip_receive` has just learned the sender's MAC.
+**Why does the echo handler not wait for ARP?** It runs on the net thread, where `arp_resolve` cannot wait (step 47). If the sender's MAC is not known yet, `net_send_ipv4` keeps the reply until the ARP answer arrives.
+
+**Why does `udp_receive` return `bool`?** False means no handler took the datagram, so that `ip_receive` can answer with "port unreachable". A datagram that was damaged or cut short counts as handled: it is dropped quietly, since we cannot trust its ports.
 </Why>
 </CodeInfo>
 
-## Receiving UDP, and accepting packets with no address: src/ip.c
+## Receiving UDP, ICMP errors, and packets with no address: src/ip.h and src/ip.c
 
-In `src/ip.c`, include `udp.h`:
+`ip.c` passes UDP on, accepts packets while we have no address yet, and sends and reports "port unreachable". Replace `src/ip.h` with:
 
-```c title="src/ip.c"
-#include "udp.h"
+```c title="src/ip.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "net.h"
+
+/* IPv4 and ICMP (step 47). */
+
+struct ipv4_header {
+    uint8_t version_length;         /* 0x45: version 4, 5 words (20 bytes) */
+    uint8_t tos;
+    uint16_t total_length;          /* header and data, in bytes           */
+    uint16_t id;
+    uint16_t fragment;              /* flags and offset: we send whole packets */
+    uint8_t ttl;                    /* hops left before a router drops it  */
+    uint8_t protocol;               /* 1 ICMP, 6 TCP, 17 UDP               */
+    uint16_t checksum;
+    uint32_t source;
+    uint32_t destination;
+} __attribute__((packed));
+
+#define IP_HEADER sizeof(struct ipv4_header)
+#define IP_PROTOCOL_ICMP 1
+#define IP_PROTOCOL_TCP  6
+#define IP_PROTOCOL_UDP  17
+
+/* Room for the Ethernet and IPv4 headers in front of a payload. */
+#define IP_PAYLOAD_OFFSET (ETHERNET_HEADER + IP_HEADER)
+#define IP_PAYLOAD_MAX    (1500 - IP_HEADER)
+
+/* The Internet checksum: the ones' complement of the ones' complement sum
+   of the data as 16-bit words. `start` lets a caller add a pseudo-header. */
+uint16_t ip_checksum(const void *data, size_t length, uint32_t start);
+
+/* Send `length` bytes of payload, at IP_PAYLOAD_OFFSET in `frame`, to `to`.
+   Picks the next hop (on our network: `to` itself; else the gateway) and
+   finds its MAC with ARP. False if it could not. */
+bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length);
+
+/* A received IPv4 packet, from the net thread. */
+void ip_receive(const uint8_t *data, size_t length);
+
+/* Send one echo request (a ping) and wait up to `ms` for the reply.
+   Returns the round trip in microseconds, or -1. */
+int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl);
+
+/* Echo requests we answered. */
+uint64_t icmp_answered(void);
+
+/* Tell the sender of `packet` (a whole IPv4 packet we received) that it
+   could not be delivered: ICMP "destination unreachable" with this code
+   (3: port unreachable). Step 48. */
+#define ICMP_PORT_UNREACHABLE 3
+void icmp_unreachable(const uint8_t *packet, size_t length, uint8_t code);
 ```
 
-In `ip_receive`, replace the "not for us" test and the line that learns MAC addresses with:
+And `src/ip.c` with:
 
 ```c title="src/ip.c"
+#include "ip.h"
+#include "e1000e.h"
+#include "udp.h"
+#include "thread.h"
+#include "timer.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
+
+/* ---- IPv4 ---------------------------------------------------------------------- */
+
+uint16_t ip_checksum(const void *data, size_t length, uint32_t start) {
+    const uint8_t *p = data;
+    uint32_t sum = start;
+    for (size_t i = 0; i + 1 < length; i += 2) sum += (uint32_t)(p[i] << 8 | p[i + 1]);
+    if (length & 1) sum += (uint32_t)p[length - 1] << 8;   /* pad the last byte */
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);   /* fold the carries back in */
+    return htons((uint16_t)~sum);
+}
+
+static uint16_t next_id;
+
+bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length) {
+    if (length > IP_PAYLOAD_MAX) return false;
+    struct ipv4_header *h = (struct ipv4_header *)(frame + ETHERNET_HEADER);
+    h->version_length = 0x45;
+    h->tos = 0;
+    h->total_length = htons(IP_HEADER + length);
+    h->id = htons(__atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED));
+    h->fragment = htons(0x4000);                /* "don't fragment" */
+    h->ttl = 64;
+    h->protocol = protocol;
+    h->checksum = 0;
+    h->source = htonl(net.address);
+    h->destination = htonl(to);
+    h->checksum = ip_checksum(h, IP_HEADER, 0);
+    if (to == 0xFFFFFFFF) {                     /* everyone (DHCP, step 48) */
+        return ethernet_send(broadcast_mac, ETHERTYPE_IPV4, frame, IP_HEADER + length);
+    }
+    /* On our network we can reach `to` directly; anything else goes to
+       the gateway, which passes it on. */
+    bool local = (to & net.netmask) == (net.address & net.netmask);
+    return net_send_ipv4(local ? to : net.gateway, frame, IP_HEADER + length);
+}
+
+static void icmp_receive(ip_addr from, const struct ipv4_header *h, const uint8_t *data, size_t length);
+
+void ip_receive(const uint8_t *data, size_t length) {
+    if (length < IP_HEADER) return;
+    const struct ipv4_header *h = (const struct ipv4_header *)data;
+    size_t header = (h->version_length & 0x0F) * 4;
+    size_t total = ntohs(h->total_length);
+    if ((h->version_length >> 4) != 4 || header < IP_HEADER || total < header || total > length) return;
+    if (ip_checksum(h, header, 0) != 0) return;     /* a correct header sums to 0 */
+    /* Pieces of a fragmented packet: "more fragments" set, or an offset.
+       We do not put them back together. */
+    if (ntohs(h->fragment) & 0x3FFF) return;
+    ip_addr from = ntohl(h->source), to = ntohl(h->destination);
     /* Not for us? While we have no address yet (DHCP, step 48), we take
        everything: the server's offer is for an address we don't have. */
     if (net.address != 0 && to != net.address && to != 0xFFFFFFFF) return;
-    /* A neighbour on our network sent this: remember its MAC, so that the
-       answer needs no ARP. */
-    if (net.address != 0 && (from & net.netmask) == (net.address & net.netmask)) {
-        arp_remember(from, source_mac);
+    const uint8_t *payload = data + header;
+    size_t payload_length = total - header;
+    switch (h->protocol) {
+    case IP_PROTOCOL_ICMP: icmp_receive(from, h, payload, payload_length); break;
+    case IP_PROTOCOL_UDP:                                                         /* step 48 */
+        /* A closed port: say so, unless it was a broadcast that nobody
+           here wanted (then nobody expects an answer). */
+        if (!udp_receive(from, to, payload, payload_length) && to != 0xFFFFFFFF) {
+            icmp_unreachable(data, total, ICMP_PORT_UNREACHABLE);
+        }
+        break;
+    default: break;
     }
+}
+
+/* ---- ICMP: echo requests and replies (ping) ------------------------------------ */
+
+struct icmp_echo {
+    uint8_t type;                   /* 8: echo request, 0: echo reply */
+    uint8_t code;
+    uint16_t checksum;
+    uint16_t id;
+    uint16_t sequence;
+} __attribute__((packed));
+
+#define ICMP_ECHO_REPLY   0
+#define ICMP_UNREACHABLE  3
+#define ICMP_ECHO_REQUEST 8
+#define PING_ID 0x4f53              /* "OS": tells our pings from anyone else's */
+#define PING_DATA 32                /* bytes of payload, like Windows' ping */
+
+static uint64_t answered;
+
+/* The one ping we are waiting for. */
+static struct {
+    volatile bool waiting, replied;
+    uint16_t sequence;
+    ip_addr to;
+    uint8_t ttl;
+} pending;
+
+static void icmp_receive(ip_addr from, const struct ipv4_header *h, const uint8_t *data, size_t length) {
+    if (length < sizeof(struct icmp_echo) || ip_checksum(data, length, 0) != 0) return;
+    const struct icmp_echo *e = (const struct icmp_echo *)data;
+    if (e->type == ICMP_ECHO_REQUEST && e->code == 0) {
+        /* Send the same message back, with the type changed. */
+        uint8_t frame[FRAME_MAX];
+        uint8_t *reply = frame + IP_PAYLOAD_OFFSET;
+        memcpy(reply, data, length);
+        struct icmp_echo *r = (struct icmp_echo *)reply;
+        r->type = ICMP_ECHO_REPLY;
+        r->checksum = 0;
+        r->checksum = ip_checksum(reply, length, 0);
+        if (ip_send(from, IP_PROTOCOL_ICMP, frame, length)) answered++;
+    } else if (e->type == ICMP_UNREACHABLE && length >= 8 + IP_HEADER + 4) {
+        /* An error about a packet we sent: after 4 unused bytes comes that
+           packet's IP header and its first 8 bytes. Say which port. */
+        const struct ipv4_header *ours = (const struct ipv4_header *)(data + 8);
+        const uint8_t *ports = data + 8 + (ours->version_length & 0x0F) * 4;
+        if (ports + 4 <= data + length) {
+            char a[16];
+            kprintf("icmp: %s says %s port %u is unreachable (code %u)\n", ip_text(from, a),
+                    ours->protocol == IP_PROTOCOL_UDP ? "UDP" : "a", (ports[2] << 8) | ports[3],
+                    e->code);
+        }
+    } else if (e->type == ICMP_ECHO_REPLY && ntohs(e->id) == PING_ID) {
+        if (pending.waiting && from == pending.to && ntohs(e->sequence) == pending.sequence) {
+            pending.ttl = h->ttl;
+            __atomic_store_n(&pending.replied, true, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+void icmp_unreachable(const uint8_t *packet, size_t length, uint8_t code) {
+    const struct ipv4_header *h = (const struct ipv4_header *)packet;
+    size_t header = (h->version_length & 0x0F) * 4;
+    size_t quoted = header + 8 < length ? header + 8 : length;    /* header + 8 bytes */
+    uint8_t frame[FRAME_MAX];
+    uint8_t *data = frame + IP_PAYLOAD_OFFSET;
+    data[0] = ICMP_UNREACHABLE;
+    data[1] = code;
+    memset(data + 2, 0, 6);                     /* checksum, then 4 unused bytes */
+    memcpy(data + 8, packet, quoted);
+    uint16_t checksum = ip_checksum(data, 8 + quoted, 0);
+    memcpy(data + 2, &checksum, 2);
+    ip_send(ntohl(h->source), IP_PROTOCOL_ICMP, frame, 8 + quoted);
+}
+
+uint64_t icmp_answered(void) {
+    return answered;
+}
+
+/* Time-stamp counter ticks per microsecond, measured once against the timer. */
+static uint64_t tsc_per_us;
+
+static uint64_t rdtsc(void) {
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl) {
+    if (tsc_per_us == 0) {
+        uint64_t start = rdtsc();
+        thread_sleep(100);
+        tsc_per_us = (rdtsc() - start) / 100000;
+        if (tsc_per_us == 0) tsc_per_us = 1;
+    }
+    uint8_t frame[FRAME_MAX];
+    uint8_t *data = frame + IP_PAYLOAD_OFFSET;
+    struct icmp_echo *e = (struct icmp_echo *)data;
+    size_t length = sizeof(*e) + PING_DATA;
+    e->type = ICMP_ECHO_REQUEST;
+    e->code = 0;
+    e->checksum = 0;
+    e->id = htons(PING_ID);
+    e->sequence = htons(sequence);
+    for (int i = 0; i < PING_DATA; i++) data[sizeof(*e) + i] = 'a' + i % 26;
+    e->checksum = ip_checksum(data, length, 0);
+
+    pending.to = to;
+    pending.sequence = sequence;
+    pending.replied = false;
+    pending.waiting = true;
+    uint64_t start = rdtsc();
+    int64_t result = -1;
+    if (ip_send(to, IP_PROTOCOL_ICMP, frame, length)) {
+        uint64_t give_up = timer_ticks() + ms / 10;
+        /* Watch closely for the first 50 ms: a near reply comes far
+           quicker than one 10 ms timer tick, and sleeping would add up to
+           a tick to the time we measure. After that, sleep between looks. */
+        while (!__atomic_load_n(&pending.replied, __ATOMIC_ACQUIRE) && timer_ticks() < give_up) {
+            if (rdtsc() - start < 50000 * tsc_per_us) __builtin_ia32_pause();
+            else thread_sleep(10);
+        }
+        if (pending.replied) {
+            result = (int64_t)((rdtsc() - start) / tsc_per_us);
+            *ttl = pending.ttl;
+        }
+    }
+    pending.waiting = false;
+    return result;
+}
 ```
 
-and pass UDP on, after ICMP:
-
-```c title="src/ip.c"
-    case IP_PROTOCOL_UDP: udp_receive(from, to, payload, payload_length); break;   /* step 48 */
-```
+<ExampleFile path="step-48/src/ip.c" />
 
 <CodeInfo>
 <What>
-- While `net.address` is 0 (DHCP is running), `ip_receive` accepts packets for any address, and learns no MAC addresses.
-- UDP packets go to `udp_receive`, with both addresses for the pseudo-header.
+- While `net.address` is 0 (DHCP is running), **`ip_receive`** accepts packets for any address.
+- UDP packets go to `udp_receive`, with both addresses for the pseudo-header. If nobody listens on the port, and the packet was not a broadcast, `ip_receive` calls `icmp_unreachable`.
+- **`icmp_unreachable`** builds a type 3 message: the code, a checksum, 4 unused bytes, then the start of the packet that failed (its IP header and the first 8 bytes after it), and sends it back to the packet's source.
+- **`icmp_receive`** now also understands type 3. It finds the ports in the quoted packet and prints which port the other side says is closed.
 </What>
 <Why>
 **Why accept everything without an address?** A DHCP server may send its OFFER to the address it is offering, which is not ours yet. We set the "broadcast" flag in our messages, asking the server to broadcast its answers, but not every server honours it.
+
+**Why quote the failed packet?** A machine may have many conversations going. The quoted header and ports say exactly which one failed, so that only the right program is told.
 </Why>
 </CodeInfo>
 
@@ -512,9 +787,225 @@ bool dhcp_configure(void) {
 </Why>
 </CodeInfo>
 
+## DNS: src/dns.h and src/dns.c
+
+Create `src/dns.h`:
+
+```c title="src/dns.h"
+#pragma once
+#include <stdbool.h>
+#include "net.h"
+
+/* DNS (step 48): turn a name such as github.com into an IPv4 address, by
+   asking the DNS server DHCP told us about. Waits up to 2 seconds per try,
+   so call it from a thread, not the net thread. False if there is no such
+   name, no IPv4 address for it, or no answer. */
+bool dns_lookup(const char *name, ip_addr *out);
+
+/* What the last failed lookup ran into, for messages. */
+const char *dns_error(void);
+```
+
+And `src/dns.c`:
+
+```c title="src/dns.c"
+#include "dns.h"
+#include "udp.h"
+#include "e1000e.h"
+#include "random.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+/* A DNS message (RFC 1035): a 12-byte header, then questions and answers.
+   All numbers are big-endian. */
+struct dns_header {
+    uint16_t id;                    /* ours, copied into the answer      */
+    uint16_t flags;                 /* bit 15: answer; bits 0-3: result  */
+    uint16_t questions;
+    uint16_t answers;
+    uint16_t authorities;
+    uint16_t additionals;
+} __attribute__((packed));
+
+#define DNS_PORT 53
+#define OUR_PORT 40053
+#define FLAG_RESPONSE 0x8000
+#define FLAG_RECURSION_DESIRED 0x0100   /* "find it for me", not just "what do you know?" */
+#define TYPE_A 1                        /* an IPv4 address */
+#define CLASS_IN 1                      /* the Internet    */
+
+/* The answer we wait for. The net thread copies it here (got_answer). */
+static struct {
+    uint16_t id;
+    volatile bool arrived;
+    size_t length;
+    uint8_t data[512];              /* answers over UDP are at most 512 bytes */
+} answer;
+static volatile bool busy;          /* one lookup at a time */
+static const char *last_error = "no error";
+
+const char *dns_error(void) {
+    return last_error;
+}
+
+static void got_answer(ip_addr from, uint16_t from_port, const uint8_t *data, size_t length) {
+    if (from != net.dns || from_port != DNS_PORT || length < sizeof(struct dns_header) ||
+        length > sizeof(answer.data) || answer.arrived) {
+        return;
+    }
+    const struct dns_header *h = (const struct dns_header *)data;
+    if (ntohs(h->id) != answer.id) return;     /* an answer to some other question */
+    memcpy(answer.data, data, length);
+    answer.length = length;
+    __atomic_store_n(&answer.arrived, true, __ATOMIC_RELEASE);
+}
+
+/* Write `name` as DNS labels: "github.com" becomes 6 g i t h u b 3 c o m 0.
+   Returns the bytes written, or 0 if the name is not valid. */
+static size_t put_name(uint8_t *out, const char *name) {
+    size_t length = strlen(name), written = 0;
+    if (length == 0 || length > 253) return 0;
+    const char *part = name;
+    while (*part != '\0') {
+        const char *dot = part;
+        while (*dot != '.' && *dot != '\0') dot++;
+        size_t size = (size_t)(dot - part);
+        if (size == 0 || size > 63) return 0;   /* empty label, or too long */
+        out[written++] = (uint8_t)size;
+        memcpy(out + written, part, size);
+        written += size;
+        part = *dot == '.' ? dot + 1 : dot;
+    }
+    out[written++] = 0;                         /* the empty label ends the name */
+    return written;
+}
+
+/* Step over a name in a message: labels, or a 2-byte pointer to a name
+   elsewhere (top two bits set), which answers use to avoid repeating it.
+   Returns the offset after it, or 0 if it runs off the end. */
+static size_t skip_name(const uint8_t *m, size_t length, size_t at) {
+    while (at < length) {
+        uint8_t size = m[at];
+        if (size == 0) return at + 1;
+        if ((size & 0xC0) == 0xC0) return at + 2 <= length ? at + 2 : 0;
+        at += 1 + size;
+    }
+    return 0;
+}
+
+static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+
+/* Find the first IPv4 address among the answers. */
+static bool read_answer(ip_addr *out) {
+    const uint8_t *m = answer.data;
+    size_t length = answer.length;
+    const struct dns_header *h = (const struct dns_header *)m;
+    uint16_t flags = ntohs(h->flags);
+    if (!(flags & FLAG_RESPONSE)) {
+        last_error = "not an answer";
+        return false;
+    }
+    if ((flags & 0xF) == 3) {
+        last_error = "no such name";
+        return false;
+    }
+    if ((flags & 0xF) != 0) {
+        last_error = "the server could not answer";
+        return false;
+    }
+    size_t at = sizeof(struct dns_header);
+    for (int i = 0; i < ntohs(h->questions); i++) {    /* our question, repeated */
+        at = skip_name(m, length, at);
+        if (at == 0) break;
+        at += 4;                                        /* type and class */
+    }
+    for (int i = 0; at != 0 && i < ntohs(h->answers); i++) {
+        at = skip_name(m, length, at);
+        if (at == 0 || at + 10 > length) break;
+        uint16_t type = get16(m + at), class = get16(m + at + 2);
+        uint16_t size = get16(m + at + 8);              /* after a 4-byte TTL */
+        at += 10;
+        if (at + size > length) break;
+        /* An answer can also be a CNAME ("that name is another name for
+           this one"); the server then adds the other name's A record. */
+        if (type == TYPE_A && class == CLASS_IN && size == 4) {
+            const uint8_t *a = m + at;
+            *out = IP(a[0], a[1], a[2], a[3]);
+            return true;
+        }
+        at += size;
+    }
+    last_error = "no IPv4 address for that name";
+    return false;
+}
+
+bool dns_lookup(const char *name, ip_addr *out) {
+    if (net.dns == 0) {
+        last_error = "no DNS server (DHCP did not give one)";
+        return false;
+    }
+    if (__atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE)) {
+        last_error = "another lookup is running";
+        return false;
+    }
+    uint8_t frame[FRAME_MAX];
+    uint8_t *m = frame + UDP_PAYLOAD_OFFSET;
+    struct dns_header *h = (struct dns_header *)m;
+    size_t name_length = put_name(m + sizeof(*h), name);
+    bool found = false;
+    last_error = "no answer";
+    if (name_length == 0) {
+        last_error = "not a valid name";
+    } else if (udp_bind(OUR_PORT, got_answer)) {
+        uint8_t *q = m + sizeof(*h) + name_length;
+        q[0] = 0; q[1] = TYPE_A;                        /* what we want: an IPv4 address */
+        q[2] = 0; q[3] = CLASS_IN;
+        size_t length = sizeof(*h) + name_length + 4;
+        for (int attempt = 0; attempt < 2 && !found; attempt++) {
+            answer.id = (uint16_t)random_u64();         /* random, so it is hard to fake */
+            __atomic_store_n(&answer.arrived, false, __ATOMIC_RELEASE);
+            h->id = htons(answer.id);
+            h->flags = htons(FLAG_RECURSION_DESIRED);
+            h->questions = htons(1);
+            h->answers = h->authorities = h->additionals = 0;
+            if (!udp_send(net.dns, OUR_PORT, DNS_PORT, frame, length)) break;
+            uint64_t give_up = timer_ticks() + 200;     /* 2 seconds */
+            while (timer_ticks() < give_up && !__atomic_load_n(&answer.arrived, __ATOMIC_ACQUIRE)) {
+                thread_sleep(10);
+            }
+            if (answer.arrived) {
+                found = read_answer(out);
+                if (!found) break;                      /* an answer, just not a good one */
+            }
+        }
+        udp_unbind(OUR_PORT);
+    }
+    __atomic_store_n(&busy, false, __ATOMIC_RELEASE);
+    return found;
+}
+```
+
+<ExampleFile path="step-48/src/dns.c" />
+
+<CodeInfo>
+<What>
+- **`put_name`** writes a name as labels, and refuses empty labels (`bad..name`), labels over 63 bytes and names over 253.
+- **`skip_name`** steps over a name in a message, stopping at the empty label or at a pointer.
+- **`read_answer`** checks the answer's flags (bit 15 says it is an answer, the last 4 bits are the result: 3 means "no such name"), skips the repeated question, and walks the records until it finds an A record for the Internet class with 4 bytes of data.
+- **`got_answer`** runs on the net thread. It takes only a datagram from the DNS server's port 53 with our ID, copies it, and sets `arrived`.
+- **`dns_lookup`** builds the question, binds port 40053 for the answer, and sends the question to `net.dns`. It waits 2 seconds, and asks once more with a new ID if nothing came. One lookup runs at a time (`busy`).
+</What>
+<Why>
+**Why a random ID?** Anyone can send us a datagram that looks like it came from the DNS server. To fool us with a false answer, they would have to guess the ID of a question they cannot see: 1 in 65,536 each time. (Real resolvers also pick a random port, to make it far harder still.)
+
+**Why only IPv4 (type A)?** Our stack only speaks IPv4. Asking for IPv6 addresses (type AAAA) would give us addresses we cannot use.
+</Why>
+</CodeInfo>
+
 ## The commands: src/cmd_net.c
 
-`ifconfig` shows the DNS server, the lease and the echo count. Two new commands: `dhcp` asks again, and `udpsend` sends a datagram. The whole file:
+`ifconfig` shows the DNS server, the lease and the echo count. New commands: `dhcp` asks again, `udpsend` sends a datagram, and `host` looks a name up. `ping` and `udpsend` take names too. The whole file:
 
 ```c title="src/cmd_net.c"
 #include "shell.h"
@@ -527,6 +1018,7 @@ bool dhcp_configure(void) {
 #include "keyboard.h"
 #include "udp.h"
 #include "dhcp.h"
+#include "dns.h"
 
 /* Commands for the network (steps 46 to 49). */
 
@@ -562,13 +1054,18 @@ static void cmd_ifconfig(int argc, char **argv) {
     kprintf("      %lu pings answered, %lu UDP echoes\n", icmp_answered(), udp_echoed());
 }
 
-/* arp [IP]: show the ARP table, or find one address's MAC. */
+/* arp [IP]: show the ARP table, or find one address's MAC.
+   arp -d IP: forget it (step 47). */
 static void cmd_arp(int argc, char **argv) {
     if (argc == 1) {
         arp_list();
         return;
     }
     ip_addr ip;
+    if (argc == 3 && strcmp(argv[1], "-d") == 0 && ip_parse(argv[2], &ip)) {
+        arp_forget(ip);
+        return;
+    }
     if (argc != 2 || !ip_parse(argv[1], &ip)) {
         shell_usage(argv[0]);
         return;
@@ -590,32 +1087,55 @@ static bool parse_count(const char *text, uint32_t *out) {
     return *text == '\0';
 }
 
-/* ping HOST [COUNT]: send echo requests, one a second (step 47). */
+/* An address, or a name to look up with DNS (step 48). */
+static bool find_address(const char *command, const char *text, ip_addr *out) {
+    if (ip_parse(text, out)) return true;
+    if (dns_lookup(text, out)) return true;
+    shell_error("%s: %s: %s\n", command, text, dns_error());
+    return false;
+}
+
+/* ping HOST [COUNT]: send echo requests, one a second (step 47). HOST can
+   be a name since step 48. */
 static void cmd_ping(int argc, char **argv) {
     ip_addr to;
     uint32_t count = 4;
-    if (argc < 2 || argc > 3 || !ip_parse(argv[1], &to) ||
-        (argc == 3 && (!parse_count(argv[2], &count) || count == 0))) {
+    if (argc < 2 || argc > 3 || (argc == 3 && (!parse_count(argv[2], &count) || count == 0))) {
         shell_usage(argv[0]);
         return;
     }
+    if (!find_address(argv[0], argv[1], &to)) return;
+    char address[16];
+    ip_text(to, address);
     keyboard_interrupted();                      /* forget an old Ctrl+C */
-    kprintf("PING %s: %d bytes of data\n", argv[1], 32);
+    kprintf("PING %s (%s): %d bytes of data\n", argv[1], address, 32);
     uint32_t sent = 0, received = 0;
     for (uint32_t i = 1; i <= count && !keyboard_interrupted(); i++) {
         uint8_t ttl = 0;
         sent++;
         int64_t us = icmp_ping(to, i, 1000, &ttl);
         if (us >= 0) {
-            kprintf("reply from %s: seq=%u ttl=%u time=%lu.%03lu ms\n", argv[1], i, ttl,
+            kprintf("reply from %s: seq=%u ttl=%u time=%lu.%03lu ms\n", address, i, ttl,
                     (uint64_t)us / 1000, (uint64_t)us % 1000);
             received++;
             if (i < count) thread_sleep(1000);
         } else {
-            kprintf("no reply from %s: seq=%u\n", argv[1], i);
+            kprintf("no reply from %s: seq=%u\n", address, i);
         }
     }
     kprintf("%u sent, %u received\n", sent, received);
+}
+
+/* host NAME: look a name up with DNS (step 48). */
+static void cmd_host(int argc, char **argv) {
+    ip_addr address;
+    if (argc != 2) {
+        shell_usage(argv[0]);
+        return;
+    }
+    if (!find_address(argv[0], argv[1], &address)) return;
+    char a[16];
+    kprintf("%s has address %s\n", argv[1], ip_text(address, a));
 }
 
 /* dhcp: ask for an address again (step 48). */
@@ -628,15 +1148,15 @@ static void cmd_dhcp(int argc, char **argv) {
     if (!e1000e_present() || !dhcp_configure()) shell_error("dhcp: failed\n");
 }
 
-/* udpsend IP PORT WORDS...: send the words as one datagram (step 48). */
+/* udpsend HOST PORT WORDS...: send the words as one datagram (step 48). */
 static void cmd_udpsend(int argc, char **argv) {
     ip_addr to;
     uint32_t port;
-    if (argc < 4 || !ip_parse(argv[1], &to) || !parse_count(argv[2], &port) ||
-        port == 0 || port > 65535) {
+    if (argc < 4 || !parse_count(argv[2], &port) || port == 0 || port > 65535) {
         shell_usage(argv[0]);
         return;
     }
+    if (!find_address(argv[0], argv[1], &to)) return;
     uint8_t frame[FRAME_MAX];
     char *text = (char *)frame + UDP_PAYLOAD_OFFSET;
     size_t length = 0;
@@ -657,10 +1177,11 @@ static void cmd_udpsend(int argc, char **argv) {
 
 const struct command net_commands[] = {
     { "ifconfig", "ifconfig [IP]",   "show the network card, or set our address", NEEDS_NOTHING, cmd_ifconfig },
-    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
-    { "ping",   "ping IP [COUNT]",   "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
+    { "arp",    "arp [-d] [IP]",     "show the ARP table, look up or forget an address", NEEDS_NOTHING, cmd_arp },
+    { "ping",   "ping HOST [COUNT]", "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
+    { "host",   "host NAME",         "look a name up with DNS",                  NEEDS_NOTHING, cmd_host },
     { "dhcp",   "dhcp",              "ask the network for an address again",     NEEDS_NOTHING, cmd_dhcp },
-    { "udpsend", "udpsend IP PORT WORDS...", "send the words in one UDP datagram", NEEDS_NOTHING, cmd_udpsend },
+    { "udpsend", "udpsend HOST PORT WORDS...", "send the words in one UDP datagram", NEEDS_NOTHING, cmd_udpsend },
     { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
 };
 ```
@@ -668,7 +1189,10 @@ const struct command net_commands[] = {
 <CodeInfo>
 <What>
 - **`dhcp`** runs `dhcp_configure` again, which prints what it got.
-- **`udpsend IP PORT WORDS...`** joins the words with spaces, ends them with a newline, and sends them from port 40000.
+- **`find_address`** turns the text the user typed into an address: an address as it is, anything else through `dns_lookup`, printing why if that fails.
+- **`host NAME`** prints the address DNS gives for a name.
+- **`ping HOST`** now says which address a name became: `PING github.com (140.82.113.3)`.
+- **`udpsend HOST PORT WORDS...`** joins the words with spaces, ends them with a newline, and sends them from port 40000.
 - **`ifconfig IP`** now also clears the lease, since the address no longer comes from DHCP.
 </What>
 <Why>
@@ -729,7 +1253,7 @@ ping 2
 ping 3
 ```
 
-The other way: in one terminal on your PC, listen on UDP port 5556 with `nc -u -l 5556`. Then in the OS, send to 10.0.2.2, which QEMU forwards to your PC:
+The other way: in one terminal on your PC, listen on UDP port 5556 with `nc -u -l 5556`. Then in the OS, send to 10.0.2.2, which QEMU forwards to your PC. Send to a port where nothing listens too, then look some names up:
 
 <Checkpoint>
 ```text
@@ -737,10 +1261,24 @@ root:/home> ifconfig
 eth0  MAC 52:54:00:12:34:56
       IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
       DNS 10.0.2.3  lease 86400 s (from DHCP)
-      5 frames sent, 5 received, 0 dropped
+      6 frames sent, 6 received, 0 dropped
       0 pings answered, 3 UDP echoes
 root:/home> udpsend 10.0.2.2 5556 hello from my OS
 sent 17 bytes to 10.0.2.2 port 5556
+root:/home> udpsend 10.0.2.2 5599 anyone there
+sent 13 bytes to 10.0.2.2 port 5599
+icmp: 127.0.0.1 says UDP port 5599 is unreachable (code 3)
+root:/home> host github.com
+github.com has address 140.82.113.3
+root:/home> host nothing.invalid
+host: nothing.invalid: no such name
+root:/home> host bad..name
+host: bad..name: not a valid name
+root:/home> ping github.com 2
+PING github.com (140.82.113.3): 32 bytes of data
+no reply from 140.82.113.3: seq=1
+no reply from 140.82.113.3: seq=2
+2 sent, 0 received
 root:/home> dhcp
 dhcp: 10.0.2.2 offers 10.0.2.15
 dhcp: address 10.0.2.15, netmask 255.255.255.0, gateway 10.0.2.2, DNS 10.0.2.3, lease 86400 s
@@ -750,7 +1288,25 @@ and in the terminal running `nc -u -l 5556`:
 ```text
 hello from my OS
 ```
-- Three echoes, three frames each way. The echoes needed no ARP: each request taught us 10.0.2.2's MAC.
+- Three echoes, and 6 frames each way: the first echo reply waited for an ARP answer about 10.0.2.2 (step 47), so one ARP request and one ARP reply came on top of DHCP's 2 and the 3 echoes.
+- Nothing listened on port 5599 on the PC, so its own network stack answered "port unreachable". QEMU passes that on, and names the sender as 127.0.0.1, the address it used on your PC.
+- `.invalid` is a name that RFC 2606 keeps free, so it never exists anywhere. Your address for `github.com` may differ.
+- The pings went out but got no answer here, because this test ran in a container that cannot send pings out. On your PC they are usually answered. On Linux, QEMU's user network can only send pings if your user may open ICMP sockets: `sysctl net.ipv4.ping_group_range` must include your group.
+</Checkpoint>
+
+### Our side of "port unreachable"
+
+To see our kernel send one, use the two copies from [step 47](/build/ping-other-machines). Neither gets an address from DHCP on that network, so both fall back to 10.0.2.15; give the second 10.0.2.16 with `ifconfig 10.0.2.16`. Then in the first, send to a port nobody listens on in the second:
+
+<Checkpoint>
+```text
+dhcp: no server answered
+dhcp: using the built-in address
+...
+root:/home> udpsend 10.0.2.16 9 is anyone there
+sent 16 bytes to 10.0.2.16 port 9
+icmp: 10.0.2.16 says UDP port 9 is unreachable (code 3)
+```
 </Checkpoint>
 
 <Callout type="danger" title="If something goes wrong">
@@ -759,10 +1315,13 @@ hello from my OS
 - **The ACK never comes**: the REQUEST needs options 50 and 54 with the offered address and the server's.
 - **`nc` gets nothing back**: check the `hostfwd` in the Makefile, and that the reply goes to the sender's port (`from_port`), not to 7. A wrong UDP checksum makes QEMU drop it silently: the pseudo-header must use the length in bytes, header included.
 - **Nothing arrives at `nc -u -l`**: some versions of `nc` need `-p` (`nc -u -l -p 5556`).
+- **`host` says "no answer"**: check that the question goes to `net.dns` port 53, that the header is big-endian (`htons`), and that `got_answer` compares the ID after `ntohs`.
+- **`host` finds no address for a name that exists**: `skip_name` must stop at a pointer (top two bits set) after 2 bytes; answers nearly always point back at the question's name.
+- **No "port unreachable" message**: the quoted packet is the whole IP header plus 8 bytes, and the ICMP checksum covers it all.
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Programs use UDP through **sockets**: `socket`, `bind`, `sendto` and `recvfrom` system calls, with a queue of received datagrams for each socket. A real stack answers datagrams for closed ports with ICMP "port unreachable". DHCP is usually a user program (`dhclient`, `systemd-networkd`) that renews the lease at half its time, may check with ARP that nobody else uses the address, and also asks for a host name and search domains. The DNS server it reports is how names like `example.com` become addresses: a resolver sends a UDP question to port 53.
+Programs use UDP through **sockets**: `socket`, `bind`, `sendto` and `recvfrom` system calls, with a queue of received datagrams for each socket ([step 51](/build/give-programs-sockets) builds them). Linux limits how many ICMP errors it sends per second, so it cannot be made to flood someone. DHCP is usually a user program (`dhclient`, `systemd-networkd`) that renews the lease at half its time, may check with ARP that nobody else uses the address, and also asks for a host name and search domains. The DNS resolver is in the C library, not the kernel: it reads `/etc/resolv.conf`, picks a random port as well as a random ID, asks for IPv6 addresses too, falls back to TCP for long answers, and often a local cache remembers answers for as long as their TTL allows.
 </Callout>
 
 ## What have we learned?
@@ -773,6 +1332,8 @@ Programs use UDP through **sockets**: `socket`, `bind`, `sendto` and `recvfrom` 
 - A port table lets the kernel hand each datagram to the code that wants it.
 - DHCP is four broadcast UDP messages: DISCOVER, OFFER, REQUEST, ACK, matched by a transaction ID.
 - QEMU's `hostfwd` connects a port on your PC to one in the guest, and 10.0.2.2 reaches your PC.
+- A datagram for a closed port gets an ICMP "port unreachable", which quotes the start of the datagram.
+- DNS turns a name into an address with one UDP question to port 53, matched to its answer by a random ID.
 </Summary>
 
 Next, [step 49](/build/serve-web-pages-over-tcp) builds a small TCP and serves web pages to your browser.
