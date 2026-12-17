@@ -146,7 +146,7 @@ static void select_sectors(int drive, uint32_t lba, uint8_t count) {
 }
 
 bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
-    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
     uint16_t *words = buffer;
     select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
@@ -159,7 +159,7 @@ bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
 }
 
 bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
-    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
     const uint16_t *words = buffer;
     select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);

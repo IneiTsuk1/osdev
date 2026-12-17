@@ -886,7 +886,7 @@ static bool add_entry(uint32_t dir, const char *name, size_t length, uint32_t nu
         if (block == 0 || !read_block(block, buffer)) break;
         for (uint32_t offset = 0; offset < block_size; ) {
             struct dir_entry *e = (struct dir_entry *)(buffer + offset);
-            if (e->rec_len < 8) break;
+            if (!entry_ok(e, offset)) break;
             uint32_t used = e->inode ? entry_size(e->name_len) : 0;
             if (e->rec_len - used >= needed) {
                 struct dir_entry *fresh = e;
@@ -940,7 +940,7 @@ static uint32_t remove_entry(uint32_t dir, const char *name, size_t length) {
         struct dir_entry *previous = NULL;
         for (uint32_t offset = 0; offset < block_size; ) {
             struct dir_entry *e = (struct dir_entry *)(buffer + offset);
-            if (e->rec_len < 8) break;
+            if (!entry_ok(e, offset)) break;
             if (e->inode != 0 && e->name_len == length && memcmp(e->name, name, length) == 0) {
                 uint32_t number = e->inode;
                 /* The entry before takes over its space. The first entry in a

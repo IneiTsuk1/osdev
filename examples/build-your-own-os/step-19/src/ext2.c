@@ -226,6 +226,14 @@ static bool make_node(uint32_t number, const char *name, size_t length, struct v
 
 /* ---- Directories -------------------------------------------------------- */
 
+/* Does the entry at `offset` fit inside the block? A damaged or hostile disk
+   could hold any numbers here, so check them before following rec_len. */
+static bool entry_ok(const struct dir_entry *e, uint32_t offset) {
+    uint32_t left = block_size - offset;
+    return left >= 8 && e->rec_len >= 8 && e->rec_len <= left &&
+           (e->rec_len & 3) == 0 && e->name_len <= e->rec_len - 8;
+}
+
 /* Call `fn` for every used entry in directory `dir`, except "." and "..".
    Stops early if `fn` returns false. */
 static void walk_directory(uint32_t dir, bool (*fn)(const struct dir_entry *, void *),
@@ -240,7 +248,7 @@ static void walk_directory(uint32_t dir, bool (*fn)(const struct dir_entry *, vo
         if (block == 0 || !read_block(block, buffer)) break;
         for (uint32_t offset = 0; offset < block_size; ) {
             struct dir_entry *e = (struct dir_entry *)(buffer + offset);
-            if (e->rec_len < 8) break;                       /* damaged: stop */
+            if (!entry_ok(e, offset)) break;                 /* damaged: stop */
             bool dot = (e->name_len == 1 && e->name[0] == '.') ||
                        (e->name_len == 2 && e->name[0] == '.' && e->name[1] == '.');
             if (e->inode != 0 && !dot && !fn(e, context)) {

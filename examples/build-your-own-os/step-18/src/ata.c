@@ -136,7 +136,7 @@ static void select_sectors(uint32_t lba, uint8_t count) {
 }
 
 bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
-    if (count == 0 || lba + count > sectors) return false;
+    if (count == 0 || (uint64_t)lba + count > sectors) return false;
     uint16_t *words = buffer;
     select_sectors(lba, count);
     outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
@@ -149,7 +149,7 @@ bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
 }
 
 bool ata_write(uint32_t lba, uint8_t count, const void *buffer) {
-    if (count == 0 || lba + count > sectors) return false;
+    if (count == 0 || (uint64_t)lba + count > sectors) return false;
     const uint16_t *words = buffer;
     select_sectors(lba, count);
     outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);

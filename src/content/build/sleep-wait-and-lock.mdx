@@ -715,7 +715,7 @@ static void split(struct block *b, size_t size) {
 }
 
 static void *kmalloc_unlocked(size_t size) {
-    if (size == 0) return NULL;
+    if (size == 0 || size > SIZE_MAX - 15) return NULL;   /* rounding up must not wrap */
     size = (size + 15) & ~(size_t)15;          /* keep every block 16-byte aligned */
 
     for (;;) {

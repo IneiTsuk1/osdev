@@ -123,7 +123,7 @@ static void split(struct block *b, size_t size) {
 }
 
 void *kmalloc(size_t size) {
-    if (size == 0) return NULL;
+    if (size == 0 || size > SIZE_MAX - 15) return NULL;   /* rounding up must not wrap */
     size = (size + 15) & ~(size_t)15;          /* keep every block 16-byte aligned */
 
     for (;;) {
@@ -178,6 +178,7 @@ void kfree(void *pointer) {
 <Why>
 - **A separate address.** `0xffffc00000000000` is far from the HHDM (`0xffff8…`) and the kernel (`0xffffffff8…`), so the heap can grow without bumping into anything. The `HEAP_MAX` limit stops a runaway loop from eating all RAM.
 - **16-byte alignment.** Some CPU instructions require 16-byte aligned data, and C's `malloc` gives the same promise. The header is padded to 32 bytes so the data after it stays aligned too.
+- **`size > SIZE_MAX - 15`.** Rounding up adds up to 15. For a huge size, such as one computed from a bad number, that sum would wrap past the top of `size_t` and become tiny, and `kmalloc` would hand back a small block for a giant request. Refusing such sizes first makes the rounding safe.
 - **Growing.** Because the new page is mapped right after the old end, the heap stays one unbroken range of virtual addresses, even though the frames behind it can be anywhere in physical RAM. That is paging doing its job.
 - **Merging.** Without it, freeing many small blocks would leave lots of small holes that can't hold a big request. This is called **fragmentation**.
 - **Kept simple on purpose.** Walking the whole list on every call is slow when there are thousands of blocks. Real kernels use size classes or slab allocators; the [kernel heap lesson](/learn/kernel-heap) explains them.

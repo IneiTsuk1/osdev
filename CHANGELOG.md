@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.1
+
+Fixes from an external code review of step 49. Each finding was checked against the code first; the real ones are fixed where the code first appears and carried through to step 51, with the pages updated. Details and the rest of the findings are in BUGS.md (6 to 13).
+
+- Step 7 on: `kmalloc` refuses sizes so big that rounding up to 16 would wrap
+- Step 11 on: the ATA range check is done in 64 bits, so a sector number near 2^32 can no longer wrap past it
+- Step 16 on: the ELF loader refuses writable-and-executable segments, segments with different rights on one page, and an entry point outside the code
+- Step 19 on: ext2 checks every directory entry (`entry_ok`) before following it, and step 24's `set_parent` checks `.` and `..` before writing
+- Step 36 on: the ATA driver has its own mutex, so the `sector` and `write` commands cannot interleave with file system disk access
+
 ## 0.18.0
 
 The four "What real kernels add" boxes of Advanced 4, built: small fixes in steps 46 to 48, and two new steps (50 and 51).

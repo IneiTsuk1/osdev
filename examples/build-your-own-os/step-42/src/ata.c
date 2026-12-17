@@ -2,6 +2,7 @@
 #include "io.h"
 #include "pci.h"
 #include "print.h"
+#include "mutex.h"
 
 /* Registers of an ATA channel, as offsets from its I/O base. */
 #define REG_DATA        0   /* 16-bit: sector data goes through here   */
@@ -34,6 +35,10 @@ struct drive_info {
     uint64_t sectors;
 };
 static struct drive_info drives[2];
+
+/* Both drives sit on one channel, and a command is several port writes and
+   reads in a row, so only one thread at a time may talk to it (step 36). */
+static struct mutex ata_lock;
 
 /* Reading the alternate status register 4 times takes about 400 ns:
    the time a drive needs before its status is valid after a change. */
@@ -145,8 +150,7 @@ static void select_sectors(int drive, uint32_t lba, uint8_t count) {
     outb(io_base + REG_LBA_HIGH, (lba >> 16) & 0xFF);
 }
 
-bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
-    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+static bool read_sectors(int drive, uint32_t lba, uint8_t count, void *buffer) {
     uint16_t *words = buffer;
     select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
@@ -158,8 +162,7 @@ bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
     return true;
 }
 
-bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
-    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+static bool write_sectors(int drive, uint32_t lba, uint8_t count, const void *buffer) {
     const uint16_t *words = buffer;
     select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
@@ -171,4 +174,20 @@ bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
     /* Make the drive save its cache to the disk itself before we say "done". */
     outb(io_base + REG_COMMAND, CMD_CACHE_FLUSH);
     return !(wait_not_busy() & (STATUS_ERR | STATUS_DF));
+}
+
+bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
+    mutex_lock(&ata_lock);
+    bool ok = read_sectors(drive, lba, count, buffer);
+    mutex_unlock(&ata_lock);
+    return ok;
+}
+
+bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
+    mutex_lock(&ata_lock);
+    bool ok = write_sectors(drive, lba, count, buffer);
+    mutex_unlock(&ata_lock);
+    return ok;
 }

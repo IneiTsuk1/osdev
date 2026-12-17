@@ -253,7 +253,7 @@ static void select_sectors(uint32_t lba, uint8_t count) {
 }
 
 bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
-    if (count == 0 || lba + count > sectors) return false;
+    if (count == 0 || (uint64_t)lba + count > sectors) return false;
     uint16_t *words = buffer;
     select_sectors(lba, count);
     outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
@@ -266,7 +266,7 @@ bool ata_read(uint32_t lba, uint8_t count, void *buffer) {
 }
 
 bool ata_write(uint32_t lba, uint8_t count, const void *buffer) {
-    if (count == 0 || lba + count > sectors) return false;
+    if (count == 0 || (uint64_t)lba + count > sectors) return false;
     const uint16_t *words = buffer;
     select_sectors(lba, count);
     outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
@@ -297,6 +297,7 @@ bool ata_write(uint32_t lba, uint8_t count, const void *buffer) {
 - **Swapped model name.** Each 16-bit word holds two characters with the *first* in the high byte, so they are swapped while copying.
 - **28-bit addresses.** `0xE0 | (lba >> 24)` puts the top 4 bits of the LBA in the drive register, giving 2<sup>28</sup> sectors (128 GiB). Bigger disks need the LBA48 commands, a small change for later.
 - **Flushing.** Drives keep written data in a cache. Without CACHE FLUSH, a power cut right after "done" could lose it.
+- **`(uint64_t)lba + count`.** `lba` is 32 bits, so `lba + count` would be worked out in 32 bits and could wrap round to a small number near `0xFFFFFFFF`, slipping past the range check. Widening to 64 bits first means the sum is always the true end of the request.
 - **Giving up.** `wait_not_busy` stops after many tries, so a broken drive gives an error instead of freezing the kernel.
 </Why>
 </CodeInfo>

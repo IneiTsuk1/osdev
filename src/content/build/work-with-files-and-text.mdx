@@ -219,8 +219,11 @@ static bool set_parent(uint32_t dir, uint32_t parent) {
     if (ok) {
         struct dir_entry *dot = (struct dir_entry *)buffer;
         struct dir_entry *dotdot = (struct dir_entry *)(buffer + dot->rec_len);
-        dotdot->inode = parent;
-        ok = write_block(in.block[0], buffer);
+        ok = entry_ok(dot, 0) && entry_ok(dotdot, dot->rec_len);   /* check before writing */
+        if (ok) {
+            dotdot->inode = parent;
+            ok = write_block(in.block[0], buffer);
+        }
     }
     kfree(buffer);
     return ok;
@@ -287,7 +290,7 @@ const struct vfs_ops ext2_ops = {
 <Why>
 - **Add first, then remove.** If the computer lost power in between, the file would have two names, and `e2fsck` would fix the link count. Removing first could leave the file with no name at all: lost.
 - **Why the parents' link counts?** A directory's link count includes the `..` entry of every directory inside it. When a directory moves, its `..` stops counting for the old parent and starts counting for the new one. `e2fsck` checks this.
-- **`..` is the second entry.** ext2 always puts `.` first and `..` second in a directory's first block, so `set_parent` can find it without searching. The entry's `rec_len` says where the next entry starts.
+- **`..` is the second entry.** ext2 always puts `.` first and `..` second in a directory's first block, so `set_parent` can find it without searching. The entry's `rec_len` says where the next entry starts. Both entries are checked with `entry_ok` first, so a damaged directory cannot make us write outside the block.
 </Why>
 </CodeInfo>
 

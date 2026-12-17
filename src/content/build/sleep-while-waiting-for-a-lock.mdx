@@ -550,8 +550,94 @@ void vfs_lock_stats(uint64_t *taken, uint64_t *waited);
 ```
 
 <Callout type="warning" title="Interrupts are now on during disk reads">
-With a spinlock, nothing could interrupt a disk read. Now the timer can preempt a thread in the middle of one, and another thread can run. That is fine for the file system, because the mutex still lets only one thread in. But the ATA driver must never be called **without** the mutex, and nothing that holds a spinlock may call into the file system: it would sleep with interrupts off.
+With a spinlock, nothing could interrupt a disk read. Now the timer can preempt a thread in the middle of one, and another thread can run. That is fine for the file system, because the mutex still lets only one thread in. But nothing that holds a spinlock may call into the file system: it would sleep with interrupts off.
 </Callout>
+
+## A lock for the disk itself: src/ata.c
+
+The file system mutex covers every file, but two shell commands from step 11, `sector` and `write`, call `ata_read` and `ata_write` directly. If one runs while a background program reads a file, both threads send commands to the same ATA channel at once. One thread's sector number lands in the middle of the other's command, and either can get the wrong sector, or write one to the wrong place. With interrupts now on during file reads, and four CPUs, that is easier to hit than before.
+
+The fix is to make the driver protect itself: one more mutex, inside `ata.c`, held for each whole command. Then it does not matter who calls the driver.
+
+At the top of `src/ata.c`, add the include:
+
+```c title="src/ata.c (includes)"
+#include "ata.h"
+#include "io.h"
+#include "pci.h"
+#include "print.h"
+#include "mutex.h"
+```
+
+Below `static struct drive_info drives[2];`, add:
+
+```c title="src/ata.c (after drives)"
+/* Both drives sit on one channel, and a command is several port writes and
+   reads in a row, so only one thread at a time may talk to it (step 36). */
+static struct mutex ata_lock;
+```
+
+Then replace `ata_read` and `ata_write`, at the end of the file, with these four functions:
+
+```c title="src/ata.c (end of the file)"
+static bool read_sectors(int drive, uint32_t lba, uint8_t count, void *buffer) {
+    uint16_t *words = buffer;
+    select_sectors(drive, lba, count);
+    outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
+    for (int s = 0; s < count; s++) {
+        delay_400ns();
+        if (!wait_data_ready()) return false;
+        for (int i = 0; i < 256; i++) *words++ = inw(io_base + REG_DATA);
+    }
+    return true;
+}
+
+static bool write_sectors(int drive, uint32_t lba, uint8_t count, const void *buffer) {
+    const uint16_t *words = buffer;
+    select_sectors(drive, lba, count);
+    outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
+    for (int s = 0; s < count; s++) {
+        delay_400ns();
+        if (!wait_data_ready()) return false;
+        for (int i = 0; i < 256; i++) outw(io_base + REG_DATA, *words++);
+    }
+    /* Make the drive save its cache to the disk itself before we say "done". */
+    outb(io_base + REG_COMMAND, CMD_CACHE_FLUSH);
+    return !(wait_not_busy() & (STATUS_ERR | STATUS_DF));
+}
+
+bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
+    mutex_lock(&ata_lock);
+    bool ok = read_sectors(drive, lba, count, buffer);
+    mutex_unlock(&ata_lock);
+    return ok;
+}
+
+bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
+    mutex_lock(&ata_lock);
+    bool ok = write_sectors(drive, lba, count, buffer);
+    mutex_unlock(&ata_lock);
+    return ok;
+}
+```
+
+<ExampleFile path="step-36/src/ata.c" />
+
+<CodeInfo>
+<What>
+- **`read_sectors` and `write_sectors`** are the old bodies of `ata_read` and `ata_write`, unchanged except for the range check, which moved out.
+- **`ata_read` and `ata_write`** now check the request, take `ata_lock`, do the whole command, and let the lock go.
+- **`ata_lock`** starts as all zeros, which is a free mutex, so it needs no setup.
+</What>
+<Why>
+- **A command is many steps.** Selecting the drive, writing the sector number and count, sending the command and moving 256 words per sector must all happen with nobody else touching the channel. The mutex makes that whole sequence one unit.
+- **A mutex, not a spinlock,** because a command can take milliseconds: other threads should sleep and free their CPU, and interrupts should stay on.
+- **Inside the driver,** so every caller is covered: the file systems, `sector`, `write`, and anything added later. File system calls now take two mutexes, `fs_lock` and then `ata_lock`, always in that order, so they cannot deadlock.
+- **Earlier steps** have the same gap for `sector` and `write`. It only matters if you use them while a background program reads files, so we fix it here, where the driver starts being used with interrupts on.
+</Why>
+</CodeInfo>
 
 ## Something to measure: src/cmd_system.c
 

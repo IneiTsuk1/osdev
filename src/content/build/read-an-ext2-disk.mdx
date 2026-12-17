@@ -269,7 +269,7 @@ static void select_sectors(int drive, uint32_t lba, uint8_t count) {
 }
 
 bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
-    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
     uint16_t *words = buffer;
     select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_READ_SECTORS);
@@ -282,7 +282,7 @@ bool ata_read(int drive, uint32_t lba, uint8_t count, void *buffer) {
 }
 
 bool ata_write(int drive, uint32_t lba, uint8_t count, const void *buffer) {
-    if (!ata_present(drive) || count == 0 || lba + count > drives[drive].sectors) return false;
+    if (!ata_present(drive) || count == 0 || (uint64_t)lba + count > drives[drive].sectors) return false;
     const uint16_t *words = buffer;
     select_sectors(drive, lba, count);
     outb(io_base + REG_COMMAND, CMD_WRITE_SECTORS);
@@ -847,6 +847,14 @@ static bool make_node(uint32_t number, const char *name, size_t length, struct v
 ```c title="src/ext2.c (part 4 of 5)"
 /* ---- Directories -------------------------------------------------------- */
 
+/* Does the entry at `offset` fit inside the block? A damaged or hostile disk
+   could hold any numbers here, so check them before following rec_len. */
+static bool entry_ok(const struct dir_entry *e, uint32_t offset) {
+    uint32_t left = block_size - offset;
+    return left >= 8 && e->rec_len >= 8 && e->rec_len <= left &&
+           (e->rec_len & 3) == 0 && e->name_len <= e->rec_len - 8;
+}
+
 /* Call `fn` for every used entry in directory `dir`, except "." and "..".
    Stops early if `fn` returns false. */
 static void walk_directory(uint32_t dir, bool (*fn)(const struct dir_entry *, void *),
@@ -861,7 +869,7 @@ static void walk_directory(uint32_t dir, bool (*fn)(const struct dir_entry *, vo
         if (block == 0 || !read_block(block, buffer)) break;
         for (uint32_t offset = 0; offset < block_size; ) {
             struct dir_entry *e = (struct dir_entry *)(buffer + offset);
-            if (e->rec_len < 8) break;                       /* damaged: stop */
+            if (!entry_ok(e, offset)) break;                 /* damaged: stop */
             bool dot = (e->name_len == 1 && e->name[0] == '.') ||
                        (e->name_len == 2 && e->name[0] == '.' && e->name[1] == '.');
             if (e->inode != 0 && !dot && !fn(e, context)) {
@@ -897,11 +905,11 @@ static bool visit_entry(const struct dir_entry *e, void *context) {
 
 <CodeInfo>
 <What>
-`walk_directory` reads every block of a directory and steps through the entries with `rec_len`, calling a function for each one that is in use. `match` looks for a name; `visit_entry` turns an entry into a `vfs_node` for `ls`.
+`entry_ok` checks that a directory entry fits in what is left of the block. `walk_directory` reads every block of a directory and steps through the entries with `rec_len`, calling a function for each one that is in use. `match` looks for a name; `visit_entry` turns an entry into a `vfs_node` for `ls`.
 </What>
 <Why>
 - **`rec_len`, not `name_len`.** An entry can be longer than its name needs: when a file is deleted, the entry before it grows to cover the gap. Always step by `rec_len`.
-- **A safety check.** A `rec_len` smaller than 8 would make the loop spin forever on a damaged disk, so the walk stops instead.
+- **Never trust the disk.** A disk is as untrusted as a file from the internet: it can be damaged, or made by someone on purpose. `entry_ok` stops the walk if an entry is shorter than its 8-byte header (the loop would spin forever), runs past the end of the block (we would read memory after the buffer), is not a multiple of 4 (ext2 always rounds to 4), or claims a name longer than the entry. Step 20 relies on these checks when it splits entries to make room.
 - **Case matters.** ext2 compares names byte for byte, so `Readme.txt` and `readme.txt` are different files. FAT32 ignores case.
 </Why>
 </CodeInfo>

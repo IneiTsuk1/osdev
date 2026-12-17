@@ -17,6 +17,33 @@ static bool header_ok(const struct elf_header *h, size_t size) {
     return true;
 }
 
+/* Check how the segments fit together, before mapping any of them.
+   Returns NULL if the layout is fine, or what is wrong with it. */
+static const char *layout_problem(const struct elf_header *h,
+                                  const struct elf_program_header *ph) {
+    bool entry_found = false;
+    for (int i = 0; i < h->phnum; i++) {
+        const struct elf_program_header *p = &ph[i];
+        if (p->type != PT_LOAD) continue;
+        if (p->vaddr + p->memsz < p->vaddr) return "a segment wraps around";
+        if ((p->flags & PF_W) && (p->flags & PF_X)) return "a segment is writable and executable";
+        if ((p->flags & PF_X) && h->entry >= p->vaddr && h->entry - p->vaddr < p->memsz)
+            entry_found = true;
+        /* Pages are mapped once, by the first segment that touches them, so two
+           segments may only share a page if they want the same rights. */
+        for (int j = 0; j < i; j++) {
+            const struct elf_program_header *q = &ph[j];
+            if (q->type != PT_LOAD) continue;
+            bool share = align_down(p->vaddr) < align_up(q->vaddr + q->memsz) &&
+                         align_down(q->vaddr) < align_up(p->vaddr + p->memsz);
+            bool same = (p->flags & (PF_W | PF_X)) == (q->flags & (PF_W | PF_X));
+            if (share && !same) return "two segments with different rights share a page";
+        }
+    }
+    if (!entry_found) return "the entry point is not in an executable segment";
+    return NULL;
+}
+
 /* Map fresh, zeroed user pages for [start, end) if they are not mapped yet. */
 static bool map_segment(uint64_t start, uint64_t end, uint64_t flags) {
     for (uint64_t page = align_down(start); page < end; page += PAGE_SIZE) {
@@ -50,6 +77,11 @@ bool elf_load(const uint8_t *file, size_t size, uint64_t *entry) {
     }
 
     const struct elf_program_header *ph = (const struct elf_program_header *)(file + h->phoff);
+    const char *problem = layout_problem(h, ph);
+    if (problem) {
+        kprintf("ELF: %s\n", problem);
+        return false;
+    }
     for (int i = 0; i < h->phnum; i++) {
         const struct elf_program_header *p = &ph[i];
         if (p->type != PT_LOAD) continue;
