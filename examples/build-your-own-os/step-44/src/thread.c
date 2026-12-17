@@ -9,6 +9,7 @@
 #include "cpu.h"
 #include "lapic.h"
 #include "kstack.h"
+#include "canary.h"
 #include "tlb.h"
 
 #define STACK_SIZE KSTACK_SIZE        /* 16 KiB, with a guard page below (step 40) */
@@ -167,6 +168,7 @@ static struct thread *new_thread(const char *name, void (*entry)(void *), void *
     t->arg = arg;
     t->stack = stack;
     t->cpu = cpu_current()->index;
+    t->stack_canary = canary_new();       /* its own secret (step 40) */
 
     /* Build the stack so that switch_context's pops and ret "return" into
        thread_entry. From the top down: a fake return address (never used),
@@ -187,6 +189,8 @@ static struct thread *thread_for_running_code(const char *name, int id) {
     memcpy(t->name, name, strlen(name) + 1);
     t->state = THREAD_RUNNING;
     t->cpu = cpu_current()->index;
+    /* Its functions already put the CPU's canary on the stack: keep it. */
+    t->stack_canary = cpu_current()->stack_canary;
     return t;
 }
 
@@ -292,6 +296,10 @@ static void schedule(void) {
     if (next->stack) tss_set_rsp0((uint64_t)next->stack + STACK_SIZE);
     /* Load the next thread's address space, with its PCID (step 44). */
     tlb_switch_to(next);
+    /* From here on, functions that start on this CPU use next's canary,
+       and the ones in next's stack, which were started with it, check
+       against it again when they return (step 40). */
+    c->stack_canary = next->stack_canary;
     switch_context(&old->rsp, next->rsp);
     /* Back in `old`, perhaps on another CPU: `c` may be the wrong CPU now. */
 }
@@ -550,6 +558,21 @@ void thread_list(void) {
         t = t->next;
     } while (t != first);
     lock_release(&threads_lock);
+}
+
+void thread_list_canaries(void) {
+    lock_acquire(&threads_lock);
+    struct thread *t = first;
+    do {
+        if (t->state != THREAD_DEAD) {
+            kprintf("  %2d  %016lx  %s\n", t->id, t->stack_canary, t->name);
+        }
+        t = t->next;
+    } while (t != first);
+    lock_release(&threads_lock);
+    for (int i = 0; i < cpu_count; i++) {      /* idle threads are not in the list */
+        kprintf("  --  %016lx  idle (CPU %d)\n", cpus[i].idle->stack_canary, i);
+    }
 }
 
 void thread_running_on(int cpu, char *name) {

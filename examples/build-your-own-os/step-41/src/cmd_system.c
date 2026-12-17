@@ -474,6 +474,14 @@ static void greet_thread(void *arg) {
     kprintf("Hello, %s!\n", name);
 }                                       /* the canary check runs here */
 
+/* canary: every thread's canary. A real kernel keeps them secret; we show
+   them to see that each thread has its own (step 40). */
+static void cmd_canary(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    thread_list_canaries();
+}
+
 static void cmd_smash(int argc, char **argv) {
     if (argc != 2) {
         shell_usage(argv[0]);
@@ -544,6 +552,7 @@ const struct command system_commands[] = {
     { "tlbdemo", "tlbdemo",          "show a stale TLB entry on another CPU",    NEEDS_NOTHING, cmd_tlbdemo },
     { "overflow", "overflow",        "overflow a kernel thread's stack",         NEEDS_NOTHING, cmd_overflow },
     { "smash",  "smash NAME",        "overflow a buffer on a kernel stack",      NEEDS_NOTHING, cmd_smash },
+    { "canary", "canary",            "show each thread's stack canary",          NEEDS_NOTHING, cmd_canary },
     { "aslr",   "aslr [on|off]",     "show or switch stack randomisation",       NEEDS_NOTHING, cmd_aslr },
     { "protect", "protect [on|off]", "show or switch SMEP and SMAP",             NEEDS_NOTHING, cmd_protect },
     { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },

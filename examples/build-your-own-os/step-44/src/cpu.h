@@ -20,6 +20,7 @@ struct run_queue {
 struct cpu {
     struct cpu *self;           /* points to itself: gs:0 reads it (step 32)   */
     uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
+    uint64_t stack_canary;      /* the running thread's canary: gs:16 (step 40) */
     int index;                  /* 0 is the CPU that booted, the BSP           */
     uint32_t lapic_id;          /* its local APIC's ID: how hardware names it  */
     volatile bool online;       /* has it started running our code?           */

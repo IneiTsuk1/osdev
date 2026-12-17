@@ -2,10 +2,7 @@
 #include "canary.h"
 #include "print.h"
 #include "thread.h"
-
-/* The value the compiler's checks compare against. Until canary_init runs
-   it is this fixed number, which an attacker could look up. */
-uint64_t __stack_chk_guard = 0x2f8a6c1d9e3b5a70;
+#include "cpu.h"
 
 /* Does the CPU have RDRAND? CPUID leaf 1, ECX bit 30. */
 static bool have_rdrand(void) {
@@ -31,22 +28,31 @@ static uint64_t rdtsc(void) {
     return ((uint64_t)high << 32) | low;
 }
 
-/* No canary in here: it changes the value a check would compare with. */
-__attribute__((no_stack_protector)) const char *canary_init(void) {
+static bool rdrand_works;
+
+/* No canary in here: an AP calls it before its GS is set up. */
+__attribute__((no_stack_protector)) uint64_t canary_new(void) {
     uint64_t value;
-    const char *source = "RDRAND";
-    if (!have_rdrand() || !rdrand(&value)) {
+    if (!rdrand_works || !rdrand(&value)) {
         /* Weak fallback: the time-stamp counter, which an attacker could
            guess roughly. Mixed so that nearby counts differ a lot. */
         value = rdtsc() * 0x9E3779B97F4A7C15ull;
-        source = "the time-stamp counter (weak: no RDRAND on this CPU)";
     }
     /* Make the lowest byte zero, as Linux and glibc do. The canary is the
        first byte an overflow upwards reaches, and string functions stop at
        a zero byte, so a string copy can neither write the whole canary
        back nor print it out. */
-    __stack_chk_guard = value & ~0xFFull;
-    return source;
+    return value & ~0xFFull;
+}
+
+/* No canary in here: GS is not set up when it starts. */
+__attribute__((no_stack_protector)) const char *canary_init(void) {
+    struct cpu *c = &cpus[0];
+    c->self = c;
+    cpu_set_gs(c);                  /* now gs:16 is c->stack_canary */
+    rdrand_works = have_rdrand();
+    c->stack_canary = canary_new();
+    return rdrand_works ? "RDRAND" : "the time-stamp counter (weak: no RDRAND on this CPU)";
 }
 
 /* Called by the compiler's check when a canary has changed: a buffer

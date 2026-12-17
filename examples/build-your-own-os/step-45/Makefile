@@ -4,9 +4,11 @@ LD     := ld.lld
 AS     := nasm
 
 # ---- Flags ------------------------------------------------------------------
-CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -g \
+CFLAGS := --target=x86_64-unknown-linux-gnu -std=gnu11 -O2 -g \
           -Wall -Wextra \
-          -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+          -ffreestanding -fstack-protector-strong \
+          -mstack-protector-guard=tls -mstack-protector-guard-reg=gs \
+          -mstack-protector-guard-offset=16 \
           -fno-stack-check \
           -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone \
           -mno-80387 -mno-mmx -mno-sse -mno-sse2

@@ -39,8 +39,8 @@ sources:
 - End the thread that overflowed, and test it with an `overflow` command.
 - See how a buffer overflow on the stack can overwrite a function's return address.
 - Let the compiler put a **canary** in each function that has arrays, and check it before returning.
-- Pick a random canary with the CPU's **RDRAND** instruction, before anything else runs.
-- Provide `__stack_chk_guard` and `__stack_chk_fail`, which the compiler's code expects.
+- Pick random canaries with the CPU's **RDRAND** instruction, and give **every thread its own**, loaded into a per-CPU slot on each switch.
+- Provide `__stack_chk_fail`, which the compiler's code calls when a check fails.
 - Catch a real overflow with a `smash` command.
 </LearningObjectives>
 
@@ -396,11 +396,25 @@ An overflow from `name` must write over the canary before it reaches the return 
 
 ## Where the canary comes from
 
-By default, clang and gcc on x86-64 read the canary from `fs:0x28`, which is where a user-space C library keeps it. A kernel has no such thing. `-mstack-protector-guard=global` tells the compiler to read a global variable called `__stack_chk_guard` instead. We provide it, and the function the check calls, `__stack_chk_fail`.
+By default, clang and gcc on x86-64 read the canary from `fs:0x28`, which is where a user-space C library keeps it. A kernel has no such thing, so we tell the compiler where to look instead.
+
+The simplest choice is one global variable for the whole kernel. But then every thread shares one secret: a bug that leaks the canary from one thread's stack gives away every other thread's too. Linux gives **each task its own canary**, and so will we. The compiler can read the canary from a fixed offset in the GS segment:
+
+```text
+-mstack-protector-guard=tls -mstack-protector-guard-reg=gs -mstack-protector-guard-offset=16
+```
+
+Since step 32, GS points at this CPU's `struct cpu`. We put a `stack_canary` field at offset 16, and the scheduler copies the next thread's canary into it on every switch. Every protected function then does `mov %gs:16, %rax` on entry and again before it returns.
+
+Why does that work when threads move between CPUs? A function puts the canary in its frame when it starts and compares when it returns. Between the two, its thread may be switched out and resumed later, perhaps on another CPU. But whenever the thread runs, its own canary is in that CPU's `stack_canary`, so the comparison sees the same value it saved.
 
 The value comes from **RDRAND**, an instruction that returns a random number from a hardware generator in the CPU. CPUID leaf 1, ECX bit 30 says whether the CPU has it. It can fail for a moment (the carry flag says whether it worked), so we try a few times. Without it we fall back to the time-stamp counter, which is weak: an attacker who knows roughly when the machine booted could guess it.
 
 The canary's lowest byte is always **zero**, as in Linux and glibc. It is the first byte an overflow from below reaches, and string functions stop at a zero byte, so a string copy cannot write the canary back intact, and a string read cannot leak it.
+
+<Callout type="warning" title="Only before GS is ready">
+A protected function that runs while GS does not point at a `struct cpu` reads its canary from a random address, and probably faults. Three places run like that: the start of `kmain`, the start of `ap_main` on every other CPU, and `gdt_load`, because loading a selector into GS sets the GS base to 0. Those three get `__attribute__((no_stack_protector))`.
+</Callout>
 
 ## The canary: src/canary.h and src/canary.c
 
@@ -414,13 +428,20 @@ Create `src/canary.h`:
    a secret value, the canary, between a function's local arrays and its
    saved return address, and checks it before the function returns. A
    buffer overflow that reaches the return address must write over the
-   canary first, so the check catches it and calls __stack_chk_fail. */
+   canary first, so the check catches it and calls __stack_chk_fail.
 
-/* Pick a random canary. Call it first thing in kmain, before any other
-   function with a canary is running, and before the other CPUs start.
+   Every thread has a canary of its own. The compiler reads it from gs:16,
+   the stack_canary field of this CPU's struct cpu, and the scheduler puts
+   the next thread's canary there on every switch. */
+
+/* Point GS at the boot CPU's struct cpu and give it a random canary. Call
+   it first thing in kmain, before any function with a canary runs.
    Returns where the random value came from, to print later: it runs too
    early to print anything itself. */
 const char *canary_init(void);
+
+/* A new random canary, for a new thread or a CPU's idle thread. */
+uint64_t canary_new(void);
 ```
 
 Create `src/canary.c`:
@@ -430,10 +451,7 @@ Create `src/canary.c`:
 #include "canary.h"
 #include "print.h"
 #include "thread.h"
-
-/* The value the compiler's checks compare against. Until canary_init runs
-   it is this fixed number, which an attacker could look up. */
-uint64_t __stack_chk_guard = 0x2f8a6c1d9e3b5a70;
+#include "cpu.h"
 
 /* Does the CPU have RDRAND? CPUID leaf 1, ECX bit 30. */
 static bool have_rdrand(void) {
@@ -459,22 +477,31 @@ static uint64_t rdtsc(void) {
     return ((uint64_t)high << 32) | low;
 }
 
-/* No canary in here: it changes the value a check would compare with. */
-__attribute__((no_stack_protector)) const char *canary_init(void) {
+static bool rdrand_works;
+
+/* No canary in here: an AP calls it before its GS is set up. */
+__attribute__((no_stack_protector)) uint64_t canary_new(void) {
     uint64_t value;
-    const char *source = "RDRAND";
-    if (!have_rdrand() || !rdrand(&value)) {
+    if (!rdrand_works || !rdrand(&value)) {
         /* Weak fallback: the time-stamp counter, which an attacker could
            guess roughly. Mixed so that nearby counts differ a lot. */
         value = rdtsc() * 0x9E3779B97F4A7C15ull;
-        source = "the time-stamp counter (weak: no RDRAND on this CPU)";
     }
     /* Make the lowest byte zero, as Linux and glibc do. The canary is the
        first byte an overflow upwards reaches, and string functions stop at
        a zero byte, so a string copy can neither write the whole canary
        back nor print it out. */
-    __stack_chk_guard = value & ~0xFFull;
-    return source;
+    return value & ~0xFFull;
+}
+
+/* No canary in here: GS is not set up when it starts. */
+__attribute__((no_stack_protector)) const char *canary_init(void) {
+    struct cpu *c = &cpus[0];
+    c->self = c;
+    cpu_set_gs(c);                  /* now gs:16 is c->stack_canary */
+    rdrand_works = have_rdrand();
+    c->stack_canary = canary_new();
+    return rdrand_works ? "RDRAND" : "the time-stamp counter (weak: no RDRAND on this CPU)";
 }
 
 /* Called by the compiler's check when a canary has changed: a buffer
@@ -495,24 +522,148 @@ __attribute__((noreturn)) void __stack_chk_fail(void) {
 
 <CodeInfo>
 <What>
-- **`__stack_chk_guard`** is the value every check compares with. It starts as a fixed number, until `canary_init` replaces it.
 - **`rdrand`** uses clang's `=@ccc` output, which turns the carry flag into a `bool`.
-- **`canary_init`** has `__attribute__((no_stack_protector))`: it changes the value a check would compare with, so it must not have a check itself. It returns where the value came from, for `kmain` to print once printing works.
+- **`canary_new`** returns a fresh random canary with its lowest byte zero. It has `no_stack_protector`, because an AP calls it before its GS base is set.
+- **`canary_init`** points GS at `cpus[0]` (the boot CPU) and gives it a canary. It returns where the value came from, for `kmain` to print once printing works.
 - **`__stack_chk_fail`** ends the thread whose stack was smashed, unless it is `main` or an idle thread (id 0 or less) or holds a mutex: then it stops the machine. It never returns, because the return address may be the attacker's.
 </What>
 <Why>
-**Why must `canary_init` run first in `kmain`?** Every protected function that is running when the value changes has the **old** value in its frame, and its check would fail when it returns. Only `kmain` is running at that point, and `kmain` never returns. The other CPUs start much later, and every thread after that.
+**Why must `canary_init` run first in `kmain`?** Before it, GS does not point at a `struct cpu`, so any protected function would read its canary from nowhere. `kmain` itself is not protected, and it never returns, so it needs no check.
+</Why>
+</CodeInfo>
+
+## A canary slot for each CPU: src/cpu.h, src/cpu.c and src/gdt.c
+
+In `src/cpu.h`, add a field to `struct cpu`, right after `stack_top`:
+
+```c title="src/cpu.h (in struct cpu)"
+    struct cpu *self;           /* points to itself: gs:0 reads it (step 32)   */
+    uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
+    uint64_t stack_canary;      /* the running thread's canary: gs:16 (step 40) */
+```
+
+In `src/cpu.c`, add `#include "canary.h"`, a check that the field is where the compiler will look, after the one for `stack_top`:
+
+```c title="src/cpu.c"
+/* The compiler reads the canary from gs:16 (-mstack-protector-guard-offset). */
+_Static_assert(offsetof(struct cpu, stack_canary) == 16, "the Makefile expects the canary at gs:16");
+```
+
+and make the start of `ap_main`:
+
+```c title="src/cpu.c (start of ap_main)"
+/* Where an AP arrives, on its own stack and our page tables (smp.asm).
+   No canary check in here: GS is not set up yet when it starts, and it
+   never returns anyway. */
+__attribute__((no_stack_protector)) void ap_main(struct cpu *c) {
+    c->stack_canary = canary_new();     /* for the idle thread this code becomes */
+    gdt_load(c);
+```
+
+In `src/gdt.c`, `gdt_load` gets the same attribute, and puts the GS base back at its end:
+
+```c title="src/gdt.c (start of gdt_load)"
+/* No canary check in here: loading a selector into GS sets the GS base
+   to 0, so gs:16, where the canary lives, is not readable until we set
+   the base again at the end (step 40). */
+__attribute__((no_stack_protector)) void gdt_load(struct cpu *cpu) {
+```
+
+```c title="src/gdt.c (end of gdt_load)"
+        : : "m"(pointer) : "rax", "memory");
+    cpu_set_gs(cpu);        /* GS points at this CPU again (step 40) */
+}
+```
+
+<CodeInfo>
+<What>
+- **`stack_canary`** sits at offset 16: after the 8-byte `self` and the 8-byte `stack_top`. The `_Static_assert` stops the build if a later change moves it.
+- **`ap_main`** gives the CPU a canary before anything else, for the idle thread that this code becomes.
+- **`gdt_load`** writes `0` into GS, which also clears the GS base. `cpu_set_gs(cpu)` at the end points it back at the CPU's `struct cpu`.
+</What>
+</CodeInfo>
+
+## A canary for each thread: src/thread.h and src/thread.c
+
+In `src/thread.h`, add a field to `struct thread`, after `address_space`:
+
+```c title="src/thread.h (in struct thread)"
+    uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    uint64_t stack_canary;      /* its own stack canary (step 40) */
+```
+
+and, after `thread_list`:
+
+```c title="src/thread.h"
+/* List every thread's stack canary, for the canary command (step 40). */
+void thread_list_canaries(void);
+```
+
+In `src/thread.c`, add `#include "canary.h"`. In `new_thread`, after `t->cpu = ...`:
+
+```c title="src/thread.c (in new_thread)"
+    t->cpu = cpu_current()->index;
+    t->stack_canary = canary_new();       /* its own secret (step 40) */
+```
+
+In `thread_for_running_code`, before `return t;`:
+
+```c title="src/thread.c (in thread_for_running_code)"
+    /* Its functions already put the CPU's canary on the stack: keep it. */
+    t->stack_canary = cpu_current()->stack_canary;
+```
+
+In `schedule`, just before `switch_context`:
+
+```c title="src/thread.c (in schedule)"
+    /* From here on, functions that start on this CPU use next's canary,
+       and the ones in next's stack, which were started with it, check
+       against it again when they return (step 40). */
+    c->stack_canary = next->stack_canary;
+    switch_context(&old->rsp, next->rsp);
+```
+
+And after `thread_list`:
+
+```c title="src/thread.c"
+void thread_list_canaries(void) {
+    lock_acquire(&threads_lock);
+    struct thread *t = first;
+    do {
+        if (t->state != THREAD_DEAD) {
+            kprintf("  %2d  %016lx  %s\n", t->id, t->stack_canary, t->name);
+        }
+        t = t->next;
+    } while (t != first);
+    lock_release(&threads_lock);
+    for (int i = 0; i < cpu_count; i++) {      /* idle threads are not in the list */
+        kprintf("  --  %016lx  idle (CPU %d)\n", cpus[i].idle->stack_canary, i);
+    }
+}
+```
+
+<CodeInfo>
+<What>
+- **New threads** get a fresh random canary.
+- **`main`** and each AP's **idle** thread are made from code that is already running, with canaries already in its frames: they keep the CPU's current one.
+- **`schedule`** loads the next thread's canary into this CPU's slot before switching. From that moment, the functions on the next thread's stack, which saved that canary when they started, compare against the right value.
+- **`thread_list_canaries`** lists them, idle threads included (they are not in the thread list).
+</What>
+<Why>
+**Why is it safe to change the slot in the middle of `schedule`?** `schedule` and `switch_context` have no local arrays, so they have no canary to check. Every function with a check that is still running on the old stack will only return after the old thread is switched back in, and by then its canary is back in the slot.
 </Why>
 </CodeInfo>
 
 ## Compile with it: the Makefile and src/main.c
 
-In the `Makefile`, replace `-fno-stack-protector` in `CFLAGS`:
+In the `Makefile`, replace the first lines of `CFLAGS`:
 
 ```makefile title="Makefile"
-CFLAGS := --target=x86_64-unknown-none-elf -std=gnu11 -O2 -g \
+CFLAGS := --target=x86_64-unknown-linux-gnu -std=gnu11 -O2 -g \
           -Wall -Wextra \
-          -ffreestanding -fstack-protector-strong -mstack-protector-guard=global \
+          -ffreestanding -fstack-protector-strong \
+          -mstack-protector-guard=tls -mstack-protector-guard-reg=gs \
+          -mstack-protector-guard-offset=16 \
           -fno-stack-check \
           -fno-pic -fno-pie -mcmodel=kernel -mno-red-zone \
           -mno-80387 -mno-mmx -mno-sse -mno-sse2
@@ -524,12 +675,24 @@ And add RDRAND to QEMU's CPU:
 QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand -smp 4 -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
 ```
 
-The user programs keep `-fno-stack-protector`: they have no `__stack_chk_guard`.
+The user programs keep `-fno-stack-protector`: they have no canary of their own.
+
+<CodeInfo>
+<What>
+- **`-mstack-protector-guard=tls`** with **`-reg=gs`** and **`-offset=16`** makes every check read `%gs:16`.
+- **`--target=x86_64-unknown-linux-gnu`** replaces `x86_64-unknown-none-elf`. With `-ffreestanding`, nothing from Linux is used.
+</What>
+<Why>
+**Why the Linux target?** Clang only honours `-mstack-protector-guard=tls` on targets whose C library keeps a canary at a fixed offset, such as Linux. On the `none` target it silently falls back to a global `__stack_chk_guard`, and the link then fails. The Linux kernel itself is built with the same target.
+</Why>
+</CodeInfo>
 
 In `main.c`, add `#include "canary.h"`, and make the start of `kmain`:
 
 ```c title="src/main.c (in kmain)"
-void kmain(void) {
+/* No canary check in kmain: it starts before canary_init has set one up,
+   and it never returns, so a check would never run anyway (step 40). */
+__attribute__((no_stack_protector)) void kmain(void) {
     if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
         halt();
     }
@@ -537,7 +700,7 @@ void kmain(void) {
     const char *canary_source = canary_init();   /* a random stack canary (step 40) */
     serial_init();
     kprintf("Hello from my kernel!\n");
-    kprintf("Stack canary: picked at random by %s.\n", canary_source);
+    kprintf("Stack canaries: one per thread, picked at random by %s.\n", canary_source);
     kprintf("kmain is at %p\n", (void *)kmain);
 ```
 
@@ -578,16 +741,30 @@ static void cmd_smash(int argc, char **argv) {
 }
 ```
 
-And its row, before `protect`:
+And a command to see the canaries, before `cmd_smash`:
+
+```c title="src/cmd_system.c"
+/* canary: every thread's canary. A real kernel keeps them secret; we show
+   them to see that each thread has its own (step 40). */
+static void cmd_canary(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    thread_list_canaries();
+}
+```
+
+And their rows, before `protect`:
 
 ```c title="src/cmd_system.c (in the command table)"
     { "smash",  "smash NAME",        "overflow a buffer on a kernel stack",      NEEDS_NOTHING, cmd_smash },
+    { "canary", "canary",            "show each thread's stack canary",          NEEDS_NOTHING, cmd_canary },
 ```
 
 <CodeInfo>
 <What>
 - **`greet_thread`** has the classic bug: it copies the text into `name[16]` without checking the length.
 - **`cmd_smash`** copies NAME into a static buffer (the thread may run after the command returns) and runs the greeting in its own kernel thread, so only that thread dies.
+- **`cmd_canary`** prints every canary. Printing a secret defeats its purpose; it is here only so you can see that every thread has a different one.
 </What>
 </CodeInfo>
 
@@ -598,8 +775,24 @@ Run `make run`. Near the top of the boot messages:
 <Checkpoint>
 ```text
 Hello from my kernel!
-Stack canary: picked at random by RDRAND.
+Stack canaries: one per thread, picked at random by RDRAND.
 ...
+root:/home> start spin
+Started spin as thread 1
+Spinning: press Ctrl+C (or use kill) to stop me.
+root:/home> start spin
+Started spin as thread 2
+Spinning: press Ctrl+C (or use kill) to stop me.
+root:/home> canary
+   0  f097713be468cb00  main
+   1  791ad7d1a6fd0600  spin
+   2  bb7d2ee132868100  spin
+  --  6f301684232b0100  idle (CPU 0)
+  --  12b9d43f60045d00  idle (CPU 1)
+  --  a9fc381a5eca4800  idle (CPU 2)
+  --  669eec6568486e00  idle (CPU 3)
+root:/home> kill 1
+root:/home> kill 2
 root:/home> smash Ada
 Copying 4 bytes into a 16-byte array...
 Hello, Ada!
@@ -607,13 +800,11 @@ root:/home> smash AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 Copying 41 bytes into a 16-byte array...
 Hello, AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!
 
-[kernel] thread 2 (greet): stack smashing detected, a canary was overwritten
+[kernel] thread 4 (greet): stack smashing detected, a canary was overwritten
 [kernel] ending the thread.
-root:/home> ps
-   0  running on CPU 0     16 ticks  main
 ```
 
-The long name overflowed `name`, and the function still printed it: the damage is only noticed at the end, when the check runs. Instead of returning to an address made of `A`s (`0x4141414141414141`), the thread was ended.
+Every thread has a different canary, each ending in `00`. Your values will differ on every boot. The long name overflowed `name`, and the function still printed it: the damage is only noticed at the end, when the check runs. Instead of returning to an address made of `A`s (`0x4141414141414141`), the thread was ended.
 </Checkpoint>
 
 <Callout type="tip" title="Try it">
@@ -629,14 +820,15 @@ RIP=0x4141414141414141  RSP=0xffffe00000009ff0  RFLAGS=0x282
 </Callout>
 
 <Callout type="danger" title="If something goes wrong">
-- **The link fails with "undefined symbol: __stack_chk_guard"**: `canary.c` is not compiled, or the variable is `static`.
-- **Accesses through `%fs` and a crash at the first protected function**: `-mstack-protector-guard=global` is missing, so the compiler reads the canary from `fs:0x28`.
-- **"stack smashing detected" in the main thread right after boot**: some protected function was running when `canary_init` changed the value. Call it first in `kmain`, and keep `no_stack_protector` on it.
-- **`Stack canary: picked at random by the time-stamp counter`**: QEMU needs `+rdrand` in `-cpu`.
+- **The link fails with "undefined symbol: __stack_chk_guard"**: the target is still `x86_64-unknown-none-elf`, so clang ignored `-mstack-protector-guard=tls`. Use `x86_64-unknown-linux-gnu`.
+- **Accesses through `%fs` and a crash at the first protected function**: the `-mstack-protector-guard` options are missing, so the compiler reads the canary from `fs:0x28`.
+- **A page fault at address `0x10` during boot, or when the APs start**: a protected function ran before GS was set. Check `no_stack_protector` on `kmain`, `ap_main`, `gdt_load` and `canary_new`, and that `canary_init` comes first in `kmain`.
+- **"stack smashing detected" in a thread that did nothing wrong**: the scheduler switched without loading the next thread's canary. Check the line before `switch_context`.
+- **`Stack canaries: one per thread, picked at random by the time-stamp counter`**: QEMU needs `+rdrand` in `-cpu`.
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-Linux keeps a separate canary for each task, and loads it on every context switch, so leaking one thread's canary does not reveal the others. Canaries only catch overflows that run **over** them. An attacker who can write to one chosen address, or who can read the canary first, gets past them: that is why they are one layer among several.
+Linux also gives each task its own canary, loaded on every context switch, as we do. Canaries only catch overflows that run **over** them. An attacker who can write to one chosen address, or who can read the canary first, gets past them: that is why they are one layer among several.
 </Callout>
 
 ## What have we learned?
@@ -649,7 +841,8 @@ Linux keeps a separate canary for each task, and loads it on every context switc
 - A buffer overflow in a stack frame can overwrite the return address and take control when the function returns.
 - `-fstack-protector-strong` puts a canary between the arrays and the return address, and checks it before returning.
 - The canary must be random and secret: we take it from RDRAND, and set its lowest byte to zero.
-- The kernel provides `__stack_chk_guard` and `__stack_chk_fail`, and must set the canary before any protected function that will return is running.
+- Each thread has its own canary. The compiler reads it from `gs:16`, a slot in the CPU's `struct cpu` that the scheduler fills on every switch.
+- Code that runs before GS is set up must not be protected.
 </Summary>
 
 **Next:** [Step 41: Put each program's stack somewhere new](/build/randomise-the-user-stack) adds ASLR.

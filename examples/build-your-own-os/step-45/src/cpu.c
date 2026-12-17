@@ -12,12 +12,17 @@
 #include "thread.h"
 #include "smpcall.h"
 #include "protect.h"
+#include "canary.h"
 
 struct cpu cpus[MAX_CPUS];
 int cpu_count;
 
 /* smp.asm loads cpu->stack_top from offset 8. */
 _Static_assert(offsetof(struct cpu, stack_top) == 8, "smp.asm expects stack_top at offset 8");
+/* The compiler reads the canary from gs:16 (-mstack-protector-guard-offset). */
+_Static_assert(offsetof(struct cpu, stack_canary) == 16, "the Makefile expects the canary at gs:16");
+/* nmi.asm and interrupts.asm read in_nmi at offset 24. */
+_Static_assert(offsetof(struct cpu, in_nmi) == 24, "nmi.asm expects in_nmi at offset 24");
 
 /* Ask Limine to start the other CPUs and park them, waiting for us. */
 __attribute__((used, section(".limine_requests")))
@@ -67,14 +72,18 @@ void cpu_set_gs(struct cpu *cpu) {
     write_msr(MSR_KERNEL_GS_BASE, 0);
 }
 
-/* Where an AP arrives, on its own stack and our page tables (smp.asm). */
-void ap_main(struct cpu *c) {
+/* Where an AP arrives, on its own stack and our page tables (smp.asm).
+   No canary check in here: GS is not set up yet when it starts, and it
+   never returns anyway. */
+__attribute__((no_stack_protector)) void ap_main(struct cpu *c) {
+    c->stack_canary = canary_new();     /* for the idle thread this code becomes */
     gdt_load(c);
     cpu_set_gs(c);              /* after gdt_load, which loads a 0 selector into GS */
     idt_load();
     protect_init_cpu();         /* SMEP and SMAP on this CPU too (step 39) */
     tlb_init_cpu();             /* global pages and PCIDs too (step 44) */
     fsgsbase_init_cpu(fsgsbase_on);  /* the same FSGSBASE setting as the BSP (step 45) */
+    mce_init_cpu();             /* and machine checks */
     lapic_enable();
     lapic_timer_start();        /* its own timer, 100 times a second */
     __atomic_store_n(&c->online, true, __ATOMIC_RELEASE);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0
+
+Two more "What real kernels add" ideas, built into existing steps.
+
+- Step 40 gives every thread its own stack canary. The compiler reads it from `gs:16`, a slot in each CPU's `struct cpu` that the scheduler fills on every switch (`-mstack-protector-guard=tls`, with the kernel built for the `x86_64-unknown-linux-gnu` target, since clang ignores the option on `none`). New command `canary`. Steps 41 to 45 carry the change
+- Step 45 keeps a second NMI from landing inside the first: exceptions that return into an NMI handler use `popfq` and `ret` instead of `iretq`. Debug exceptions and machine checks get the same paranoid entry on IST stacks 3 and 4, with machine checks switched on (CR4.MCE) and tested with QEMU's `mce` monitor command. New commands `nmi nested [unsafe]` and `traps [step]`, and a `trap` program
+
 ## 0.15.0
 
 Review of the whole build guide, and fewer, longer steps (54 down to 45).

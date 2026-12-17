@@ -23,6 +23,8 @@ stub_%1:
     jmp common_stub
 %endmacro
 
+extern return_without_iretq_frame, nmi_safe_return   ; nmi.asm and nmi.c (step 45)
+
 common_stub:
     ; Coming from user mode? Then GS holds the program's value: swap in the
     ; kernel's, which points at this CPU's struct cpu. The CS the CPU pushed
@@ -54,6 +56,16 @@ common_stub:
     cld                            ; C code expects the direction flag clear
     call interrupt_dispatch
 
+    ; Going back into an NMI handler (step 45)? Then iretq would let the
+    ; next NMI in too early: nmi.asm returns another way. CS is above the
+    ; 15 registers, the vector, the error code and RIP.
+    test qword [rsp + 144], 3
+    jnz .no_nmi
+    cmp dword [gs:24], 0           ; this CPU's in_nmi (cpu.h)
+    je .no_nmi
+    cmp byte [rel nmi_safe_return], 0
+    jne return_without_iretq_frame
+.no_nmi:
     pop r15
     pop r14
     pop r13

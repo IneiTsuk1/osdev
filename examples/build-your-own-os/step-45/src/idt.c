@@ -42,6 +42,7 @@ extern char stub_128[];          /* the system call entry */
 extern char stub_48[], stub_49[], stub_50[], stub_51[], stub_255[];   /* from the local APIC */
 extern char stub_52[], stub_53[], stub_54[], stub_55[];                 /* MSI-X (step 42) */
 extern char nmi_entry[];          /* NMIs, with a paranoid entry (step 45, nmi.asm) */
+extern char debug_entry[], machine_check_entry[];   /* the same for vectors 1 and 18 */
 
 static const char *exception_names[32] = {
     "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
@@ -76,6 +77,8 @@ void idt_init(void) {
     /* NMIs (vector 2) get their own entry and their own stack, IST 2:
        one can arrive while the kernel stack is not set up yet (step 45). */
     idt_set(2, (uint64_t)nmi_entry, 2, INTERRUPT_GATE);
+    idt_set(1, (uint64_t)debug_entry, 3, INTERRUPT_GATE);            /* IST 3 */
+    idt_set(18, (uint64_t)machine_check_entry, 4, INTERRUPT_GATE);   /* IST 4 */
     idt_set(LAPIC_TIMER_VECTOR, (uint64_t)stub_48, 0, INTERRUPT_GATE);
     idt_set(IPI_VECTOR, (uint64_t)stub_49, 0, INTERRUPT_GATE);
     idt_set(CALL_VECTOR, (uint64_t)stub_50, 0, INTERRUPT_GATE);
@@ -212,6 +215,9 @@ void interrupt_dispatch(struct interrupt_frame *frame) {
 
     /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */
     if (frame->vector == 3) {
+        /* Not inside an NMI handler, though: printing takes a lock, which
+           the code the NMI interrupted may hold (step 45). */
+        if (cpu_current()->in_nmi) return;
         kprintf("Breakpoint at %p, continuing.\n", (void *)frame->rip);
         return;
     }

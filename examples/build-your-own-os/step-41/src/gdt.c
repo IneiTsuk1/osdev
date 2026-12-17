@@ -8,7 +8,10 @@ struct __attribute__((packed)) gdt_pointer {
     uint64_t base;
 };
 
-void gdt_load(struct cpu *cpu) {
+/* No canary check in here: loading a selector into GS sets the GS base
+   to 0, so gs:16, where the canary lives, is not readable until we set
+   the base again at the end (step 40). */
+__attribute__((no_stack_protector)) void gdt_load(struct cpu *cpu) {
     uint64_t *gdt = cpu->gdt;
     struct tss *tss = &cpu->tss;
     gdt[0] = 0;                        /* the CPU requires an empty first entry */
@@ -55,6 +58,7 @@ void gdt_load(struct cpu *cpu) {
         "mov $0x28, %%ax\n\t"
         "ltr %%ax\n\t"
         : : "m"(pointer) : "rax", "memory");
+    cpu_set_gs(cpu);        /* GS points at this CPU again (step 40) */
 }
 
 void tss_set_rsp0(uint64_t stack_top) {

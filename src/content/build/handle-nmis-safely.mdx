@@ -1,6 +1,6 @@
 ---
 title: "Step 45: Handle NMIs safely"
-description: "Handle non-maskable interrupts with a paranoid entry that works out which GS base is loaded, on a stack of their own. Switch on FSGSBASE, save each program's FS and GS bases, and use NMIs to ask every CPU what it is doing, even one stuck with interrupts off."
+description: "Handle non-maskable interrupts, debug exceptions and machine checks with paranoid entries on stacks of their own, keep a second NMI from landing inside the first, switch on FSGSBASE, and use NMIs to ask every CPU what it is doing, even one stuck with interrupts off."
 type: guide
 difficulty: advanced
 category: scale
@@ -31,6 +31,8 @@ sources:
 - Switch on **FSGSBASE**, and see why it changes how the entry must work.
 - Save and load each program's FS and GS bases when switching threads.
 - Send NMIs to every CPU and print where each one was, even a CPU spinning with interrupts off.
+- Stop an exception inside the NMI handler from letting a **second NMI** in on top of the first.
+- Give debug exceptions (`#DB`) and machine checks (`#MC`) the same paranoid entry, each on its own IST stack.
 </LearningObjectives>
 
 ## The interrupt you cannot switch off
@@ -63,6 +65,14 @@ flowchart TD
 
 To load the kernel's GS base without using GS, the entry needs another way to find this CPU's `struct cpu`. We give NMIs their own stack in the TSS's **interrupt stack table** (IST 2), one per CPU, and keep a pointer to the CPU's `struct cpu` just above where that stack starts. The IST also protects us from an NMI that arrives while the kernel stack is not usable yet.
 
+## Two more dangers
+
+**An NMI inside an NMI.** While a CPU runs an NMI handler, it holds any further NMI back until the handler's `iretq`. The catch: **any** `iretq` ends that state, not only the NMI's own. If the handler takes an exception (a breakpoint, a page fault) and that exception returns with `iretq` as usual, the next NMI can come straight in, onto the **same** IST stack, and the CPU writes its frame over the first NMI's frame. The first NMI can then never return.
+
+Linux copes with that with a carefully built copy of the frame and code that detects the nesting. We use a simpler rule: an exception that returns **into** an NMI handler returns without `iretq`. At the same privilege level, `popfq` and `ret` restore RFLAGS and RIP just as well, and do not end the CPU's "NMI in progress" state. A per-CPU `in_nmi` flag tells the exception stubs when to do that.
+
+**Other exceptions in the entry window.** A debug exception (`#DB`, vector 1, from a debugger's single-step or a hardware breakpoint) and a machine check (`#MC`, vector 18, from hardware that found a memory or bus error) can also arrive before a stub's `swapgs`. Linux gives both a paranoid entry and an IST stack of their own, and so do we: IST 3 for `#DB` and IST 4 for `#MC`.
+
 <LearnMore slugs={['idt-and-exceptions', 'apic']} />
 
 ## FSGSBASE
@@ -77,13 +87,28 @@ QEMU emulates FSGSBASE: add `+fsgsbase` to the CPU in the `Makefile`:
 QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand,+fsgsbase -smp 4 -device edu -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
 ```
 
-## An NMI stack per CPU: src/cpu.h and src/gdt.c
+## Paranoid stacks per CPU: src/cpu.h, src/cpu.c and src/gdt.c
 
-In `struct cpu` (`src/cpu.h`), after `fault_stack`, add:
+In `struct cpu` (`src/cpu.h`), after `stack_canary`, add:
+
+```c title="src/cpu.h (in struct cpu)"
+    int in_nmi;                 /* inside the NMI handler? nmi.asm, gs:24 (step 45) */
+```
+
+and after `fault_stack`:
 
 ```c title="src/cpu.h (in struct cpu)"
     uint8_t nmi_stack[4096] __attribute__((aligned(16)));     /* for NMIs: IST 2 (step 45) */
+    uint8_t debug_stack[4096] __attribute__((aligned(16)));   /* debug exceptions: IST 3 */
+    uint8_t mce_stack[4096] __attribute__((aligned(16)));     /* machine checks: IST 4   */
     uint64_t nmis;              /* NMIs it has received (step 45)              */
+```
+
+The assembly reads `in_nmi` at a fixed offset, so in `src/cpu.c`, after the check for `stack_canary`, add:
+
+```c title="src/cpu.c"
+/* nmi.asm and interrupts.asm read in_nmi at offset 24. */
+_Static_assert(offsetof(struct cpu, in_nmi) == 24, "nmi.asm expects in_nmi at offset 24");
 ```
 
 In `src/gdt.c`, after the line that sets `tss->ist[0]`, add:
@@ -95,43 +120,58 @@ In `src/gdt.c`, after the line that sets `tss->ist[0]`, add:
     uint64_t nmi_top = (uint64_t)cpu->nmi_stack + sizeof(cpu->nmi_stack);
     *(struct cpu **)(nmi_top - 16) = cpu;
     tss->ist[1] = nmi_top - 16;
+    /* The same for debug exceptions (IST 3) and machine checks (IST 4),
+       which can also arrive before a stub's swapgs. */
+    uint64_t debug_top = (uint64_t)cpu->debug_stack + sizeof(cpu->debug_stack);
+    *(struct cpu **)(debug_top - 16) = cpu;
+    tss->ist[2] = debug_top - 16;
+    uint64_t mce_top = (uint64_t)cpu->mce_stack + sizeof(cpu->mce_stack);
+    *(struct cpu **)(mce_top - 16) = cpu;
+    tss->ist[3] = mce_top - 16;
+
 ```
 
 <CodeInfo>
 <What>
 - **`ist[1]`** is IST 2 (the array counts from 0). The CPU switches to it for any IDT entry whose IST field is 2.
 - The pointer to `struct cpu` sits in the 16 bytes at the top. The CPU starts pushing below `ist[1]`, so it is never overwritten.
+- **`ist[2]`** and **`ist[3]`** (IST 3 and 4) are set up the same way, for debug exceptions and machine checks.
 </What>
 <Why>
 **Why 16 bytes, not 8?** On an IST switch the CPU aligns the stack to 16 bytes before pushing. Starting at `top - 16` keeps that, so after the entry's pushes the stack is 16-byte aligned for the C call, as the ABI wants.
 </Why>
 </CodeInfo>
 
-## The paranoid entry: src/nmi.asm
+## The paranoid entries: src/nmi.asm
 
-Create `src/nmi.asm`:
+Create `src/nmi.asm`. A NASM macro, `PARANOID`, writes the entry three times: for NMIs, debug exceptions and machine checks. The NMI's copy also sets and clears `in_nmi`. The file ends with `return_without_iretq`:
 
 ```nasm title="src/nmi.asm"
-; The entry point for non-maskable interrupts (vector 2), step 45.
+; Paranoid entry points (step 45): NMIs (vector 2), debug exceptions
+; (vector 1) and machine checks (vector 18).
 ;
-; An NMI can arrive anywhere: even in the first instructions of another
+; All three can arrive anywhere: even in the first instructions of another
 ; interrupt stub, after the CPU entered the kernel but before its swapgs.
 ; So the test the other stubs use (did we come from user mode?) cannot
 ; tell which GS base is loaded. This "paranoid entry" looks at GS itself.
+; Each one runs on its own IST stack, set up in gdt.c.
 
 bits 64
 section .text
 
-global nmi_entry
-extern nmi_handler
+global nmi_entry, debug_entry, machine_check_entry
+extern nmi_handler, debug_handler, machine_check_handler, nmi_nested_panic
 extern fsgsbase_on                 ; a bool in nmi.c
 
 MSR_GS_BASE equ 0xC0000101
+CPU_IN_NMI  equ 24                 ; offsetof(struct cpu, in_nmi), checked in cpu.c
 
-nmi_entry:
-    ; We are on this CPU's NMI stack (IST 2). The CPU pushed SS, RSP,
-    ; RFLAGS, CS and RIP; gdt.c left a pointer to this CPU's struct cpu in
-    ; the slot above them, at the top of the stack.
+; PARANOID name, handler, kind: kind 2 is the NMI, 1 the others.
+%macro PARANOID 3
+%1:
+    ; We are on this CPU's IST stack. The CPU pushed SS, RSP, RFLAGS, CS
+    ; and RIP; gdt.c left a pointer to this CPU's struct cpu in the slot
+    ; above them, at the top of the stack.
     push rax
     push rbx
     push rcx
@@ -150,6 +190,16 @@ nmi_entry:
     ; 15 registers (120 bytes), then RIP, CS, RFLAGS, RSP, SS (40 bytes):
     ; the struct cpu pointer is at rsp + 160.
     mov rbx, [rsp + 160]
+%if %3 == 2
+    ; An NMI inside an NMI? The CPU holds a second NMI back until the
+    ; first one's iretq, so this only happens if something in the
+    ; handler returned with iretq early. Then the CPU has just written
+    ; this NMI's frame over the first one's, on the same IST stack: the
+    ; first can never return. Stop, and say so.
+    cmp dword [rbx + CPU_IN_NMI], 0
+    jne .nested
+    mov dword [rbx + CPU_IN_NMI], 1
+%endif
 
     cmp byte [rel fsgsbase_on], 0
     jne .with_fsgsbase
@@ -181,17 +231,28 @@ nmi_entry:
     mov rdi, rsp                   ; argument 1: the saved registers and frame
     mov rsi, r13                   ; argument 2: the GS base that was loaded
     cld
-    call nmi_handler               ; r12 and r13 survive: C saves them
+    call %2                        ; r12, r13 and rbx survive: C saves them
 
     cmp byte [rel fsgsbase_on], 0
     jne .restore_base
     test r12, r12
-    jz .done
+    jz .gs_back
     swapgs                         ; we swapped on the way in
-    jmp .done
+    jmp .gs_back
 .restore_base:
     wrgsbase r12                   ; put back exactly what was there
-.done:
+.gs_back:
+%if %3 == 2
+    mov dword [rbx + CPU_IN_NMI], 0
+%else
+    ; A debug exception or machine check inside an NMI handler must not
+    ; return with iretq: see return_without_iretq.
+    test qword [rsp + 128], 3      ; the CS we return to
+    jnz .iret
+    cmp dword [rbx + CPU_IN_NMI], 0
+    jne return_without_iretq
+.iret:
+%endif
     pop r15
     pop r14
     pop r13
@@ -207,7 +268,69 @@ nmi_entry:
     pop rcx
     pop rbx
     pop rax
-    iretq                          ; also lets the next NMI in
+    iretq                          ; after an NMI, this also lets the next NMI in
+%if %3 == 2
+.nested:
+    mov rdi, rsp
+    cld
+    call nmi_nested_panic          ; never returns
+%endif
+%endmacro
+
+PARANOID nmi_entry, nmi_handler, 2
+PARANOID debug_entry, debug_handler, 1
+PARANOID machine_check_entry, machine_check_handler, 1
+
+; Return from an exception to code inside an NMI handler, WITHOUT iretq.
+;
+; iretq ends the CPU's "NMI in progress" state, whichever handler runs
+; it. So a page fault or breakpoint inside an NMI handler that returned
+; with iretq would let the next NMI in at once, onto the same IST stack,
+; over the first NMI's frame. Linux copes by keeping copies of the frame
+; and detecting the nesting; we avoid it: popfq and ret do the same job as
+; iretq here (same privilege level, same stack), without unblocking NMIs.
+;
+; On entry RSP points at the 15 saved registers, then 2 more slots (the
+; vector and error code in common_stub; in a paranoid stub, the frame
+; starts right after the registers, so the caller passes the right base).
+global return_without_iretq, return_without_iretq_frame
+return_without_iretq:
+    ; Paranoid stubs: the frame is at rsp + 120.
+    lea rax, [rsp + 120]
+    jmp return_without_iretq_frame.go
+return_without_iretq_frame:
+    ; common_stub: the frame is at rsp + 136 (after vector and error code).
+    lea rax, [rsp + 136]
+.go:
+    mov rcx, [rax + 24]            ; the interrupted RSP
+    mov rdx, [rax]                 ; RIP
+    mov rsi, [rax + 16]            ; RFLAGS
+    sub rcx, 16
+    ; Build a tiny frame on the interrupted stack, just below where it
+    ; was: RFLAGS for popfq, then RIP for ret. It may overlap the top of
+    ; the frame the CPU pushed, but we have read all we need from it.
+    mov [rcx + 8], rdx
+    mov [rcx], rsi
+    mov [rsp + 120], rcx           ; keep the new RSP just above the registers
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    mov rsp, [rsp]                 ; onto the interrupted stack
+    popfq
+    ret                            ; to RIP, with NMIs still blocked
+
 ```
 
 <CodeInfo>
@@ -217,15 +340,50 @@ nmi_entry:
 - **With FSGSBASE**: `rdgsbase` saves the current base in `r12`, and `wrgsbase` loads this CPU's `struct cpu`.
 - **`r13`** carries the GS base that was loaded to `nmi_handler`, for the report. `r12` and `r13` are callee-saved, so they survive the C call.
 - The NMI ends with `iretq`, which also tells the CPU that the next NMI may come in.
+- **`in_nmi`** is set at the start of the NMI's copy and cleared just before its `iretq`. If an NMI finds it already set, a second NMI got in early: `nmi_nested_panic` says so and stops that CPU.
+- The `#DB` and `#MC` copies, on their way out to kernel code inside an NMI handler, jump to **`return_without_iretq`** instead of using `iretq`.
+- **`return_without_iretq`** reads RIP, RFLAGS and RSP from the frame, writes RFLAGS and RIP just below the interrupted RSP, restores the registers, moves RSP there, and ends with `popfq` and `ret`. `return_without_iretq_frame` is the same for `common_stub`, whose frame has the vector and error code before it.
 </What>
 <Why>
 **Why not use the CS test, like every other stub?** See above: an NMI can arrive between another entry's first instruction and its `swapgs`, where CS says "kernel" but GS is still the program's.
+
+**Why is the new frame safe to write just below the interrupted RSP?** The kernel is built with `-mno-red-zone`, so nothing lives below a kernel RSP. The writes may land on the top of the frame the CPU pushed, but by then everything needed from it is in registers or in the slot just above the saved registers.
 
 **Why does FSGSBASE need the save-and-restore way?** With it, a program can put `0xffff800000001000` in its GS base (our `gsbase` program does). The top-bit test would think the kernel's GS was loaded, skip `swapgs`, and the handler would treat the program's value as a `struct cpu`.
 </Why>
 </CodeInfo>
 
-## The handler: src/nmi.h and src/nmi.c
+## Returning into an NMI handler: src/interrupts.asm
+
+In `common_stub`, the ordinary exceptions' return must also avoid `iretq` when it goes back into an NMI handler. Add the `extern` above `common_stub`:
+
+```nasm title="src/interrupts.asm"
+extern return_without_iretq_frame, nmi_safe_return   ; nmi.asm and nmi.c (step 45)
+```
+
+and, right after `call interrupt_dispatch`:
+
+```nasm title="src/interrupts.asm (in common_stub)"
+    ; Going back into an NMI handler (step 45)? Then iretq would let the
+    ; next NMI in too early: nmi.asm returns another way. CS is above the
+    ; 15 registers, the vector, the error code and RIP.
+    test qword [rsp + 144], 3
+    jnz .no_nmi
+    cmp dword [gs:24], 0           ; this CPU's in_nmi (cpu.h)
+    je .no_nmi
+    cmp byte [rel nmi_safe_return], 0
+    jne return_without_iretq_frame
+.no_nmi:
+```
+
+<CodeInfo>
+<What>
+- Only a return to the kernel (CS bits 0 and 1 clear) can go back into an NMI handler. `[gs:24]` is this CPU's `in_nmi`: GS is the kernel's here, because the exception came from kernel code.
+- **`nmi_safe_return`** is normally true. The `nmi nested unsafe` command clears it for one test, to show what goes wrong without this.
+</What>
+</CodeInfo>
+
+## The handlers: src/nmi.h and src/nmi.c
 
 Create `src/nmi.h`:
 
@@ -246,6 +404,19 @@ void fsgsbase_init_cpu(bool use);
 /* Send an NMI to every other CPU and print where each one was. With
    `hang`, first make one CPU spin with interrupts off. */
 void nmi_report_all(bool hang);
+
+/* nmi nested: make one CPU's NMI handler take an exception, then send it a
+   second NMI while it is still running. With `safe` false, the exception
+   returns with iretq, as an ordinary one does. */
+void nmi_nested_test(bool safe);
+
+/* On every CPU: switch machine checks on (CR4.MCE) and enable every
+   error-reporting bank. */
+void mce_init_cpu(void);
+
+/* Print each CPU's NMI, debug exception and machine check counts. */
+void traps_report(void);
+
 ```
 
 And `src/nmi.c`:
@@ -258,10 +429,15 @@ And `src/nmi.c`:
 #include "print.h"
 #include "string.h"
 #include "lock.h"
+#include "shell.h"
 
 #define CR4_FSGSBASE (1ull << 16)
 
 bool fsgsbase_on;
+
+/* Return from exceptions inside an NMI handler without iretq (nmi.asm).
+   The nmi nested unsafe command switches it off, to show why. */
+bool nmi_safe_return = true;
 
 /* What nmi_entry (nmi.asm) saved: the 15 registers it pushed, then the
    frame the CPU pushed. */
@@ -298,11 +474,53 @@ void fsgsbase_init_cpu(bool use) {
     fsgsbase_on = (cr4 & CR4_FSGSBASE) != 0;
 }
 
+/* nmi nested: one CPU's NMI handler hits a breakpoint (int3), and while
+   it is still running another NMI is sent to it. Each NMI moves `stage`
+   on; the asking CPU waits for each stage. */
+static struct {
+    volatile int cpu;           /* the CPU under test, or -1 */
+    volatile int stage;         /* 0: no test */
+    volatile bool second_waited;   /* did the second NMI wait for the first? */
+} nested_test = { .cpu = -1 };
+
+static uint64_t tsc_per_ms;
+static uint64_t rdtsc(void);
+
+static void nested_test_step(struct cpu *c) {
+    (void)c;
+    if (nested_test.stage == 1) {               /* the first NMI */
+        nested_test.stage = 2;
+        __asm__ volatile ("int3");              /* an exception, and its return */
+        nested_test.stage = 3;                  /* tell the asker: send the second */
+        /* Keep going for 50 ms, so the second NMI arrives while we run. */
+        uint64_t start = rdtsc();
+        while (rdtsc() - start < 50 * tsc_per_ms) { }
+        nested_test.stage = 4;                  /* the first NMI is done */
+    } else if (nested_test.stage >= 3) {        /* the second NMI */
+        nested_test.second_waited = nested_test.stage == 4;
+        nested_test.stage = 5;
+    }
+}
+
+/* Called by nmi_entry when an NMI arrives while this CPU is still in its
+   NMI handler: the first NMI's frame is gone, so there is no going back. */
+__attribute__((noreturn)) void nmi_nested_panic(void) {
+    kprintf_error("\n*** KERNEL PANIC on CPU %d: an NMI arrived inside an NMI handler ***\n"
+                  "The breakpoint's iretq let it in early, and its frame went over\n"
+                  "the first NMI's frame on the same IST stack.\nCPU %d halted.\n",
+                  cpu_current()->index, cpu_current()->index);
+    for (;;) __asm__ volatile ("cli; hlt");
+}
+
 /* Called by nmi_entry, with the kernel's GS loaded. Keep it short, and
    take no locks: the NMI may have interrupted their holder. */
 void nmi_handler(struct nmi_frame *frame, uint64_t gs_before) {
     struct cpu *c = cpu_current();
     c->nmis++;
+    if (nested_test.cpu == c->index && nested_test.stage != 0) {
+        nested_test_step(c);
+        return;
+    }
     struct nmi_report *r = &reports[c->index];
     if (!r->wanted) return;     /* not ours to report (QEMU's monitor can send them too) */
     r->rip = frame->rip;
@@ -316,9 +534,14 @@ void nmi_handler(struct nmi_frame *frame, uint64_t gs_before) {
     __atomic_store_n(&r->done, true, __ATOMIC_RELEASE);
 }
 
-/* Time stamp counter ticks in a millisecond, measured by nmi_report_all.
+/* Time stamp counter ticks in a millisecond, measured by measure_tsc.
    With interrupts off we cannot count timer ticks, but the TSC still runs. */
-static uint64_t tsc_per_ms;
+static void measure_tsc(void) {
+    if (tsc_per_ms != 0) return;            /* measure it once, against the timer */
+    uint64_t start = rdtsc();
+    thread_sleep(100);
+    tsc_per_ms = (rdtsc() - start) / 100;
+}
 
 static uint64_t rdtsc(void) {
     uint32_t low, high;
@@ -341,11 +564,7 @@ static void hang_thread(void *arg) {
 }
 
 void nmi_report_all(bool hang) {
-    if (tsc_per_ms == 0) {                  /* measure it once, against the timer */
-        uint64_t start = rdtsc();
-        thread_sleep(100);
-        tsc_per_ms = (rdtsc() - start) / 100;
-    }
+    measure_tsc();
     if (hang) {
         hang_started = hang_release = false;
         thread_create("hang", hang_thread, NULL);
@@ -399,6 +618,149 @@ void nmi_report_all(bool hang) {
                 r->gs_before == (uint64_t)&cpus[i] ? "the kernel's" : "the program's");
     }
 }
+
+/* Wait up to `ms` milliseconds for the nested test to reach `stage`. */
+static bool wait_for_stage(int stage, uint64_t ms) {
+    uint64_t start = rdtsc();
+    while (nested_test.stage < stage) {
+        if (rdtsc() - start > ms * tsc_per_ms) return false;
+    }
+    return true;
+}
+
+void nmi_nested_test(bool safe) {
+    measure_tsc();
+    uint64_t flags = interrupts_off();      /* stay on this CPU */
+    struct cpu *me = cpu_current();
+    struct cpu *target = &cpus[me->index == 1 ? 2 : 1];
+    if (target->index >= cpu_count || !target->online) {
+        interrupts_restore(flags);
+        shell_error("nmi: nested needs a second CPU\n");
+        return;
+    }
+    nmi_safe_return = safe;
+    nested_test.second_waited = false;
+    nested_test.cpu = target->index;
+    nested_test.stage = 1;
+    lapic_send_nmi(target->lapic_id);
+    bool hit = wait_for_stage(3, 100);      /* back from its breakpoint */
+    if (hit) lapic_send_nmi(target->lapic_id);
+    bool done = hit && wait_for_stage(5, 200);
+    nested_test.stage = 0;
+    nested_test.cpu = -1;
+    nmi_safe_return = true;
+    interrupts_restore(flags);
+
+    int n = target->index;
+    if (!hit) {
+        kprintf("  CPU %d: did not get back from its breakpoint\n", n);
+        return;
+    }
+    kprintf("  CPU %d: in its NMI handler, hit a breakpoint and came back\n", n);
+    kprintf("  CPU %d: got a second NMI while the first was still running\n", n);
+    if (!done) {
+        kprintf("  CPU %d: the second NMI was not handled\n", n);
+        return;
+    }
+    kprintf("  CPU %d: the second NMI %s\n", n, nested_test.second_waited
+            ? "waited until the first one had returned" : "ran INSIDE the first one");
+}
+
+/* ---- Debug exceptions and machine checks --------------------------------- */
+
+#define MSR_MCG_CAP     0x179
+#define MSR_MCG_STATUS  0x17A
+#define MSR_MCG_CTL     0x17B
+#define MSR_MC0_CTL     0x400           /* bank i: CTL 0x400 + 4i, STATUS + 1 */
+#define CR4_MCE         (1ull << 6)
+#define MCG_STATUS_RIPV 1               /* the interrupted code can carry on */
+
+static uint64_t rdmsr64(uint32_t msr) {
+    uint32_t low, high;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+static void wrmsr64(uint32_t msr, uint64_t value) {
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)));
+}
+
+/* What each CPU's debug and machine check handlers saw. Like the NMI
+   reports, the handlers only write it down; the traps command prints. */
+struct trap_record {
+    uint64_t debug_count, debug_rip, debug_gs;
+    bool debug_user;
+    uint64_t mce_count, mce_bank, mce_status, mcg_status;
+};
+static struct trap_record traps[MAX_CPUS];
+
+void mce_init_cpu(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    if (!(edx & (1u << 7)) || !(edx & (1u << 14))) return;     /* no MCE or MCA */
+    uint64_t cap = rdmsr64(MSR_MCG_CAP);
+    if (cap & (1u << 8)) wrmsr64(MSR_MCG_CTL, ~0ull);           /* MCG_CTL is there */
+    for (uint32_t bank = 0; bank < (cap & 0xFF); bank++) {
+        wrmsr64(MSR_MC0_CTL + 4 * bank, ~0ull);                 /* report every error */
+        wrmsr64(MSR_MC0_CTL + 4 * bank + 1, 0);                 /* clear old ones */
+    }
+    uint64_t cr4;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile ("mov %0, %%cr4" : : "r"(cr4 | CR4_MCE));
+}
+
+void debug_handler(struct nmi_frame *frame, uint64_t gs_before) {
+    struct trap_record *t = &traps[cpu_current()->index];
+    t->debug_count++;
+    t->debug_rip = frame->rip;
+    t->debug_user = (frame->cs & 3) == 3;
+    t->debug_gs = gs_before;
+    frame->rflags &= ~(1ull << 8);  /* clear the trap flag: one step is enough */
+}
+
+void machine_check_handler(struct nmi_frame *frame, uint64_t gs_before) {
+    (void)frame;
+    (void)gs_before;
+    struct trap_record *t = &traps[cpu_current()->index];
+    t->mce_count++;
+    t->mcg_status = rdmsr64(MSR_MCG_STATUS);
+    uint64_t banks = rdmsr64(MSR_MCG_CAP) & 0xFF;
+    for (uint32_t bank = 0; bank < banks; bank++) {
+        uint64_t status = rdmsr64(MSR_MC0_CTL + 4 * bank + 1);
+        if (status >> 63) {                     /* VAL: this bank has an error */
+            t->mce_bank = bank;
+            t->mce_status = status;
+            wrmsr64(MSR_MC0_CTL + 4 * bank + 1, 0);
+        }
+    }
+    if (!(t->mcg_status & MCG_STATUS_RIPV)) {
+        /* The CPU cannot say where to carry on: nothing to go back to. */
+        kprintf_error("\n*** KERNEL PANIC: machine check, bank %lu status 0x%016lx ***\nSystem halted.\n",
+                      t->mce_bank, t->mce_status);
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
+    /* Clear MCIP ("machine check in progress"): a second machine check
+       while it is set shuts the CPU down. */
+    wrmsr64(MSR_MCG_STATUS, 0);
+}
+
+void traps_report(void) {
+    for (int i = 0; i < cpu_count; i++) {
+        struct trap_record *t = &traps[i];
+        kprintf("  CPU %d: %lu NMIs, %lu debug exceptions, %lu machine checks\n",
+                i, cpus[i].nmis, t->debug_count, t->mce_count);
+        if (t->debug_count) {
+            kprintf("         last debug exception: %s at %p, GS base was %p\n",
+                    t->debug_user ? "user mode" : "kernel", (void *)t->debug_rip,
+                    (void *)t->debug_gs);
+        }
+        if (t->mce_count) {
+            kprintf("         last machine check: bank %lu, status 0x%016lx, MCG_STATUS 0x%lx\n",
+                    t->mce_bank, t->mce_status, t->mcg_status);
+        }
+    }
+}
+
 ```
 
 <ExampleFile path="step-45/src/nmi.c" />
@@ -409,6 +771,11 @@ void nmi_report_all(bool hang) {
 - **`nmi_handler`** only fills in this CPU's `struct nmi_report`: where it was (RIP), user or kernel (CS), whether interrupts were on (RFLAGS bit 9), the GS base that was loaded, and which thread it was running. An NMI it was not asked for is just counted.
 - **`hang_thread`** switches interrupts off and spins for up to 3 seconds, timed with the time-stamp counter (TSC), since no timer interrupt can reach it.
 - **`nmi_report_all`** measures the TSC's speed once against the timer, starts the hang thread if asked, sends each other CPU an NMI, waits up to 100 ms for their reports, and prints them.
+- **`nmi_nested_test`** sends CPU 1 (or 2) an NMI whose handler runs `int3`, a breakpoint. When the breakpoint has returned, it sends a second NMI while the first handler is still spinning, and reports whether the second waited.
+- **`mce_init_cpu`** sets CR4 bit 6 (MCE). Without it a machine check shuts the CPU down. It also asks every error-reporting bank to report every kind of error (`MCi_CTL`), and clears old reports.
+- **`debug_handler`** records where the debug exception came from, and clears the trap flag (RFLAGS bit 8) in the frame, so single-stepping stops after one instruction.
+- **`machine_check_handler`** finds the bank whose status has the valid bit (63) set, records and clears it. If `MCG_STATUS` has RIPV (bit 0), the interrupted code can carry on: it clears `MCG_STATUS`, since a second machine check while MCIP (bit 2) is set shuts the CPU down. Without RIPV there is nothing to return to, and it stops.
+- **`traps_report`** prints each CPU's counts.
 </What>
 <Why>
 **Why not print from the handler?** The NMI may have interrupted code that holds the console lock. If the handler then tried to take it, the CPU would wait for itself for ever. Linux's NMI backtrace works the same way: each CPU writes into a buffer, and one CPU prints.
@@ -444,14 +811,30 @@ Declare the entry with the other stubs:
 
 ```c title="src/idt.c"
 extern char nmi_entry[];          /* NMIs, with a paranoid entry (step 45, nmi.asm) */
+extern char debug_entry[], machine_check_entry[];   /* the same for vectors 1 and 18 */
 ```
 
-And in `idt_init`, before the `LAPIC_TIMER_VECTOR` line, replace the ordinary vector 2 gate from the loop with this one:
+And in `idt_init`, before the `LAPIC_TIMER_VECTOR` line, replace the ordinary gates for vectors 1, 2 and 18 from the loop with these:
 
 ```c title="src/idt.c (in idt_init)"
     /* NMIs (vector 2) get their own entry and their own stack, IST 2:
        one can arrive while the kernel stack is not set up yet (step 45). */
     idt_set(2, (uint64_t)nmi_entry, 2, INTERRUPT_GATE);
+    idt_set(1, (uint64_t)debug_entry, 3, INTERRUPT_GATE);            /* IST 3 */
+    idt_set(18, (uint64_t)machine_check_entry, 4, INTERRUPT_GATE);   /* IST 4 */
+```
+
+The breakpoint handler in `interrupt_dispatch` prints a message. Inside an NMI handler that could deadlock, so make it:
+
+```c title="src/idt.c (in interrupt_dispatch)"
+    /* A breakpoint (the int3 instruction) is harmless: report it and carry on. */
+    if (frame->vector == 3) {
+        /* Not inside an NMI handler, though: printing takes a lock, which
+           the code the NMI interrupted may hold (step 45). */
+        if (cpu_current()->in_nmi) return;
+        kprintf("Breakpoint at %p, continuing.\n", (void *)frame->rip);
+        return;
+    }
 ```
 
 ## Each program's FS and GS bases: src/thread.h and src/thread.c
@@ -507,12 +890,14 @@ In `src/main.c`, add `#include "nmi.h"`, and after the SMEP and SMAP message:
 ```c title="src/main.c (in kmain)"
     fsgsbase_init_cpu(true);                /* rdgsbase and friends, if the CPU has them (step 45) */
     kprintf("FSGSBASE %s.\n", fsgsbase_on ? "on" : "not supported");
+    mce_init_cpu();                         /* machine checks on (step 45) */
 ```
 
 In `src/cpu.c`, add `#include "nmi.h"`, and in `ap_main`, after `tlb_init_cpu();`:
 
 ```c title="src/cpu.c (in ap_main)"
     fsgsbase_init_cpu(fsgsbase_on);  /* the same FSGSBASE setting as the BSP (step 45) */
+    mce_init_cpu();             /* and machine checks */
 ```
 
 ## The commands: src/cmd_system.c
@@ -520,8 +905,18 @@ In `src/cpu.c`, add `#include "nmi.h"`, and in `ap_main`, after `tlb_init_cpu();
 Add `#include "nmi.h"` and `#include "smpcall.h"`, and these before `cmd_reboot`:
 
 ```c title="src/cmd_system.c"
-/* nmi [hang]: send every other CPU an NMI and show where it was (step 45). */
+/* nmi [hang | nested [unsafe]]: send every other CPU an NMI and show
+   where it was, or test an NMI arriving during an NMI (step 45). */
 static void cmd_nmi(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "nested") == 0) {
+        bool unsafe = argc == 3 && strcmp(argv[2], "unsafe") == 0;
+        if (argc > 3 || (argc == 3 && !unsafe)) {
+            shell_usage(argv[0]);
+            return;
+        }
+        nmi_nested_test(!unsafe);
+        return;
+    }
     bool hang = argc == 2 && strcmp(argv[1], "hang") == 0;
     if (argc > 2 || (argc == 2 && !hang)) {
         shell_usage(argv[0]);
@@ -532,6 +927,20 @@ static void cmd_nmi(int argc, char **argv) {
         return;
     }
     nmi_report_all(hang);
+}
+
+/* traps [step]: count the NMIs, debug exceptions and machine checks each
+   CPU has taken; with step, single-step one instruction first (step 45). */
+static void cmd_traps(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "step") == 0) {
+        /* Set the trap flag (bit 8 of RFLAGS): after the next instruction,
+           the CPU raises a debug exception. The handler clears it again. */
+        __asm__ volatile ("pushfq; orq $0x100, (%%rsp); popfq; nop" : : : "memory");
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    traps_report();
 }
 
 /* fsgsbase [on|off]: show or switch the FSGSBASE instructions (step 45). */
@@ -556,13 +965,15 @@ static void cmd_fsgsbase(int argc, char **argv) {
 And their rows, after `tlb`:
 
 ```c title="src/cmd_system.c (in the command table)"
-    { "nmi",    "nmi [hang]",        "ask every CPU what it is doing, by NMI",   NEEDS_NOTHING, cmd_nmi },
+    { "nmi",    "nmi [hang | nested [unsafe]]", "ask every CPU what it is doing, by NMI", NEEDS_NOTHING, cmd_nmi },
+    { "traps",  "traps [step]",      "count NMIs, debug exceptions, machine checks", NEEDS_NOTHING, cmd_traps },
     { "fsgsbase", "fsgsbase [on|off]", "show or switch the FSGSBASE instructions", NEEDS_NOTHING, cmd_fsgsbase },
 ```
 
 <CodeInfo>
 <What>
-- **`nmi`** asks every CPU; **`nmi hang`** first makes one CPU spin with interrupts off.
+- **`nmi`** asks every CPU; **`nmi hang`** first makes one CPU spin with interrupts off; **`nmi nested`** runs the nested NMI test.
+- **`traps`** prints the counts; **`traps step`** first sets the trap flag, so the CPU raises a debug exception after the next instruction.
 - **`fsgsbase on|off`** changes CR4 on this CPU and, through `smp_call_others` (step 38), on every other one, so both kinds of paranoid entry can be tried.
 </What>
 </CodeInfo>
@@ -594,9 +1005,27 @@ int main(void) {
 }
 ```
 
+## A second test program: user/trap.c
+
+```c title="user/trap.c"
+/* trap: raise a debug exception from user mode by setting the trap flag
+   (step 45). Its stub must swapgs, like any entry from user mode; the
+   paranoid entry finds that out by reading the GS base. */
+#include "syscall.h"
+
+int main(void) {
+    print("trap: single-stepping one instruction...\n");
+    /* Bit 8 of RFLAGS, the trap flag: after the next instruction the CPU
+       raises a debug exception. Programs may set it themselves. */
+    __asm__ volatile ("pushfq; orq $0x100, (%%rsp); popfq; nop" : : : "memory");
+    print("trap: back in the program\n");
+    return 0;
+}
+```
+
 ## Build and run
 
-Rebuild the disk so it has `gsbase` (`rm root.img; make root.img`), then `make run`:
+Rebuild the disk so it has `gsbase` and `trap` (`rm root.img; make root.img`), then `make run`:
 
 <Checkpoint>
 ```text
@@ -661,6 +1090,59 @@ NMI entry: read IA32_GS_BASE, swapgs if it is not the kernel's
          GS base was 0xffffffff8007e780: the kernel's
 ```
 
+Now the new tests. A machine check comes from hardware, but QEMU can fake one: press Ctrl+Alt+2 in the QEMU window to reach its monitor, type `mce 2 1 0xb000000000000000 5 0 0` (CPU 2, bank 1, an uncorrected error, with RIPV and MCIP set) and press Enter, then Ctrl+Alt+1 to come back.
+
+<Checkpoint>
+```text
+root:/home> nmi nested
+  CPU 1: in its NMI handler, hit a breakpoint and came back
+  CPU 1: got a second NMI while the first was still running
+  CPU 1: the second NMI waited until the first one had returned
+root:/home> traps step
+  CPU 0: 0 NMIs, 1 debug exceptions, 0 machine checks
+         last debug exception: kernel at 0xffffffff80005fe9, GS base was 0xffffffff80075370
+  CPU 1: 2 NMIs, 0 debug exceptions, 0 machine checks
+  CPU 2: 0 NMIs, 0 debug exceptions, 0 machine checks
+  CPU 3: 0 NMIs, 0 debug exceptions, 0 machine checks
+root:/home> run trap
+trap: single-stepping one instruction...
+trap: back in the program
+```
+
+(Now the `mce` command in QEMU's monitor.)
+
+```text
+root:/home> traps
+  CPU 0: 0 NMIs, 1 debug exceptions, 0 machine checks
+         last debug exception: kernel at 0xffffffff80005fe9, GS base was 0xffffffff80075370
+  CPU 1: 2 NMIs, 1 debug exceptions, 0 machine checks
+         last debug exception: user mode at 0x0000000000400050, GS base was 0x0000000000000000
+  CPU 2: 0 NMIs, 0 debug exceptions, 1 machine checks
+         last machine check: bank 1, status 0xb000000000000000, MCG_STATUS 0x5
+  CPU 3: 0 NMIs, 0 debug exceptions, 0 machine checks
+```
+
+- CPU 1's second NMI arrived while the first was still spinning, but the CPU held it back until the first NMI's own `iretq`: the breakpoint returned without `iretq`.
+- The single step in the kernel, and the one in `trap` from user mode, both reached the paranoid `#DB` entry. From user mode, the GS base was the program's 0, so it swapped. Your addresses will differ.
+- The machine check reached CPU 2 on its own stack, and it carried on, because QEMU set RIPV.
+</Checkpoint>
+
+<Callout type="tip" title="Try it: without the safe return">
+`nmi nested unsafe` runs the same test with the breakpoint returning with `iretq`, as an ordinary exception does. Do it last: it stops CPU 1 for good.
+
+```text
+root:/home> nmi nested unsafe
+
+*** KERNEL PANIC on CPU 1: an NMI arrived inside an NMI handler ***
+The breakpoint's iretq let it in early, and its frame went over
+the first NMI's frame on the same IST stack.
+CPU 1 halted.
+  CPU 1: in its NMI handler, hit a breakpoint and came back
+  CPU 1: got a second NMI while the first was still running
+  CPU 1: the second NMI was not handled
+```
+</Callout>
+
 <Callout type="danger" title="If something goes wrong">
 - **A triple fault on the first `nmi`**: the IST 2 stack is not set in each CPU's TSS, or the IDT entry for vector 2 does not ask for IST 2.
 - **A page fault in `nmi_handler` reading through GS**: the paranoid entry did not load the kernel's GS. Check the offset of the `struct cpu` pointer (`rsp + 160`) against where `gdt.c` stored it.
@@ -668,10 +1150,13 @@ NMI entry: read IA32_GS_BASE, swapgs if it is not the kernel's
 - **`gsbase` loses its value after a few seconds**: the scheduler does not save and load `MSR_KERNEL_GS_BASE` per thread.
 - **"Invalid opcode" from `gsbase` with FSGSBASE on**: QEMU needs `+fsgsbase`, and every CPU needs CR4 bit 16 (APs copy the BSP's setting in `ap_main`).
 - **`nmi hang` freezes the shell for 3 seconds**: the hang thread ran on the shell's own CPU; the wait must not sleep.
+- **`nmi nested` panics without `unsafe`**: `common_stub` is not checking `in_nmi`, or `CPU_IN_NMI` in `nmi.asm` does not match the offset in `struct cpu` (the `_Static_assert` in `cpu.c` checks it).
+- **`traps step` hangs, repeating debug exceptions**: `debug_handler` must clear the trap flag in the saved RFLAGS.
+- **QEMU resets on the `mce` command**: CR4.MCE is not set on that CPU, or a second machine check arrived while `MCG_STATUS` still had MCIP set.
 </Callout>
 
 <Callout type="note" title="What real kernels add">
-An exception **inside** an NMI handler (a page fault, a breakpoint) ends with `iretq`, which re-enables NMIs early, so a second NMI can then arrive on the same IST stack and overwrite the first one's frame. Linux's NMI entry detects this with a carefully built "nested NMI" frame copy; our handler avoids anything that could fault. Linux also uses paranoid entries for machine checks (`#MC`) and debug exceptions (`#DB`), which can also arrive in the entry window, and gives each its own IST stack. The **FRED** extension on the newest Intel CPUs replaces this whole IDT, IST and `swapgs` design with new event delivery and return instructions that switch the GS base themselves.
+Linux does let exceptions inside an NMI handler return with `iretq`, and handles the nested NMI that can follow: its NMI entry keeps copies of the frame on the NMI stack, and a nested NMI only marks the first one to run again. That allows NMI handlers to take page faults, which ours must still avoid if they could happen on an IST stack in use. Linux's machine check handler also decides per error whether to kill a program, take a page offline, or panic, and many errors arrive as corrected-error interrupts instead of `#MC`. The **FRED** extension on the newest Intel CPUs replaces this whole IDT, IST and `swapgs` design with new event delivery and return instructions that switch the GS base themselves.
 </Callout>
 
 ## What have we learned?
@@ -682,6 +1167,8 @@ An exception **inside** an NMI handler (a page fault, a breakpoint) ends with `i
 - NMIs get their own IST stack, with a way to find this CPU's data that does not use GS.
 - Letting programs use FSGSBASE makes their FS and GS bases part of the state the scheduler saves.
 - One CPU can send NMIs to ask every other CPU what it is doing, even with interrupts off.
+- Any `iretq` lets the next NMI in, so an exception that returns into an NMI handler uses `popfq` and `ret` instead.
+- Debug exceptions and machine checks can arrive in the same entry window, so they get paranoid entries and IST stacks too.
 </Summary>
 
 This is the end of Advanced 3, and of the guide so far. Your kernel now sends interrupts straight to the CPU that should handle them, keeps the TLB warm across switches, and handles the one interrupt that nothing can block. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.

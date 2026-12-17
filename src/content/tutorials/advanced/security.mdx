@@ -85,7 +85,7 @@ With SMAP on, your `copy_from_user` must execute `stac` before touching user mem
 ## Further defences
 
 - **KASLR** (kernel address space layout randomisation): load the kernel at a different address each boot, so an attacker cannot hard-code addresses. Limine can do this for a relocatable (PIE) kernel.
-- **Stack canaries:** compile with `-fstack-protector-strong`; the compiler puts a secret value before the return address and checks it before returning. You provide `__stack_chk_guard` and `__stack_chk_fail`.
+- **Stack canaries:** compile with `-fstack-protector-strong`; the compiler puts a secret value before the return address and checks it before returning. You provide `__stack_chk_fail`, and the canary itself: one global `__stack_chk_guard`, or, as Linux does, a per-CPU slot that the scheduler fills with each thread's own canary.
 - **Guard pages:** leave an unmapped page below each kernel stack, so an overflow faults instead of silently corrupting the neighbour.
 - **Speculative execution attacks** (Spectre, Meltdown and their relatives): the CPU runs instructions ahead of time and leaves traces in the cache. Mitigations include separate page tables for user and kernel (KPTI) and barriers at bounds checks. These are deep topics; read the Linux documentation in the sources when you get there.
 

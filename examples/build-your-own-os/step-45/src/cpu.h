@@ -20,6 +20,8 @@ struct run_queue {
 struct cpu {
     struct cpu *self;           /* points to itself: gs:0 reads it (step 32)   */
     uint64_t stack_top;         /* an AP's first kernel stack; smp.asm reads it */
+    uint64_t stack_canary;      /* the running thread's canary: gs:16 (step 40) */
+    int in_nmi;                 /* inside the NMI handler? nmi.asm, gs:24 (step 45) */
     int index;                  /* 0 is the CPU that booted, the BSP           */
     uint32_t lapic_id;          /* its local APIC's ID: how hardware names it  */
     volatile bool online;       /* has it started running our code?           */
@@ -44,6 +46,8 @@ struct cpu {
     struct tss tss;             /* ... and TSS                                  */
     uint8_t fault_stack[8192] __attribute__((aligned(16)));   /* for double faults (8 KiB from step 40) */
     uint8_t nmi_stack[4096] __attribute__((aligned(16)));     /* for NMIs: IST 2 (step 45) */
+    uint8_t debug_stack[4096] __attribute__((aligned(16)));   /* debug exceptions: IST 3 */
+    uint8_t mce_stack[4096] __attribute__((aligned(16)));     /* machine checks: IST 4   */
     uint64_t nmis;              /* NMIs it has received (step 45)              */
 };
 

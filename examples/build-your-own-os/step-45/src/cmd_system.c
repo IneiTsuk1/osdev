@@ -554,6 +554,14 @@ static void greet_thread(void *arg) {
     kprintf("Hello, %s!\n", name);
 }                                       /* the canary check runs here */
 
+/* canary: every thread's canary. A real kernel keeps them secret; we show
+   them to see that each thread has its own (step 40). */
+static void cmd_canary(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    thread_list_canaries();
+}
+
 static void cmd_smash(int argc, char **argv) {
     if (argc != 2) {
         shell_usage(argv[0]);
@@ -601,8 +609,18 @@ static void cmd_tlb(int argc, char **argv) {
     kprintf("Kernel TLB shootdowns (step 38): %lu\n", tlb_shootdown_count());
 }
 
-/* nmi [hang]: send every other CPU an NMI and show where it was (step 45). */
+/* nmi [hang | nested [unsafe]]: send every other CPU an NMI and show
+   where it was, or test an NMI arriving during an NMI (step 45). */
 static void cmd_nmi(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "nested") == 0) {
+        bool unsafe = argc == 3 && strcmp(argv[2], "unsafe") == 0;
+        if (argc > 3 || (argc == 3 && !unsafe)) {
+            shell_usage(argv[0]);
+            return;
+        }
+        nmi_nested_test(!unsafe);
+        return;
+    }
     bool hang = argc == 2 && strcmp(argv[1], "hang") == 0;
     if (argc > 2 || (argc == 2 && !hang)) {
         shell_usage(argv[0]);
@@ -613,6 +631,20 @@ static void cmd_nmi(int argc, char **argv) {
         return;
     }
     nmi_report_all(hang);
+}
+
+/* traps [step]: count the NMIs, debug exceptions and machine checks each
+   CPU has taken; with step, single-step one instruction first (step 45). */
+static void cmd_traps(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "step") == 0) {
+        /* Set the trap flag (bit 8 of RFLAGS): after the next instruction,
+           the CPU raises a debug exception. The handler clears it again. */
+        __asm__ volatile ("pushfq; orq $0x100, (%%rsp); popfq; nop" : : : "memory");
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    traps_report();
 }
 
 /* fsgsbase [on|off]: show or switch the FSGSBASE instructions (step 45). */
@@ -666,12 +698,14 @@ const struct command system_commands[] = {
     { "tlbdemo", "tlbdemo",          "show a stale TLB entry on another CPU",    NEEDS_NOTHING, cmd_tlbdemo },
     { "overflow", "overflow",        "overflow a kernel thread's stack",         NEEDS_NOTHING, cmd_overflow },
     { "smash",  "smash NAME",        "overflow a buffer on a kernel stack",      NEEDS_NOTHING, cmd_smash },
+    { "canary", "canary",            "show each thread's stack canary",          NEEDS_NOTHING, cmd_canary },
     { "aslr",   "aslr [on|off]",     "show or switch stack randomisation",       NEEDS_NOTHING, cmd_aslr },
     { "msi",    "msi [CPU]",         "raise the edu card's MSI on each CPU",     NEEDS_NOTHING, cmd_msi },
     { "queues", "queues [QUEUE CPU]", "raise the network card's MSI-X interrupts", NEEDS_NOTHING, cmd_queues },
     { "irqbalance", "irqbalance [on|off]", "spread interrupts over the CPUs",    NEEDS_NOTHING, cmd_irqbalance },
     { "tlb",    "tlb",               "show PCID and TLB flush counts",           NEEDS_NOTHING, cmd_tlb },
-    { "nmi",    "nmi [hang]",        "ask every CPU what it is doing, by NMI",   NEEDS_NOTHING, cmd_nmi },
+    { "nmi",    "nmi [hang | nested [unsafe]]", "ask every CPU what it is doing, by NMI", NEEDS_NOTHING, cmd_nmi },
+    { "traps",  "traps [step]",      "count NMIs, debug exceptions, machine checks", NEEDS_NOTHING, cmd_traps },
     { "fsgsbase", "fsgsbase [on|off]", "show or switch the FSGSBASE instructions", NEEDS_NOTHING, cmd_fsgsbase },
     { "protect", "protect [on|off]", "show or switch SMEP and SMAP",             NEEDS_NOTHING, cmd_protect },
     { "reboot", "reboot",            "restart the computer",                     NEEDS_NOTHING, cmd_reboot },

@@ -115,7 +115,9 @@ static void show_memory_map(struct limine_memmap_response *memmap) {
 
 /* ---- Entry point -------------------------------------------------------- */
 
-void kmain(void) {
+/* No canary check in kmain: it starts before canary_init has set one up,
+   and it never returns, so a check would never run anyway (step 40). */
+__attribute__((no_stack_protector)) void kmain(void) {
     if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
         halt();
     }
@@ -123,7 +125,7 @@ void kmain(void) {
     const char *canary_source = canary_init();   /* a random stack canary (step 40) */
     serial_init();
     kprintf("Hello from my kernel!\n");
-    kprintf("Stack canary: picked at random by %s.\n", canary_source);
+    kprintf("Stack canaries: one per thread, picked at random by %s.\n", canary_source);
     kprintf("kmain is at %p\n", (void *)kmain);
 
     if (framebuffer_request.response == NULL ||
@@ -150,6 +152,7 @@ void kmain(void) {
             smap_supported ? "on" : "not supported");
     fsgsbase_init_cpu(true);                /* rdgsbase and friends, if the CPU has them (step 45) */
     kprintf("FSGSBASE %s.\n", fsgsbase_on ? "on" : "not supported");
+    mce_init_cpu();                         /* machine checks on (step 45) */
 
     if (memmap_request.response == NULL || hhdm_request.response == NULL) {
         kprintf("Limine did not give us a memory map.\n");

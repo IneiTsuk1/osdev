@@ -33,6 +33,7 @@ struct thread {
     struct thread *wait_next;   /* the next waiter for the same mutex (step 36) */
     uint64_t wake_tick;         /* when a sleeping thread wakes up */
     uint64_t address_space;     /* its CR3 value; 0 means the kernel's */
+    uint64_t stack_canary;      /* its own stack canary (step 40) */
     uint64_t user_stack_top;    /* a program's random stack top (step 41) */
     void (*entry)(void *);      /* the function the thread runs */
     void *arg;
@@ -118,6 +119,9 @@ int threads_alive(void);
 
 /* Print a line for every thread. */
 void thread_list(void);
+
+/* List every thread's stack canary, for the canary command (step 40). */
+void thread_list_canaries(void);
 
 /* Copy the name of the thread running on `cpu` into `name` (16 bytes). */
 void thread_running_on(int cpu, char *name);

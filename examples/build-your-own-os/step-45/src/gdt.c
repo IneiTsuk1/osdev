@@ -8,7 +8,10 @@ struct __attribute__((packed)) gdt_pointer {
     uint64_t base;
 };
 
-void gdt_load(struct cpu *cpu) {
+/* No canary check in here: loading a selector into GS sets the GS base
+   to 0, so gs:16, where the canary lives, is not readable until we set
+   the base again at the end (step 40). */
+__attribute__((no_stack_protector)) void gdt_load(struct cpu *cpu) {
     uint64_t *gdt = cpu->gdt;
     struct tss *tss = &cpu->tss;
     gdt[0] = 0;                        /* the CPU requires an empty first entry */
@@ -26,6 +29,14 @@ void gdt_load(struct cpu *cpu) {
     uint64_t nmi_top = (uint64_t)cpu->nmi_stack + sizeof(cpu->nmi_stack);
     *(struct cpu **)(nmi_top - 16) = cpu;
     tss->ist[1] = nmi_top - 16;
+    /* The same for debug exceptions (IST 3) and machine checks (IST 4),
+       which can also arrive before a stub's swapgs. */
+    uint64_t debug_top = (uint64_t)cpu->debug_stack + sizeof(cpu->debug_stack);
+    *(struct cpu **)(debug_top - 16) = cpu;
+    tss->ist[2] = debug_top - 16;
+    uint64_t mce_top = (uint64_t)cpu->mce_stack + sizeof(cpu->mce_stack);
+    *(struct cpu **)(mce_top - 16) = cpu;
+    tss->ist[3] = mce_top - 16;
     tss->iopb_offset = sizeof(*tss);
 
     /* The TSS descriptor is 16 bytes, so it fills entries 5 and 6. */
@@ -61,6 +72,7 @@ void gdt_load(struct cpu *cpu) {
         "mov $0x28, %%ax\n\t"
         "ltr %%ax\n\t"
         : : "m"(pointer) : "rax", "memory");
+    cpu_set_gs(cpu);        /* GS points at this CPU again (step 40) */
 }
 
 void tss_set_rsp0(uint64_t stack_top) {
