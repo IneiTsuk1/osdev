@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.17.0
+
+Build your own OS: a new part, Advanced 4, talk to the network (steps 46 to 49).
+
+- Step 46 gives QEMU's e1000e card receive and transmit rings of DMA descriptors, wakes a net thread from the receive queue's MSI-X interrupt, and adds Ethernet and ARP. New commands `ifconfig` and `arp`
+- Step 47 adds IPv4 with the Internet checksum, next-hop choice through the gateway, and ICMP echo, so `ping` works both ways (tested with two QEMUs on a socket network). The Makefile's network options move into a `NIC` variable. New command `ping`, and `ifconfig IP`
+- Step 48 adds UDP with port handlers, a DHCP client that runs at boot, and an echo service on port 7 reachable from the host through `hostfwd`. New commands `dhcp` and `udpsend`
+- Step 49 adds a small server-only TCP (handshake, window, retransmission with a doubling timeout, FIN in both directions) and a web server that serves `/www` and a `/status` page, tested with curl and a browser. New command `netstat`
+- Step 45 now points to Advanced 4, and the Networking lesson links to it
+- Book pointers for the new steps on the Resources page
+
 ## 0.16.0
 
 Two more "What real kernels add" ideas, built into existing steps.

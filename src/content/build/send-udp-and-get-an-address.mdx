@@ -1,0 +1,778 @@
+---
+title: "Step 48: Send UDP and get an address with DHCP"
+description: "Add UDP ports on top of IPv4, with the pseudo-header checksum, then use UDP to ask the network for an address with DHCP at boot, run an echo service, and trade datagrams with programs on your own PC."
+type: guide
+difficulty: advanced
+category: network
+order: 48
+estimatedTime: 80
+architecture: x86-64
+prerequisites:
+  - ping-other-machines
+related:
+  - networking
+sources:
+  - title: RFC 768 – User Datagram Protocol
+    url: https://www.rfc-editor.org/rfc/rfc768
+  - title: RFC 2131 – Dynamic Host Configuration Protocol
+    url: https://www.rfc-editor.org/rfc/rfc2131
+  - title: RFC 2132 – DHCP Options and BOOTP Vendor Extensions
+    url: https://www.rfc-editor.org/rfc/rfc2132
+  - title: RFC 862 – Echo Protocol
+    url: https://www.rfc-editor.org/rfc/rfc862
+  - title: QEMU documentation – Network emulation (hostfwd)
+    url: https://www.qemu.org/docs/master/system/devices/net.html
+---
+
+<LearningObjectives title="In this step you will">
+- Add **UDP**: ports, so that one machine can run many services, and datagrams that arrive whole or not at all.
+- Compute a checksum that also covers a **pseudo-header** of IP addresses.
+- Let the kernel **bind** a port to a handler, and run an **echo service** on port 7.
+- Ask the network for our address, netmask, gateway and DNS server with **DHCP**, at boot.
+- Forward a port from your PC into QEMU, and trade datagrams with `nc` on your PC.
+</LearningObjectives>
+
+## UDP: ports and datagrams
+
+IP gets a packet to a machine. **UDP**, the User Datagram Protocol, gets it to one **program** (or service) on that machine, chosen by a 16-bit **port** number. Its header is just 8 bytes:
+
+| Bytes | Field |
+| --- | --- |
+| 0-1 | source port: where answers should go |
+| 2-3 | destination port: which service this is for |
+| 4-5 | length: header and data |
+| 6-7 | checksum (0 means "not computed") |
+
+UDP adds nothing else. A **datagram** arrives whole or not at all, maybe out of order, maybe twice. That is enough for many jobs: a question and its answer (DHCP, DNS), or live data where a late packet is useless anyway (games, voice).
+
+### The pseudo-header
+
+The UDP checksum covers the header and data, and also a **pseudo-header** that is never sent: the source and destination IP addresses, the protocol number (17) and the UDP length. That way, a datagram delivered to the wrong address fails its checksum. Our `ip_checksum` takes the pseudo-header's sum as its starting value, so nothing has to be copied in front of the data.
+
+## DHCP: ask for an address
+
+Until now the kernel used 10.0.2.15 because we wrote it into the code. On a real network, a **DHCP server** hands out addresses. The client has no address yet, so it talks from address 0.0.0.0 to the broadcast address 255.255.255.255, from UDP port 68 to port 67. A DHCP message is an older protocol's (BOOTP's) fixed layout followed by **options**, each a code, a length and a value.
+
+<Diagram caption="Getting an address with DHCP: four messages." chart={`
+sequenceDiagram
+  participant K as Our kernel (no address yet)
+  participant S as DHCP server (QEMU, 10.0.2.2)
+  K->>S: DISCOVER (broadcast): is there a DHCP server?
+  S->>K: OFFER: you can have 10.0.2.15, with netmask, router, DNS and lease
+  K->>S: REQUEST (broadcast): I take 10.0.2.15 from 10.0.2.2
+  S->>K: ACK: 10.0.2.15 is yours for 86400 seconds
+`} />
+
+The REQUEST is broadcast too, so that any other server that made an offer learns it was not taken. Every message carries the same random **transaction ID** (`xid`), so we know which answers are ours. The address is only lent, for the **lease** time; a full client asks again before the lease runs out. QEMU's lease is a day, so we leave renewal to the `dhcp` command.
+
+## Talking to your PC
+
+QEMU's user network lets the guest start conversations, but your PC cannot reach into it on its own. `hostfwd` opens a port on your PC and forwards it to one inside: with `hostfwd=udp::5555-:7`, a datagram sent to port 5555 on your PC arrives at port 7 in our kernel, as if from 10.0.2.2. The other way, a datagram our kernel sends to 10.0.2.2 goes to your PC's own address (127.0.0.1), on the same port.
+
+<LearnMore slugs={['networking']} />
+
+## UDP: src/udp.h and src/udp.c
+
+Create `src/udp.h`:
+
+```c title="src/udp.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "ip.h"
+
+/* UDP (step 48): ports on top of IPv4, one datagram at a time. */
+
+struct udp_header {
+    uint16_t source_port;
+    uint16_t destination_port;
+    uint16_t length;                /* header and data, in bytes */
+    uint16_t checksum;              /* 0 means "not computed"   */
+} __attribute__((packed));
+
+#define UDP_HEADER sizeof(struct udp_header)
+#define UDP_PAYLOAD_OFFSET (IP_PAYLOAD_OFFSET + UDP_HEADER)
+#define UDP_PAYLOAD_MAX    (IP_PAYLOAD_MAX - UDP_HEADER)
+
+/* Called on the net thread with each datagram that arrives for a port. */
+typedef void (*udp_handler)(ip_addr from, uint16_t from_port, const uint8_t *data, size_t length);
+
+/* Deliver datagrams for `port` to `handler`. False if the port is taken
+   or the table is full. udp_unbind gives the port back. */
+bool udp_bind(uint16_t port, udp_handler handler);
+void udp_unbind(uint16_t port);
+
+/* Send `length` bytes, at UDP_PAYLOAD_OFFSET in `frame`. */
+bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, size_t length);
+
+/* A received UDP datagram, from ip_receive. */
+void udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+
+/* The echo service on port 7: sends every datagram straight back. */
+void udp_echo_init(void);
+uint64_t udp_echoed(void);
+```
+
+And `src/udp.c`:
+
+```c title="src/udp.c"
+#include "udp.h"
+#include "e1000e.h"
+#include "lock.h"
+#include "string.h"
+
+/* ---- Ports -------------------------------------------------------------------- */
+
+#define MAX_BINDINGS 8
+
+static struct {
+    uint16_t port;                  /* 0: free slot */
+    udp_handler handler;
+} bindings[MAX_BINDINGS];
+static struct lock bindings_lock;
+
+bool udp_bind(uint16_t port, udp_handler handler) {
+    if (port == 0) return false;
+    lock_acquire(&bindings_lock);
+    int free_slot = -1;
+    for (int i = 0; i < MAX_BINDINGS; i++) {
+        if (bindings[i].port == port) free_slot = -2;          /* taken */
+        if (bindings[i].port == 0 && free_slot == -1) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        bindings[free_slot].handler = handler;
+        bindings[free_slot].port = port;
+    }
+    lock_release(&bindings_lock);
+    return free_slot >= 0;
+}
+
+void udp_unbind(uint16_t port) {
+    lock_acquire(&bindings_lock);
+    for (int i = 0; i < MAX_BINDINGS; i++) {
+        if (bindings[i].port == port) bindings[i].port = 0;
+    }
+    lock_release(&bindings_lock);
+}
+
+static udp_handler find_handler(uint16_t port) {
+    udp_handler handler = NULL;
+    lock_acquire(&bindings_lock);
+    for (int i = 0; i < MAX_BINDINGS; i++) {
+        if (bindings[i].port == port) handler = bindings[i].handler;
+    }
+    lock_release(&bindings_lock);
+    return handler;
+}
+
+/* ---- Sending and receiving ---------------------------------------------------- */
+
+/* The UDP checksum also covers a "pseudo-header": both addresses, the
+   protocol and the length. Its sum is where ip_checksum starts. */
+static uint32_t pseudo_header(ip_addr from, ip_addr to, size_t udp_length) {
+    return (from >> 16) + (from & 0xFFFF) + (to >> 16) + (to & 0xFFFF) +
+           IP_PROTOCOL_UDP + (uint32_t)udp_length;
+}
+
+bool udp_send(ip_addr to, uint16_t from_port, uint16_t to_port, uint8_t *frame, size_t length) {
+    if (length > UDP_PAYLOAD_MAX) return false;
+    struct udp_header *h = (struct udp_header *)(frame + IP_PAYLOAD_OFFSET);
+    size_t udp_length = UDP_HEADER + length;
+    h->source_port = htons(from_port);
+    h->destination_port = htons(to_port);
+    h->length = htons(udp_length);
+    h->checksum = 0;
+    uint16_t sum = ip_checksum(h, udp_length, pseudo_header(net.address, to, udp_length));
+    h->checksum = sum == 0 ? 0xFFFF : sum;         /* 0 would mean "none" */
+    return ip_send(to, IP_PROTOCOL_UDP, frame, udp_length);
+}
+
+void udp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
+    if (length < UDP_HEADER) return;
+    const struct udp_header *h = (const struct udp_header *)data;
+    size_t udp_length = ntohs(h->length);
+    if (udp_length < UDP_HEADER || udp_length > length) return;
+    if (h->checksum != 0 && ip_checksum(data, udp_length, pseudo_header(from, to, udp_length)) != 0) {
+        return;                                     /* damaged on the way */
+    }
+    udp_handler handler = find_handler(ntohs(h->destination_port));
+    /* Nobody listening: a real stack answers with ICMP "port unreachable".
+       We just drop it. */
+    if (handler != NULL) {
+        handler(from, ntohs(h->source_port), data + UDP_HEADER, udp_length - UDP_HEADER);
+    }
+}
+
+/* ---- The echo service (RFC 862) ------------------------------------------------ */
+
+static uint64_t echoed;
+
+static void echo(ip_addr from, uint16_t from_port, const uint8_t *data, size_t length) {
+    uint8_t frame[FRAME_MAX];
+    memcpy(frame + UDP_PAYLOAD_OFFSET, data, length);
+    if (udp_send(from, 7, from_port, frame, length)) echoed++;
+}
+
+void udp_echo_init(void) {
+    udp_bind(7, echo);
+}
+
+uint64_t udp_echoed(void) {
+    return echoed;
+}
+```
+
+<CodeInfo>
+<What>
+- **`udp_bind`** records a handler for a port in a small table, under a lock; `udp_unbind` frees the port again.
+- **`pseudo_header`** sums the pseudo-header's 16-bit words: both addresses (two words each), the protocol and the length.
+- **`udp_send`** fills in the header, computes the checksum with the pseudo-header, and sends through `ip_send`. A checksum that comes out as 0 is sent as `0xFFFF`, since 0 means "no checksum" (the two are the same number in ones' complement).
+- **`udp_receive`** checks the length and, if the sender computed one, the checksum, and calls the handler bound to the destination port.
+- **`echo`** sends every datagram back to the port it came from. That is the whole Echo Protocol (RFC 862).
+</What>
+<Why>
+**Why handlers instead of sockets?** A socket would let a program wait for data. Our users here are kernel code, which can just as well be called with the data on the net thread. Step 49 shows the other way, a server thread that waits.
+
+**Why does the echo handler not wait for ARP?** It runs on the net thread, where `arp_resolve` cannot wait (step 47). It does not need to: `ip_receive` has just learned the sender's MAC.
+</Why>
+</CodeInfo>
+
+## Receiving UDP, and accepting packets with no address: src/ip.c
+
+In `src/ip.c`, include `udp.h`:
+
+```c title="src/ip.c"
+#include "udp.h"
+```
+
+In `ip_receive`, replace the "not for us" test and the line that learns MAC addresses with:
+
+```c title="src/ip.c"
+    /* Not for us? While we have no address yet (DHCP, step 48), we take
+       everything: the server's offer is for an address we don't have. */
+    if (net.address != 0 && to != net.address && to != 0xFFFFFFFF) return;
+    /* A neighbour on our network sent this: remember its MAC, so that the
+       answer needs no ARP. */
+    if (net.address != 0 && (from & net.netmask) == (net.address & net.netmask)) {
+        arp_remember(from, source_mac);
+    }
+```
+
+and pass UDP on, after ICMP:
+
+```c title="src/ip.c"
+    case IP_PROTOCOL_UDP: udp_receive(from, to, payload, payload_length); break;   /* step 48 */
+```
+
+<CodeInfo>
+<What>
+- While `net.address` is 0 (DHCP is running), `ip_receive` accepts packets for any address, and learns no MAC addresses.
+- UDP packets go to `udp_receive`, with both addresses for the pseudo-header.
+</What>
+<Why>
+**Why accept everything without an address?** A DHCP server may send its OFFER to the address it is offering, which is not ours yet. We set the "broadcast" flag in our messages, asking the server to broadcast its answers, but not every server honours it.
+</Why>
+</CodeInfo>
+
+## DHCP: src/net.h, src/dhcp.h and src/dhcp.c
+
+In `src/net.h`, add two fields to the end of `struct net_config`:
+
+```c title="src/net.h"
+    ip_addr dns;                    /* who turns names into addresses (step 48) */
+    uint32_t lease_seconds;         /* how long DHCP lent us the address (0: not from DHCP) */
+```
+
+In `src/net.c`, the comment above `net` changes, since these values are now only a fallback:
+
+```c title="src/net.c"
+/* QEMU's "user" network: QEMU itself plays a router at 10.0.2.2, and
+   hands out 10.0.2.15 to the first machine that asks. Since step 48 we
+   ask, with DHCP; these are only used if nobody answers. */
+```
+
+Create `src/dhcp.h`:
+
+```c title="src/dhcp.h"
+#pragma once
+#include <stdbool.h>
+
+/* DHCP (step 48): ask the network for an address, a netmask, a gateway
+   and a DNS server, instead of building them into the kernel. Fills in
+   `net` and returns true, or leaves it alone and returns false. Prints
+   what it got. Waits, so call it from a thread, not the net thread. */
+bool dhcp_configure(void);
+```
+
+And `src/dhcp.c`:
+
+```c title="src/dhcp.c"
+#include "dhcp.h"
+#include "udp.h"
+#include "e1000e.h"
+#include "print.h"
+#include "random.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+/* A DHCP message is a BOOTP message (RFC 951) with options (RFC 2131,
+   RFC 2132). The client talks from port 68 to the server's port 67. */
+struct dhcp_message {
+    uint8_t op;                     /* 1: request (from us), 2: reply   */
+    uint8_t htype;                  /* 1: Ethernet                     */
+    uint8_t hlen;                   /* 6: bytes in a MAC address       */
+    uint8_t hops;
+    uint32_t xid;                   /* our random number, to match replies */
+    uint16_t secs;
+    uint16_t flags;                 /* 0x8000: please broadcast the reply */
+    uint32_t ciaddr;                /* our address, if we already have one */
+    uint32_t yiaddr;                /* "your address": what the server offers */
+    uint32_t siaddr;
+    uint32_t giaddr;
+    uint8_t chaddr[16];             /* our MAC, then zeros             */
+    uint8_t sname[64];
+    uint8_t file[128];
+    uint32_t magic;                 /* 99.130.83.99: options follow    */
+    uint8_t options[];
+} __attribute__((packed));
+
+#define DHCP_MAGIC 0x63825363
+#define CLIENT_PORT 68
+#define SERVER_PORT 67
+
+/* Option codes. Each option is: code, length, that many bytes. */
+#define OPTION_PAD          0
+#define OPTION_NETMASK      1
+#define OPTION_ROUTER       3
+#define OPTION_DNS          6
+#define OPTION_REQUESTED_IP 50
+#define OPTION_LEASE_TIME   51
+#define OPTION_MESSAGE_TYPE 53
+#define OPTION_SERVER_ID    54
+#define OPTION_PARAMETERS   55
+#define OPTION_END          255
+
+/* Values of OPTION_MESSAGE_TYPE. */
+#define DHCPDISCOVER 1
+#define DHCPOFFER    2
+#define DHCPREQUEST  3
+#define DHCPACK      5
+#define DHCPNAK      6
+
+/* What the reply we are waiting for said. The net thread fills it in
+   (in got_reply) and the waiting thread reads it. */
+static struct {
+    uint32_t xid;
+    uint8_t wanted;                 /* DHCPOFFER, then DHCPACK */
+    volatile bool arrived;
+    uint8_t type;
+    ip_addr offered, server, netmask, router, dns;
+    uint32_t lease;
+} reply;
+
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static void got_reply(ip_addr from, uint16_t from_port, const uint8_t *data, size_t length) {
+    (void)from;
+    const struct dhcp_message *m = (const struct dhcp_message *)data;
+    if (from_port != SERVER_PORT || length < sizeof(*m) || m->op != 2 ||
+        ntohl(m->magic) != DHCP_MAGIC || m->xid != reply.xid || reply.arrived) {
+        return;                     /* not an answer to our question */
+    }
+    uint8_t type = 0;
+    ip_addr server = 0, netmask = 0, router = 0, dns = 0;
+    uint32_t lease = 0;
+    /* Walk the options. */
+    const uint8_t *p = m->options, *end = data + length;
+    while (p < end && *p != OPTION_END) {
+        if (*p == OPTION_PAD) { p++; continue; }
+        if (p + 2 > end || p + 2 + p[1] > end) break;   /* cut short */
+        uint8_t code = p[0], size = p[1];
+        const uint8_t *value = p + 2;
+        if (code == OPTION_MESSAGE_TYPE && size >= 1) type = value[0];
+        if (code == OPTION_SERVER_ID && size >= 4) server = get32(value);
+        if (code == OPTION_NETMASK && size >= 4) netmask = get32(value);
+        if (code == OPTION_ROUTER && size >= 4) router = get32(value);    /* the first one */
+        if (code == OPTION_DNS && size >= 4) dns = get32(value);
+        if (code == OPTION_LEASE_TIME && size >= 4) lease = get32(value);
+        p += 2 + size;
+    }
+    if (type != reply.wanted && type != DHCPNAK) return;
+    reply.type = type;
+    reply.offered = ntohl(m->yiaddr);
+    reply.server = server;
+    reply.netmask = netmask;
+    reply.router = router;
+    reply.dns = dns;
+    reply.lease = lease;
+    __atomic_store_n(&reply.arrived, true, __ATOMIC_RELEASE);
+}
+
+/* Build and broadcast one message. For a DHCPREQUEST, `requested` and
+   `server` say which offer we take. */
+static bool send_message(uint8_t type, ip_addr requested, ip_addr server) {
+    uint8_t frame[FRAME_MAX];
+    memset(frame, 0, sizeof(frame));
+    struct dhcp_message *m = (struct dhcp_message *)(frame + UDP_PAYLOAD_OFFSET);
+    m->op = 1;
+    m->htype = 1;
+    m->hlen = 6;
+    m->xid = reply.xid;
+    m->flags = htons(0x8000);       /* we have no address yet: broadcast to us */
+    memcpy(m->chaddr, net.mac, 6);
+    m->magic = htonl(DHCP_MAGIC);
+    uint8_t *o = m->options;
+    *o++ = OPTION_MESSAGE_TYPE; *o++ = 1; *o++ = type;
+    if (type == DHCPREQUEST) {
+        *o++ = OPTION_REQUESTED_IP; *o++ = 4;
+        for (int shift = 24; shift >= 0; shift -= 8) *o++ = (uint8_t)(requested >> shift);
+        *o++ = OPTION_SERVER_ID; *o++ = 4;
+        for (int shift = 24; shift >= 0; shift -= 8) *o++ = (uint8_t)(server >> shift);
+    }
+    *o++ = OPTION_PARAMETERS; *o++ = 4;          /* what we want to be told */
+    *o++ = OPTION_NETMASK; *o++ = OPTION_ROUTER; *o++ = OPTION_DNS; *o++ = OPTION_LEASE_TIME;
+    *o++ = OPTION_END;
+    size_t length = (size_t)(o - (uint8_t *)m);
+    if (length < 300) length = 300;              /* BOOTP's minimum size; old servers want it */
+    /* From 0.0.0.0 to everyone: we have no address, and don't know the server's. */
+    return udp_send(0xFFFFFFFF, CLIENT_PORT, SERVER_PORT, frame, length);
+}
+
+/* Send `type` and wait up to `ms` for the reply we want. Tries 3 times. */
+static bool ask(uint8_t type, uint8_t wanted, ip_addr requested, ip_addr server, uint64_t ms) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        reply.wanted = wanted;
+        __atomic_store_n(&reply.arrived, false, __ATOMIC_RELEASE);
+        if (!send_message(type, requested, server)) return false;
+        uint64_t give_up = timer_ticks() + ms / 10;
+        while (timer_ticks() < give_up) {
+            if (__atomic_load_n(&reply.arrived, __ATOMIC_ACQUIRE)) return true;
+            thread_sleep(10);
+        }
+    }
+    return false;
+}
+
+bool dhcp_configure(void) {
+    if (!udp_bind(CLIENT_PORT, got_reply)) return false;
+    struct net_config old = net;
+    net.address = 0;                /* send from 0.0.0.0, and take any reply */
+    reply.xid = (uint32_t)random_u64();
+    bool ok = false;
+    char a[16], b[16], c[16], d[16];
+    /* 1. DISCOVER: "is there a DHCP server?"  2. OFFER: "you can have this". */
+    if (!ask(DHCPDISCOVER, DHCPOFFER, 0, 0, 1000)) {
+        kprintf("dhcp: no server answered\n");
+    } else {
+        ip_addr offered = reply.offered, server = reply.server;
+        kprintf("dhcp: %s offers %s\n", ip_text(server, a), ip_text(offered, b));
+        /* 3. REQUEST: "I'll take it".  4. ACK: "it's yours" (or NAK: "no"). */
+        if (!ask(DHCPREQUEST, DHCPACK, offered, server, 1000)) {
+            kprintf("dhcp: no answer to our request\n");
+        } else if (reply.type == DHCPNAK) {
+            kprintf("dhcp: %s said no\n", ip_text(server, a));
+        } else {
+            net.address = reply.offered;
+            net.netmask = reply.netmask ? reply.netmask : IP(255, 255, 255, 0);
+            net.gateway = reply.router;
+            net.dns = reply.dns;
+            net.lease_seconds = reply.lease;
+            kprintf("dhcp: address %s, netmask %s, gateway %s, DNS %s, lease %u s\n",
+                    ip_text(net.address, a), ip_text(net.netmask, b), ip_text(net.gateway, c),
+                    ip_text(net.dns, d), net.lease_seconds);
+            ok = true;
+        }
+    }
+    if (!ok) net = old;             /* keep the settings we had */
+    udp_unbind(CLIENT_PORT);
+    return ok;
+}
+```
+
+<ExampleFile path="step-48/src/dhcp.c" />
+
+<CodeInfo>
+<What>
+- **`struct dhcp_message`** is the fixed part of a DHCP message (236 bytes), the "magic cookie" that says options follow, and the options.
+- **`send_message`** fills in a request: our MAC in `chaddr`, our `xid`, the broadcast flag, option 53 (the message type), for a REQUEST options 50 and 54 (the address we take and the server we take it from), and option 55, the list of things we want to be told. It pads the message to 300 bytes, BOOTP's old minimum, and broadcasts it from port 68 to port 67.
+- **`got_reply`** runs on the net thread. It ignores anything that is not a reply to our `xid` from port 67, walks the options, and records the type, the offered address (`yiaddr`), the netmask, the first router, the first DNS server and the lease.
+- **`ask`** sends a message and waits up to a second for the reply it wants, three times.
+- **`dhcp_configure`** binds port 68, sets our address to 0.0.0.0, runs DISCOVER/OFFER then REQUEST/ACK, and on an ACK fills in `net`. On any failure it puts the old settings back.
+</What>
+<Why>
+**Why a random `xid`?** On a real network many machines may be asking at once, all broadcasting, and all hearing each other's answers. The `xid` tells our answers apart.
+
+**Why do we never ARP for the server?** Every message is broadcast: to `ff:ff:ff:ff:ff:ff` at the Ethernet level, so `ip_send` skips ARP for 255.255.255.255.
+
+**Why is it safe to set `net.address` to 0 while other threads run?** Nothing else is using the network at boot. The `dhcp` command can run later, and pings or echoes during it would fail for a moment; that is all.
+</Why>
+</CodeInfo>
+
+## The commands: src/cmd_net.c
+
+`ifconfig` shows the DNS server, the lease and the echo count. Two new commands: `dhcp` asks again, and `udpsend` sends a datagram. The whole file:
+
+```c title="src/cmd_net.c"
+#include "shell.h"
+#include "net.h"
+#include "e1000e.h"
+#include "print.h"
+#include "ip.h"
+#include "thread.h"
+#include "string.h"
+#include "keyboard.h"
+#include "udp.h"
+#include "dhcp.h"
+
+/* Commands for the network (steps 46 to 49). */
+
+/* ifconfig: our addresses, and how many frames went each way.
+   ifconfig IP: use another address on the same network (step 47). */
+static void cmd_ifconfig(int argc, char **argv) {
+    if (!e1000e_present()) {
+        shell_error("ifconfig: no network card\n");
+        return;
+    }
+    if (argc == 2) {
+        ip_addr address;
+        if (!ip_parse(argv[1], &address)) {
+            shell_usage(argv[0]);
+            return;
+        }
+        net.address = address;
+        net.lease_seconds = 0;
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char a[16], b[16], c[16], m[18];
+    uint64_t sent, received, dropped;
+    e1000e_counts(&sent, &received, &dropped);
+    kprintf("eth0  MAC %s\n", mac_text(net.mac, m));
+    kprintf("      IP %s  netmask %s  gateway %s\n", ip_text(net.address, a),
+            ip_text(net.netmask, b), ip_text(net.gateway, c));
+    kprintf("      DNS %s  ", ip_text(net.dns, a));
+    if (net.lease_seconds != 0) kprintf("lease %u s (from DHCP)\n", net.lease_seconds);
+    else kprintf("(not from DHCP)\n");
+    kprintf("      %lu frames sent, %lu received, %lu dropped\n", sent, received, dropped);
+    kprintf("      %lu pings answered, %lu UDP echoes\n", icmp_answered(), udp_echoed());
+}
+
+/* arp [IP]: show the ARP table, or find one address's MAC. */
+static void cmd_arp(int argc, char **argv) {
+    if (argc == 1) {
+        arp_list();
+        return;
+    }
+    ip_addr ip;
+    if (argc != 2 || !ip_parse(argv[1], &ip)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t mac[6];
+    char m[18];
+    if (arp_resolve(ip, mac, 2000)) {
+        kprintf("%s is at %s\n", argv[1], mac_text(mac, m));
+    } else {
+        shell_error("arp: no answer from %s\n", argv[1]);
+    }
+}
+
+static bool parse_count(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+/* ping HOST [COUNT]: send echo requests, one a second (step 47). */
+static void cmd_ping(int argc, char **argv) {
+    ip_addr to;
+    uint32_t count = 4;
+    if (argc < 2 || argc > 3 || !ip_parse(argv[1], &to) ||
+        (argc == 3 && (!parse_count(argv[2], &count) || count == 0))) {
+        shell_usage(argv[0]);
+        return;
+    }
+    keyboard_interrupted();                      /* forget an old Ctrl+C */
+    kprintf("PING %s: %d bytes of data\n", argv[1], 32);
+    uint32_t sent = 0, received = 0;
+    for (uint32_t i = 1; i <= count && !keyboard_interrupted(); i++) {
+        uint8_t ttl = 0;
+        sent++;
+        int64_t us = icmp_ping(to, i, 1000, &ttl);
+        if (us >= 0) {
+            kprintf("reply from %s: seq=%u ttl=%u time=%lu.%03lu ms\n", argv[1], i, ttl,
+                    (uint64_t)us / 1000, (uint64_t)us % 1000);
+            received++;
+            if (i < count) thread_sleep(1000);
+        } else {
+            kprintf("no reply from %s: seq=%u\n", argv[1], i);
+        }
+    }
+    kprintf("%u sent, %u received\n", sent, received);
+}
+
+/* dhcp: ask for an address again (step 48). */
+static void cmd_dhcp(int argc, char **argv) {
+    (void)argv;
+    if (argc != 1) {
+        shell_usage("dhcp");
+        return;
+    }
+    if (!e1000e_present() || !dhcp_configure()) shell_error("dhcp: failed\n");
+}
+
+/* udpsend IP PORT WORDS...: send the words as one datagram (step 48). */
+static void cmd_udpsend(int argc, char **argv) {
+    ip_addr to;
+    uint32_t port;
+    if (argc < 4 || !ip_parse(argv[1], &to) || !parse_count(argv[2], &port) ||
+        port == 0 || port > 65535) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t frame[FRAME_MAX];
+    char *text = (char *)frame + UDP_PAYLOAD_OFFSET;
+    size_t length = 0;
+    for (int i = 3; i < argc; i++) {
+        size_t word = strlen(argv[i]);
+        if (length + word + 1 > 512) break;           /* plenty for typing */
+        memcpy(text + length, argv[i], word);
+        length += word;
+        text[length++] = i + 1 < argc ? ' ' : '\n';
+    }
+    /* Any free port above 1023 will do as ours; the other side answers to it. */
+    if (!udp_send(to, 40000, (uint16_t)port, frame, length)) {
+        shell_error("udpsend: could not reach %s\n", argv[1]);
+        return;
+    }
+    kprintf("sent %lu bytes to %s port %u\n", length, argv[1], port);
+}
+
+const struct command net_commands[] = {
+    { "ifconfig", "ifconfig [IP]",   "show the network card, or set our address", NEEDS_NOTHING, cmd_ifconfig },
+    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
+    { "ping",   "ping IP [COUNT]",   "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
+    { "dhcp",   "dhcp",              "ask the network for an address again",     NEEDS_NOTHING, cmd_dhcp },
+    { "udpsend", "udpsend IP PORT WORDS...", "send the words in one UDP datagram", NEEDS_NOTHING, cmd_udpsend },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<CodeInfo>
+<What>
+- **`dhcp`** runs `dhcp_configure` again, which prints what it got.
+- **`udpsend IP PORT WORDS...`** joins the words with spaces, ends them with a newline, and sends them from port 40000.
+- **`ifconfig IP`** now also clears the lease, since the address no longer comes from DHCP.
+</What>
+<Why>
+**Why port 40000?** A program that starts a conversation can use any free port; the answer comes back to it. Ports below 1024 are traditionally for well-known services (7 for echo, 67 and 68 for DHCP, 80 for the web).
+</Why>
+</CodeInfo>
+
+## Starting it: src/main.c and the Makefile
+
+In `src/main.c`, include the new headers after `net.h`:
+
+```c title="src/main.c"
+#include "dhcp.h"
+#include "udp.h"
+```
+
+and after the line that prints the MAC address, ask for an address and start the echo service:
+
+```c title="src/main.c"
+        if (!dhcp_configure()) kprintf("dhcp: using the built-in address\n");   /* step 48 */
+        udp_echo_init();                    /* answer on UDP port 7 */
+```
+
+In the `Makefile`, forward UDP port 5555 on your PC to port 7 in the guest:
+
+```makefile title="Makefile"
+# The network card, on QEMU's built-in "user" network (step 46). UDP sent
+# to port 5555 on your PC goes on to port 7 here (step 48).
+NIC := -nic user,model=e1000e,hostfwd=udp::5555-:7
+```
+
+## Build and run
+
+`make run`. DHCP runs during boot:
+
+<Checkpoint>
+```text
+e1000e: MAC 52:54:00:12:34:56, link up
+dhcp: 10.0.2.2 offers 10.0.2.15
+dhcp: address 10.0.2.15, netmask 255.255.255.0, gateway 10.0.2.2, DNS 10.0.2.3, lease 86400 s
+...
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:56
+      IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
+      DNS 10.0.2.3  lease 86400 s (from DHCP)
+      2 frames sent, 2 received, 0 dropped
+      0 pings answered, 0 UDP echoes
+```
+- Two frames each way: DISCOVER and REQUEST, OFFER and ACK. QEMU's DHCP server is at 10.0.2.2, the same address as the router.
+</Checkpoint>
+
+Now send three datagrams to the echo service **from a terminal on your PC** (Linux, macOS or WSL). `nc -u` sends standard input as UDP; `-w1` waits a second for the answer:
+
+```text
+$ for i in 1 2 3; do echo "ping $i" | nc -u -w1 127.0.0.1 5555; done
+ping 1
+ping 2
+ping 3
+```
+
+The other way: in one terminal on your PC, listen on UDP port 5556 with `nc -u -l 5556`. Then in the OS, send to 10.0.2.2, which QEMU forwards to your PC:
+
+<Checkpoint>
+```text
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:56
+      IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
+      DNS 10.0.2.3  lease 86400 s (from DHCP)
+      5 frames sent, 5 received, 0 dropped
+      0 pings answered, 3 UDP echoes
+root:/home> udpsend 10.0.2.2 5556 hello from my OS
+sent 17 bytes to 10.0.2.2 port 5556
+root:/home> dhcp
+dhcp: 10.0.2.2 offers 10.0.2.15
+dhcp: address 10.0.2.15, netmask 255.255.255.0, gateway 10.0.2.2, DNS 10.0.2.3, lease 86400 s
+```
+and in the terminal running `nc -u -l 5556`:
+
+```text
+hello from my OS
+```
+- Three echoes, three frames each way. The echoes needed no ARP: each request taught us 10.0.2.2's MAC.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **`dhcp: no server answered`**: check that the DISCOVER goes to `ff:ff:ff:ff:ff:ff` and 255.255.255.255 from 0.0.0.0, ports 68 to 67, and that `ip_receive` accepts packets while `net.address` is 0.
+- **An OFFER arrives but `got_reply` ignores it**: the `xid` must be stored exactly as sent (it is compared as raw bytes, so no byte swapping), and `magic` must be 0x63825363 in network byte order.
+- **The ACK never comes**: the REQUEST needs options 50 and 54 with the offered address and the server's.
+- **`nc` gets nothing back**: check the `hostfwd` in the Makefile, and that the reply goes to the sender's port (`from_port`), not to 7. A wrong UDP checksum makes QEMU drop it silently: the pseudo-header must use the length in bytes, header included.
+- **Nothing arrives at `nc -u -l`**: some versions of `nc` need `-p` (`nc -u -l -p 5556`).
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Programs use UDP through **sockets**: `socket`, `bind`, `sendto` and `recvfrom` system calls, with a queue of received datagrams for each socket. A real stack answers datagrams for closed ports with ICMP "port unreachable". DHCP is usually a user program (`dhclient`, `systemd-networkd`) that renews the lease at half its time, may check with ARP that nobody else uses the address, and also asks for a host name and search domains. The DNS server it reports is how names like `example.com` become addresses: a resolver sends a UDP question to port 53.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- UDP adds ports and a checksum to IP, and nothing else: datagrams arrive whole or not at all.
+- The UDP (and TCP) checksum also covers a pseudo-header with both IP addresses.
+- A port table lets the kernel hand each datagram to the code that wants it.
+- DHCP is four broadcast UDP messages: DISCOVER, OFFER, REQUEST, ACK, matched by a transaction ID.
+- QEMU's `hostfwd` connects a port on your PC to one in the guest, and 10.0.2.2 reaches your PC.
+</Summary>
+
+Next, [step 49](/build/serve-web-pages-over-tcp) builds a small TCP and serves web pages to your browser.

@@ -1,0 +1,939 @@
+---
+title: "Step 46: Send and receive network frames"
+description: "Give the e1000e network card rings of buffers to send from and receive into, hand arriving frames to a network thread, and use ARP to find the MAC address that goes with an IP address."
+type: guide
+difficulty: advanced
+category: network
+order: 46
+estimatedTime: 90
+architecture: x86-64
+prerequisites:
+  - handle-nmis-safely
+  - send-interrupts-as-messages
+related:
+  - networking
+  - pci
+sources:
+  - title: Intel 82574 GbE Controller Family Datasheet (receive and transmit descriptors, chapter 10 registers)
+    url: https://www.intel.com/content/www/us/en/content-details/333016/intel-82574-gbe-controller-family-datasheet.html
+  - title: OSDev Wiki – Intel Ethernet i217 / 8254x (the same descriptor rings)
+    url: https://wiki.osdev.org/Intel_Ethernet_i217
+  - title: Linux kernel source – drivers/net/ethernet/intel/e1000e (defines.h, regs.h)
+    url: https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/e1000e
+  - title: RFC 826 – An Ethernet Address Resolution Protocol
+    url: https://www.rfc-editor.org/rfc/rfc826
+  - title: QEMU documentation – Network emulation (user networking, SLIRP)
+    url: https://www.qemu.org/docs/master/system/devices/net.html
+---
+
+<LearningObjectives title="In this step you will">
+- See how a network card moves frames with **DMA**: rings of descriptors in memory that the card and the driver take turns with.
+- Set up a receive ring and a transmit ring on QEMU's e1000e card, and switch them on.
+- Let the receive interrupt from step 42 wake a **net thread**, which does the real work.
+- Build and send **Ethernet frames**, and learn why the shortest one is 60 bytes.
+- Use **ARP** to ask "who has 10.0.2.2?" and keep the answers in a table.
+- Add `ifconfig` and `arp` commands, and talk to QEMU's virtual router for the first time.
+</LearningObjectives>
+
+## A new part: talk to the network
+
+This is Advanced 4. Over four steps your kernel learns to talk to other computers, one layer at a time:
+
+- **Step 46 (this one):** the card's driver, Ethernet frames and ARP.
+- **Step 47:** IPv4 and ICMP, so that `ping` works, in both directions.
+- **Step 48:** UDP, a DHCP client that asks the network for an address, and an echo service you can reach from your own PC.
+- **Step 49:** a small TCP and a web server. You will open a page served by your kernel in your browser.
+
+The [Networking lesson](/learn/networking) explains the layers. Each step here builds one of them, and checks it against the real thing: QEMU's built-in network, and, from step 48, programs on your own PC.
+
+We keep using the e1000e card from step 42. That step found it, reset it, mapped its registers and gave each of its queues an MSI-X interrupt, but never sent a single frame. Now it does.
+
+## How a network card moves frames
+
+The card does not wait for the CPU to copy each byte. It reads and writes the computer's memory itself, with **direct memory access** (DMA). The driver tells it where to find that memory with **descriptor rings**: arrays of small records, each pointing at one buffer.
+
+<Diagram caption="The receive ring. The card fills buffers from head up to tail; the driver empties them and moves the tail on." chart={`
+flowchart LR
+  subgraph ring["Receive ring: 32 descriptors"]
+    direction LR
+    D0["0: DD set<br/>(frame in it)"] --> D1["1: DD set"] --> D2["2: empty"] --> D3["..."] --> D31["31: empty"]
+  end
+  H["RDH (head):<br/>the card's next"] -.-> D2
+  T["RDT (tail):<br/>last one the card may use"] -.-> D31
+  N["rx_next:<br/>the driver's next"] -.-> D0
+`} />
+
+**Receiving.** Each receive descriptor holds the physical address of an empty 2 KiB buffer. The card owns every descriptor from **head** (`RDH`, which the card moves) up to, but not including, **tail** (`RDT`, which the driver moves). When a frame arrives, the card copies it into the buffer at head, writes its length and sets the **DD** (descriptor done) bit, then moves head on. The driver looks at its own position, `rx_next`: while DD is set there, it takes the frame, clears DD, and gives the descriptor back by writing it to tail.
+
+**Sending.** Each transmit descriptor also points at a buffer. The driver copies a frame into the buffer at its position, fills in the length and some command bits, and moves the tail on. The card sends everything from head to tail, setting DD in each descriptor when it is done, so the driver knows the buffer is free again.
+
+A full ring is the one subtle part. If the card could use all 32 descriptors, head would equal tail both when the ring is full and when it is empty. So we give the card 31: head == tail always means "nothing for you".
+
+<Callout type="note" title="Why not copy frames straight into a register?">
+Older and simpler cards worked that way (the NE2000 had a small on-card memory the CPU copied to and from). With DMA the CPU only touches memory, the card works while the CPU does something else, and at high speeds the card can fill many buffers before the driver gets to them.
+</Callout>
+
+## Ethernet and ARP
+
+An **Ethernet frame** starts with two 6-byte **MAC addresses**, where it is going and where it came from, and a 2-byte **type** that says what is inside: 0x0800 for IPv4, 0x0806 for ARP. The card adds a 4-byte checksum (the CRC) at the end. Ethernet's shortest frame is 64 bytes with the CRC, so 60 without: shorter ones must be padded.
+
+Every Ethernet card has its own MAC address, burned in at the factory (QEMU makes one up: `52:54:00:12:34:56`). The address `ff:ff:ff:ff:ff:ff` is **broadcast**: every card on the network takes it.
+
+Programs talk in **IP addresses** (10.0.2.2), but Ethernet only delivers to MAC addresses. **ARP**, the Address Resolution Protocol, connects the two. To send to 10.0.2.2, we broadcast an ARP **request**: "who has 10.0.2.2? Tell 10.0.2.15". The machine with that address sends back an ARP **reply** with its MAC. We keep the answer in an **ARP table**, so we only ask once.
+
+<Diagram caption="Finding the router's MAC address with ARP." chart={`
+sequenceDiagram
+  participant K as Our kernel (10.0.2.15)
+  participant R as QEMU's router (10.0.2.2)
+  K->>R: ARP request, to ff:ff:ff:ff:ff:ff: who has 10.0.2.2?
+  R->>K: ARP reply, to 52:54:00:12:34:56: 10.0.2.2 is at 52:55:0a:00:02:02
+  Note over K: remember 10.0.2.2 = 52:55:0a:00:02:02
+`} />
+
+## QEMU's "user" network
+
+The e1000e card is plugged into QEMU's **user network** (also called SLIRP). It needs no setup on your PC: QEMU pretends to be a small network of its own.
+
+- **10.0.2.2** is a virtual router. Anything sent to it, or through it, QEMU passes on to your PC's real network, as if a program on your PC had sent it.
+- **10.0.2.3** is a virtual DNS server.
+- **10.0.2.15** is the address it gives the first machine that asks (step 48 will ask; for now we just use it).
+
+The network is `10.0.2.0/24`: every address that starts with `10.0.2.` is on it, which is what the **netmask** 255.255.255.0 says.
+
+<LearnMore slugs={['networking', 'pci']} />
+
+## Reaching the card's registers: src/msix.h and src/msix.c
+
+Step 42 mapped only the first 4 KiB page of the card's registers, enough for the interrupt registers. The rings' registers are at 0x2800 and 0x3800, and the MAC address at 0x5400, so we map the whole 128 KiB register block, and let the new driver use it.
+
+In `src/msix.c`, include the new header with the others:
+
+```c title="src/msix.c"
+#include "e1000e.h"
+```
+
+In `msix_init`, map all of BAR 0. Replace:
+
+```c
+    regs = map_device(bar0, PAGE_SIZE);
+```
+
+with:
+
+```c title="src/msix.c"
+    /* All 128 KiB of registers: the packet rings and the MAC address are
+       far past the first page (step 46). */
+    regs = map_device(bar0, 0x20000);
+```
+
+Then, after `msix_init`, add a way for the driver to find them, and wake the network thread when queue 0 (receive) interrupts:
+
+```c title="src/msix.c"
+volatile uint32_t *msix_card_registers(void) {
+    return table != NULL ? regs : NULL;
+}
+
+void msix_interrupt(int queue) {
+    regs[REG_ICR / 4] = queue_cause[queue];                 /* handled: clear the cause */
+    if (queue == 0) e1000e_receive_interrupt();            /* frames have arrived (step 46) */
+```
+
+The rest of `msix_interrupt` stays as it is. In `src/msix.h`, before `msix_interrupt`:
+
+```c title="src/msix.h"
+/* The card's registers (BAR 0), for the packet driver in e1000e.c
+   (step 46), or NULL if there is no card. */
+volatile uint32_t *msix_card_registers(void);
+```
+
+<CodeInfo>
+<What>
+- **`map_device(bar0, 0x20000)`** maps the card's whole register block, 128 KiB, as uncached device memory.
+- **`msix_card_registers`** gives the driver the mapped registers, or NULL if `msix_init` found no card.
+- **`msix_interrupt`** now also calls `e1000e_receive_interrupt` when queue 0, the receive queue, interrupts.
+</What>
+<Why>
+**Why keep the interrupts in `msix.c`?** That file already owns the card's interrupt setup, which step 43's balancer moves between CPUs. The new driver only adds the rings, and finds out about new frames through the same interrupt.
+
+**What happens without the bigger mapping?** The first write to `RDBAL` (offset 0x2800) is past the mapped page: a page fault at boot.
+</Why>
+</CodeInfo>
+
+## The driver: src/e1000e.h and src/e1000e.c
+
+Create `src/e1000e.h`:
+
+```c title="src/e1000e.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Sending and receiving Ethernet frames with QEMU's e1000e network card,
+   an Intel 82574L (step 46). msix.c found the card, reset it and set up
+   its interrupts; this file gives it rings of buffers to send from and
+   receive into. */
+
+#define FRAME_MAX 1514              /* the largest Ethernet frame, without its CRC */
+
+/* Set up the receive and transmit rings and switch them on. Call after
+   msix_init. False if there is no card. */
+bool e1000e_init(void);
+
+bool e1000e_present(void);
+
+/* Is the cable plugged in? (STATUS bit 1, LU.) */
+bool e1000e_link_up(void);
+
+/* The card's MAC address, which QEMU puts in receive address 0. */
+void e1000e_mac(uint8_t mac[6]);
+
+/* Send one frame (destination MAC first, no CRC: the card adds it).
+   False if it is too long, or the ring is full. */
+bool e1000e_send(const void *frame, size_t length);
+
+/* Hand every frame that has arrived to `deliver`, then give the buffers
+   back to the card. Returns how many there were. */
+int e1000e_receive(void (*deliver)(const uint8_t *frame, size_t length));
+
+/* Called by msix_interrupt when the receive queue's interrupt comes. */
+void e1000e_receive_interrupt(void);
+
+/* Frames sent and received, and frames dropped because the ring was full. */
+void e1000e_counts(uint64_t *sent, uint64_t *received, uint64_t *dropped);
+```
+
+And `src/e1000e.c`:
+
+```c title="src/e1000e.c"
+#include "e1000e.h"
+#include "msix.h"
+#include "net.h"
+#include "pmm.h"
+#include "memory.h"
+#include "string.h"
+#include "lock.h"
+#include "timer.h"
+
+/* More of the card's registers (Intel 82574 datasheet, chapter 10). */
+#define REG_CTRL   0x0000
+#define REG_STATUS 0x0008           /* bit 1: the link is up                */
+#define REG_RCTL   0x0100           /* receive control                      */
+#define REG_TCTL   0x0400           /* transmit control                     */
+#define REG_TIPG   0x0410           /* gaps between frames                  */
+#define REG_RDBAL  0x2800           /* receive ring: address (low, high),   */
+#define REG_RDBAH  0x2804           /*   length in bytes, head and tail     */
+#define REG_RDLEN  0x2808
+#define REG_RDH    0x2810
+#define REG_RDT    0x2818
+#define REG_TDBAL  0x3800           /* the same for the transmit ring       */
+#define REG_TDBAH  0x3804
+#define REG_TDLEN  0x3808
+#define REG_TDH    0x3810
+#define REG_TDT    0x3818
+#define REG_RAL0   0x5400           /* receive address 0: our MAC address   */
+#define REG_RAH0   0x5404
+
+#define CTRL_SLU   (1u << 6)        /* set link up                          */
+#define RCTL_EN    (1u << 1)        /* receive enable                       */
+#define RCTL_BAM   (1u << 15)       /* accept broadcast frames too          */
+#define RCTL_SECRC (1u << 26)       /* strip the CRC; buffer size 00 = 2048 */
+#define TCTL_EN    (1u << 1)        /* transmit enable                      */
+#define TCTL_PSP   (1u << 3)        /* pad short frames to 64 bytes         */
+
+/* "Legacy" descriptors: the card's original 16-byte format. */
+struct rx_desc {
+    uint64_t address;               /* physical address of a 2 KiB buffer */
+    uint16_t length;                /* filled in by the card              */
+    uint16_t checksum;
+    uint8_t status;                 /* bit 0, DD: the card is done with it */
+    uint8_t errors;
+    uint16_t special;
+} __attribute__((packed));
+
+struct tx_desc {
+    uint64_t address;
+    uint16_t length;
+    uint8_t cso;
+    uint8_t command;                /* EOP, IFCS, RS: see e1000e_send      */
+    uint8_t status;                 /* bit 0, DD: sent                     */
+    uint8_t css;
+    uint16_t special;
+} __attribute__((packed));
+
+#define RING_SIZE  32               /* descriptors in each ring: 512 bytes */
+#define BUFFER_SIZE 2048
+#define DESC_DONE  0x01
+#define TX_EOP     0x01             /* end of packet: this is the last piece */
+#define TX_IFCS    0x02             /* insert the CRC                        */
+#define TX_RS      0x08             /* report status: set DD when sent       */
+
+static volatile uint32_t *regs;
+static volatile struct rx_desc *rx_ring;
+static volatile struct tx_desc *tx_ring;
+static uint8_t *rx_buffers[RING_SIZE], *tx_buffers[RING_SIZE];
+static uint32_t rx_next;            /* the next descriptor the card fills   */
+static uint32_t tx_next;            /* the next descriptor we fill          */
+static struct lock tx_lock;
+static uint64_t sent, received, dropped;
+
+static uint32_t reg_read(uint32_t reg) { return regs[reg / 4]; }
+static void reg_write(uint32_t reg, uint32_t value) { regs[reg / 4] = value; }
+
+/* A frame of memory for the card: its physical address, and where the
+   kernel can reach it. */
+static uint64_t dma_frame(void **virt) {
+    uint64_t phys = pmm_alloc();
+    if (phys == 0) return 0;
+    *virt = phys_to_virt(phys);
+    memset(*virt, 0, PAGE_SIZE);
+    return phys;
+}
+
+/* Two 2 KiB buffers fit in a page. */
+static bool make_buffers(uint8_t **buffers, volatile uint64_t *addresses, size_t stride) {
+    for (int i = 0; i < RING_SIZE; i += 2) {
+        void *page;
+        uint64_t phys = dma_frame(&page);
+        if (phys == 0) return false;
+        for (int j = 0; j < 2; j++) {
+            buffers[i + j] = (uint8_t *)page + j * BUFFER_SIZE;
+            *(volatile uint64_t *)((volatile uint8_t *)addresses + (i + j) * stride) =
+                phys + j * BUFFER_SIZE;
+        }
+    }
+    return true;
+}
+
+bool e1000e_init(void) {
+    regs = msix_card_registers();
+    if (regs == NULL) return false;
+
+    void *ring;
+    uint64_t rx_phys = dma_frame(&ring);
+    rx_ring = ring;
+    uint64_t tx_phys = dma_frame(&ring);
+    tx_ring = ring;
+    if (rx_phys == 0 || tx_phys == 0) return false;
+    if (!make_buffers(rx_buffers, &rx_ring[0].address, sizeof(struct rx_desc)) ||
+        !make_buffers(tx_buffers, &tx_ring[0].address, sizeof(struct tx_desc))) return false;
+
+    reg_write(REG_CTRL, reg_read(REG_CTRL) | CTRL_SLU);
+
+    /* Receive: the card owns every descriptor from head up to, but not
+       including, tail. Giving it all but one leaves head == tail meaning
+       "empty", never "full". */
+    reg_write(REG_RDBAL, (uint32_t)rx_phys);
+    reg_write(REG_RDBAH, (uint32_t)(rx_phys >> 32));
+    reg_write(REG_RDLEN, RING_SIZE * sizeof(struct rx_desc));
+    reg_write(REG_RDH, 0);
+    reg_write(REG_RDT, RING_SIZE - 1);
+    rx_next = 0;
+    reg_write(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
+
+    /* Transmit: empty, head == tail. We add frames at the tail. */
+    reg_write(REG_TDBAL, (uint32_t)tx_phys);
+    reg_write(REG_TDBAH, (uint32_t)(tx_phys >> 32));
+    reg_write(REG_TDLEN, RING_SIZE * sizeof(struct tx_desc));
+    reg_write(REG_TDH, 0);
+    reg_write(REG_TDT, 0);
+    tx_next = 0;
+    for (int i = 0; i < RING_SIZE; i++) tx_ring[i].status = DESC_DONE;   /* all free */
+    /* Collision threshold 15 and distance 63 (bits 4-11 and 12-21) only
+       matter on half-duplex links, but the datasheet asks for them. */
+    reg_write(REG_TCTL, TCTL_EN | TCTL_PSP | (15u << 4) | (63u << 12));
+    /* Gaps between frames: Linux's e1000e uses 8, 8 and 6 on copper. */
+    reg_write(REG_TIPG, 8 | (8u << 10) | (6u << 20));
+    return true;
+}
+
+bool e1000e_present(void) {
+    return regs != NULL && rx_ring != NULL;
+}
+
+bool e1000e_link_up(void) {
+    return (reg_read(REG_STATUS) & 2) != 0;
+}
+
+void e1000e_mac(uint8_t mac[6]) {
+    uint32_t low = reg_read(REG_RAL0), high = reg_read(REG_RAH0);
+    for (int i = 0; i < 4; i++) mac[i] = low >> (8 * i);
+    mac[4] = high;
+    mac[5] = high >> 8;
+}
+
+bool e1000e_send(const void *frame, size_t length) {
+    if (!e1000e_present() || length > FRAME_MAX) return false;
+    lock_acquire(&tx_lock);
+    volatile struct tx_desc *d = &tx_ring[tx_next];
+    if (!(d->status & DESC_DONE)) {             /* the card has not sent it yet: full */
+        lock_release(&tx_lock);
+        dropped++;
+        return false;
+    }
+    memcpy(tx_buffers[tx_next], frame, length);
+    d->length = length;
+    d->command = TX_EOP | TX_IFCS | TX_RS;
+    d->status = 0;
+    tx_next = (tx_next + 1) % RING_SIZE;
+    /* Make sure the card sees the descriptor before the new tail. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    reg_write(REG_TDT, tx_next);                /* "there is more to send" */
+    sent++;
+    lock_release(&tx_lock);
+    return true;
+}
+
+int e1000e_receive(void (*deliver)(const uint8_t *frame, size_t length)) {
+    if (!e1000e_present()) return 0;
+    int count = 0;
+    /* Only the net thread calls this, so no lock. */
+    while (rx_ring[rx_next].status & DESC_DONE) {
+        volatile struct rx_desc *d = &rx_ring[rx_next];
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);    /* read the length after DD */
+        if (d->errors == 0 && d->length <= FRAME_MAX) {
+            deliver(rx_buffers[rx_next], d->length);
+            received++;
+        } else {
+            dropped++;
+        }
+        d->status = 0;
+        /* Give the buffer back: it becomes the new tail, one behind rx_next. */
+        reg_write(REG_RDT, rx_next);
+        rx_next = (rx_next + 1) % RING_SIZE;
+        count++;
+    }
+    return count;
+}
+
+void e1000e_receive_interrupt(void) {
+    net_wake();                     /* let the net thread do the work */
+}
+
+void e1000e_counts(uint64_t *s, uint64_t *r, uint64_t *d) {
+    *s = sent;
+    *r = received;
+    *d = dropped;
+}
+```
+
+<ExampleFile path="step-46/src/e1000e.c" />
+
+<CodeInfo>
+<What>
+- **`struct rx_desc` and `struct tx_desc`** are the card's "legacy" 16-byte descriptors: a buffer's physical address, a length, and status bits the card sets.
+- **`dma_frame`** takes a page from the physical memory manager and returns both addresses: the physical one for the card, and the kernel's view of it (through the direct map, `phys_to_virt`) for us.
+- **`make_buffers`** gives each ring 32 buffers of 2 KiB, two per page, and writes each one's physical address into its descriptor.
+- **`e1000e_init`** sets "link up" (`CTRL.SLU`), tells the card where each ring is and how long it is, gives it 31 receive descriptors (`RDT = 31`), and switches receiving on (`RCTL`): accept broadcasts (`BAM`), strip the CRC (`SECRC`), and buffer size 2048 (bits 16-17 left at 0). Transmitting is switched on with padding of short frames (`PSP`). Every transmit descriptor starts with DD set, meaning "free".
+- **`e1000e_send`** takes the transmit lock, checks the next descriptor is free, copies the frame, sets **EOP** (this is the whole frame), **IFCS** (add the CRC) and **RS** (set DD when sent), and moves the tail.
+- **`e1000e_receive`** hands each finished frame to `deliver`, then clears DD and writes the descriptor's index to `RDT`, giving it back.
+- **`e1000e_mac`** reads our MAC address from receive address register 0, where QEMU (and a real card's firmware) put it.
+</What>
+<Why>
+**Why the fence before writing `TDT`?** The card may start reading the descriptor as soon as the tail moves. The fence makes sure our writes to the descriptor are done first. On x86 ordinary stores are already seen in order, but the fence also stops the compiler from moving them.
+
+**Why does only one thread receive?** Only the net thread calls `e1000e_receive`, so `rx_next` needs no lock. Sending can happen from any thread (a shell command, the net thread answering), so it has `tx_lock`.
+
+**Why do the descriptors need physical addresses?** The card does not go through the CPU's page tables. It only knows physical memory.
+</Why>
+</CodeInfo>
+
+## Ethernet, ARP and the net thread: src/net.h and src/net.c
+
+Create `src/net.h`:
+
+```c title="src/net.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* The network stack (steps 46 to 49). Step 46: Ethernet and ARP. */
+
+/* Network byte order is big-endian; x86 is little-endian. */
+static inline uint16_t htons(uint16_t x) { return (uint16_t)((x << 8) | (x >> 8)); }
+static inline uint16_t ntohs(uint16_t x) { return htons(x); }
+static inline uint32_t htonl(uint32_t x) { return __builtin_bswap32(x); }
+static inline uint32_t ntohl(uint32_t x) { return __builtin_bswap32(x); }
+
+/* An IPv4 address, kept in host byte order: 10.0.2.15 is 0x0A00020F. */
+typedef uint32_t ip_addr;
+#define IP(a, b, c, d) (((ip_addr)(a) << 24) | ((b) << 16) | ((c) << 8) | (d))
+
+struct ethernet_header {
+    uint8_t destination[6];
+    uint8_t source[6];
+    uint16_t type;                  /* 0x0800 IPv4, 0x0806 ARP (big-endian) */
+} __attribute__((packed));
+
+#define ETHERTYPE_IPV4 0x0800
+#define ETHERTYPE_ARP  0x0806
+
+/* How this machine is set up on the network. */
+struct net_config {
+    uint8_t mac[6];
+    ip_addr address;                /* ours                                  */
+    ip_addr netmask;                /* which addresses are on our network    */
+    ip_addr gateway;                /* where everything else goes            */
+};
+extern struct net_config net;
+
+/* Start the net thread, after e1000e_init. */
+void net_init(void);
+
+/* Called from the card's interrupt: frames are waiting. */
+void net_wake(void);
+
+/* Send `length` bytes of payload, which start ETHERNET_HEADER bytes into
+   `frame`, to `mac` with this Ethernet type. Fills in the header. */
+#define ETHERNET_HEADER sizeof(struct ethernet_header)
+bool ethernet_send(const uint8_t mac[6], uint16_t type, uint8_t *frame, size_t length);
+
+/* Find the MAC address for `ip` on our network: from the ARP table, or by
+   asking (broadcast) and waiting up to `ms` milliseconds for the answer. */
+bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms);
+
+/* Print the ARP table. */
+void arp_list(void);
+
+/* "10.0.2.2" -> IP(10,0,2,2). False if it is not four numbers 0-255. */
+bool ip_parse(const char *text, ip_addr *out);
+
+/* Print an address as text: kprintf("%s", ip_text(a, buffer)). */
+const char *ip_text(ip_addr a, char buffer[16]);
+const char *mac_text(const uint8_t mac[6], char buffer[18]);
+```
+
+And `src/net.c`:
+
+```c title="src/net.c"
+#include "net.h"
+#include "e1000e.h"
+#include "thread.h"
+#include "timer.h"
+#include "string.h"
+#include "print.h"
+#include "lock.h"
+
+/* QEMU's "user" network: QEMU itself plays a router at 10.0.2.2, and
+   hands out 10.0.2.15 to the first machine that asks (step 48 asks; for
+   now we take it). */
+struct net_config net = {
+    .address = IP(10, 0, 2, 15),
+    .netmask = IP(255, 255, 255, 0),
+    .gateway = IP(10, 0, 2, 2),
+};
+
+static const uint8_t broadcast_mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+/* ---- Ethernet ------------------------------------------------------------ */
+
+bool ethernet_send(const uint8_t mac[6], uint16_t type, uint8_t *frame, size_t length) {
+    struct ethernet_header *h = (struct ethernet_header *)frame;
+    memcpy(h->destination, mac, 6);
+    memcpy(h->source, net.mac, 6);
+    h->type = htons(type);
+    length += ETHERNET_HEADER;
+    if (length < 60) {                          /* the shortest frame Ethernet allows */
+        memset(frame + length, 0, 60 - length);
+        length = 60;
+    }
+    return e1000e_send(frame, length);
+}
+
+/* ---- ARP: which MAC address has this IP address? ------------------------- */
+
+struct arp_packet {
+    uint16_t hardware_type;         /* 1: Ethernet                    */
+    uint16_t protocol_type;         /* 0x0800: IPv4                   */
+    uint8_t hardware_size;          /* 6: bytes in a MAC address      */
+    uint8_t protocol_size;          /* 4: bytes in an IPv4 address    */
+    uint16_t operation;             /* 1: request, 2: reply           */
+    uint8_t sender_mac[6];
+    uint32_t sender_ip;
+    uint8_t target_mac[6];
+    uint32_t target_ip;
+} __attribute__((packed));
+
+#define ARP_REQUEST 1
+#define ARP_REPLY   2
+#define ARP_ENTRIES 16
+
+static struct arp_entry {
+    ip_addr ip;
+    uint8_t mac[6];
+    bool used;
+} arp_table[ARP_ENTRIES];
+static int arp_oldest;              /* replace entries round-robin when full */
+static struct lock arp_lock;
+
+static void arp_remember(ip_addr ip, const uint8_t mac[6]) {
+    lock_acquire(&arp_lock);
+    struct arp_entry *slot = NULL;
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (arp_table[i].used && arp_table[i].ip == ip) slot = &arp_table[i];
+    }
+    if (slot == NULL) {
+        slot = &arp_table[arp_oldest];
+        arp_oldest = (arp_oldest + 1) % ARP_ENTRIES;
+    }
+    slot->ip = ip;
+    memcpy(slot->mac, mac, 6);
+    slot->used = true;
+    lock_release(&arp_lock);
+}
+
+static bool arp_lookup(ip_addr ip, uint8_t mac[6]) {
+    lock_acquire(&arp_lock);
+    bool found = false;
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (arp_table[i].used && arp_table[i].ip == ip) {
+            memcpy(mac, arp_table[i].mac, 6);
+            found = true;
+        }
+    }
+    lock_release(&arp_lock);
+    return found;
+}
+
+static void arp_send(uint16_t operation, const uint8_t to_mac[6], const uint8_t target_mac[6],
+                     ip_addr target_ip) {
+    uint8_t frame[FRAME_MAX];
+    struct arp_packet *a = (struct arp_packet *)(frame + ETHERNET_HEADER);
+    a->hardware_type = htons(1);
+    a->protocol_type = htons(ETHERTYPE_IPV4);
+    a->hardware_size = 6;
+    a->protocol_size = 4;
+    a->operation = htons(operation);
+    memcpy(a->sender_mac, net.mac, 6);
+    a->sender_ip = htonl(net.address);
+    memcpy(a->target_mac, target_mac, 6);
+    a->target_ip = htonl(target_ip);
+    ethernet_send(to_mac, ETHERTYPE_ARP, frame, sizeof(*a));
+}
+
+static void arp_receive(const uint8_t *data, size_t length) {
+    if (length < sizeof(struct arp_packet)) return;
+    const struct arp_packet *a = (const struct arp_packet *)data;
+    if (ntohs(a->hardware_type) != 1 || ntohs(a->protocol_type) != ETHERTYPE_IPV4) return;
+    ip_addr sender = ntohl(a->sender_ip), target = ntohl(a->target_ip);
+    if (target != net.address) return;          /* not about us */
+    /* Whoever asked or answered, we now know their MAC address. */
+    arp_remember(sender, a->sender_mac);
+    if (ntohs(a->operation) == ARP_REQUEST) {
+        arp_send(ARP_REPLY, a->sender_mac, a->sender_mac, sender);
+    }
+}
+
+bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms) {
+    if (arp_lookup(ip, mac)) return true;
+    static const uint8_t unknown[6] = { 0 };
+    uint64_t start = timer_ticks();
+    uint64_t asked = 0;
+    while ((timer_ticks() - start) * 10 < ms) {
+        if (asked == 0 || timer_ticks() - asked >= 50) {    /* ask every half second */
+            arp_send(ARP_REQUEST, broadcast_mac, unknown, ip);
+            asked = timer_ticks();
+        }
+        thread_sleep(10);
+        if (arp_lookup(ip, mac)) return true;
+    }
+    return false;
+}
+
+void arp_list(void) {
+    char ip_buffer[16], mac_buffer[18];
+    lock_acquire(&arp_lock);
+    struct arp_entry copy[ARP_ENTRIES];
+    memcpy(copy, arp_table, sizeof(copy));      /* print without holding the lock */
+    lock_release(&arp_lock);
+    bool any = false;
+    for (int i = 0; i < ARP_ENTRIES; i++) {
+        if (!copy[i].used) continue;
+        kprintf("  %s  is at  %s\n", ip_text(copy[i].ip, ip_buffer), mac_text(copy[i].mac, mac_buffer));
+        any = true;
+    }
+    if (!any) kprintf("  (empty)\n");
+}
+
+/* ---- The net thread -------------------------------------------------------- */
+
+static struct thread *net_thread;
+
+/* One frame from the card: look at its type and pass it on. */
+static void deliver(const uint8_t *frame, size_t length) {
+    if (length < ETHERNET_HEADER) return;
+    const struct ethernet_header *h = (const struct ethernet_header *)frame;
+    const uint8_t *data = frame + ETHERNET_HEADER;
+    length -= ETHERNET_HEADER;
+    switch (ntohs(h->type)) {
+    case ETHERTYPE_ARP: arp_receive(data, length); break;
+    default: break;                 /* not a protocol we speak */
+    }
+}
+
+/* Frames are handled here, not in the interrupt handler: replying takes
+   locks and can wait for the card. The interrupt only wakes us. */
+static void net_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        while (e1000e_receive(deliver) > 0) { }
+        thread_block();             /* until net_wake */
+    }
+}
+
+void net_wake(void) {
+    if (net_thread != NULL) thread_unblock(net_thread);
+}
+
+void net_init(void) {
+    e1000e_mac(net.mac);
+    net_thread = thread_create_paused("net", net_main, NULL);
+    if (net_thread != NULL) thread_resume(net_thread);
+}
+
+/* ---- Addresses as text ------------------------------------------------------ */
+
+bool ip_parse(const char *text, ip_addr *out) {
+    ip_addr result = 0;
+    for (int part = 0; part < 4; part++) {
+        if (*text < '0' || *text > '9') return false;
+        uint32_t value = 0;
+        while (*text >= '0' && *text <= '9') {
+            value = value * 10 + (*text++ - '0');
+            if (value > 255) return false;
+        }
+        result = (result << 8) | value;
+        if (part < 3 && *text++ != '.') return false;
+    }
+    if (*text != '\0') return false;
+    *out = result;
+    return true;
+}
+
+static char *put_number(char *p, uint32_t value) {
+    char digits[4];
+    int n = 0;
+    do { digits[n++] = '0' + value % 10; value /= 10; } while (value);
+    while (n) *p++ = digits[--n];
+    return p;
+}
+
+const char *ip_text(ip_addr a, char buffer[16]) {
+    char *p = buffer;
+    for (int part = 3; part >= 0; part--) {
+        p = put_number(p, (a >> (8 * part)) & 0xFF);
+        if (part) *p++ = '.';
+    }
+    *p = '\0';
+    return buffer;
+}
+
+const char *mac_text(const uint8_t mac[6], char buffer[18]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 6; i++) {
+        buffer[3 * i] = hex[mac[i] >> 4];
+        buffer[3 * i + 1] = hex[mac[i] & 15];
+        buffer[3 * i + 2] = i < 5 ? ':' : '\0';
+    }
+    return buffer;
+}
+```
+
+<ExampleFile path="step-46/src/net.c" />
+
+<CodeInfo>
+<What>
+- **`htons`, `ntohs`, `htonl`, `ntohl`** swap byte order. Network protocols store numbers **big-endian** (most significant byte first); x86 is little-endian.
+- **`ip_addr`** keeps an IPv4 address as a plain number in our byte order, so `10.0.2.15` is `0x0A00020F` and comparing addresses is just `==`. We swap it only when it goes into or out of a packet.
+- **`struct net_config net`** holds our MAC address, IP address, netmask and gateway.
+- **`ethernet_send`** fills in the 14-byte Ethernet header in front of the payload and pads the frame to 60 bytes.
+- **The ARP table** has 16 entries. `arp_remember` updates an entry or takes the next one round-robin; `arp_lookup` finds one.
+- **`arp_receive`** ignores ARP packets about other addresses. For one about us, it remembers the sender (whoever asks for us is about to talk to us) and, for a request, sends a reply.
+- **`arp_resolve`** looks in the table, and if the address is not there, broadcasts a request every half second until the answer arrives or the time runs out.
+- **`net_main`** is the net thread: it receives every waiting frame, then blocks until `net_wake` (called by the receive interrupt) unblocks it.
+- **`deliver`** looks at the Ethernet type and passes ARP packets on. Step 47 adds IPv4 here.
+</What>
+<Why>
+**Why a thread and not the interrupt handler?** Answering an ARP request means sending, which takes `tx_lock`, and later protocols need more locks and may wait. An interrupt handler must not wait for anything, so it only wakes the thread. Linux works the same way at heart: its interrupt handler schedules "NAPI" polling, which runs later and processes many frames at once.
+
+**Why can't a wake-up be lost?** If the interrupt comes after `e1000e_receive` returned 0 but before `thread_block`, `thread_unblock` sees the thread is not blocked yet and leaves it a note (`wakeup_pending`, step 34), so `thread_block` returns at once and the loop looks again.
+
+**Why the frame buffer on the stack?** `uint8_t frame[FRAME_MAX]` is 1514 bytes. Kernel stacks are 16 KiB, so this is fine, and it means no allocation and no lock for each packet.
+</Why>
+</CodeInfo>
+
+## The commands: src/cmd_net.c, src/shell.h and src/shell.c
+
+Create `src/cmd_net.c`. Steps 47 to 49 add more commands to it.
+
+```c title="src/cmd_net.c"
+#include "shell.h"
+#include "net.h"
+#include "e1000e.h"
+#include "print.h"
+
+/* Commands for the network (steps 46 to 49). */
+
+/* ifconfig: our addresses, and how many frames went each way. */
+static void cmd_ifconfig(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    if (!e1000e_present()) {
+        shell_error("ifconfig: no network card\n");
+        return;
+    }
+    char a[16], b[16], c[16], m[18];
+    uint64_t sent, received, dropped;
+    e1000e_counts(&sent, &received, &dropped);
+    kprintf("eth0  MAC %s\n", mac_text(net.mac, m));
+    kprintf("      IP %s  netmask %s  gateway %s\n", ip_text(net.address, a),
+            ip_text(net.netmask, b), ip_text(net.gateway, c));
+    kprintf("      %lu frames sent, %lu received, %lu dropped\n", sent, received, dropped);
+}
+
+/* arp [IP]: show the ARP table, or find one address's MAC. */
+static void cmd_arp(int argc, char **argv) {
+    if (argc == 1) {
+        arp_list();
+        return;
+    }
+    ip_addr ip;
+    if (argc != 2 || !ip_parse(argv[1], &ip)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t mac[6];
+    char m[18];
+    if (arp_resolve(ip, mac, 2000)) {
+        kprintf("%s is at %s\n", argv[1], mac_text(mac, m));
+    } else {
+        shell_error("arp: no answer from %s\n", argv[1]);
+    }
+}
+
+const struct command net_commands[] = {
+    { "ifconfig", "ifconfig",        "show the network card and our addresses",  NEEDS_NOTHING, cmd_ifconfig },
+    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+In `src/shell.h`, after `tar_commands`:
+
+```c title="src/shell.h"
+extern const struct command net_commands[];      /* cmd_net.c (step 46) */
+```
+
+In `src/shell.c`, add the table to the list:
+
+```c title="src/shell.c"
+static const struct command *const tables[] = {
+    shell_commands, system_commands, file_commands, text_commands, edit_commands,
+    tar_commands, net_commands,
+};
+```
+
+<CodeInfo>
+<What>
+- **`ifconfig`** prints the card's MAC address, our addresses and how many frames went each way. (The name comes from Unix, where it configures interfaces; ours only shows one, `eth0`.)
+- **`arp`** with no argument prints the table; with an address, it looks that address up, asking the network if needed, for up to 2 seconds.
+</What>
+<Why>
+**Why a separate file?** The network commands will grow over the next three steps, and keeping them together keeps `cmd_system.c` about the system.
+</Why>
+</CodeInfo>
+
+## Starting it: src/main.c and the Makefile
+
+In `src/main.c`, include the new headers after `msix.h`:
+
+```c title="src/main.c"
+#include "e1000e.h"
+#include "net.h"
+```
+
+and after `msix_init`, start the driver and the net thread:
+
+```c title="src/main.c"
+    if (e1000e_init()) {                    /* send and receive frames (step 46) */
+        net_init();
+        char m[18];
+        kprintf("e1000e: MAC %s, link %s\n", mac_text(net.mac, m),
+                e1000e_link_up() ? "up" : "down");
+    }
+```
+
+When no network option is given, QEMU's q35 machine adds an e1000e on the user network by itself: that is the card step 42 found. In the `Makefile`, ask for it by name, so that later steps can add options to it. It stays at the same PCI address (00:02.0):
+
+```makefile title="Makefile"
+QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand,+fsgsbase -smp 4 -device edu -nic user,model=e1000e -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+<CodeInfo>
+<What>
+- **`e1000e_init`** runs after `msix_init`, which found the card and set up its interrupts, and before `balance_init`.
+- **`-nic user,model=e1000e`** asks for the same card on the same network that QEMU gave us by default.
+</What>
+<Why>
+**Why start the net thread from `kmain`?** It needs the scheduler running, and `kmain` is already thread 0 at this point.
+</Why>
+</CodeInfo>
+
+## Build and run
+
+`make run`, then look at the card and talk to QEMU's router:
+
+<Checkpoint>
+```text
+PCI: found 8 devices (type lspci to list them)
+edu: version 1.0 at 0x00000000fea00000, MSI capability at 0x40 (64-bit addresses)
+e1000e: MSI-X with 5 table entries in BAR 3; queues on CPUs 0 1 2 3
+e1000e: MAC 52:54:00:12:34:56, link up
+...
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:56
+      IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
+      0 frames sent, 0 received, 0 dropped
+root:/home> arp 10.0.2.2
+10.0.2.2 is at 52:55:0a:00:02:02
+root:/home> arp 10.0.2.3
+10.0.2.3 is at 52:55:0a:00:02:03
+root:/home> arp 10.0.2.99
+arp: no answer from 10.0.2.99
+root:/home> arp
+  10.0.2.2  is at  52:55:0a:00:02:02
+  10.0.2.3  is at  52:55:0a:00:02:03
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:56
+      IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
+      6 frames sent, 2 received, 0 dropped
+```
+- QEMU's router and DNS server answered with their MAC addresses, which QEMU makes from their IP addresses (`0a:00:02:02` is 10.0.2.2).
+- Nobody has 10.0.2.99, so we asked 4 times (once every half second for 2 seconds) and gave up: 1 + 1 + 4 = 6 frames sent.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **A page fault at boot, at an address ending in 2800**: the register mapping is still one page (`map_device(bar0, 0x20000)` in `msix_init`).
+- **`e1000e: no card with MSI-X`**: QEMU has no e1000e. Check the `-nic` option, and that you did not add `-nic none` or `-net none`.
+- **`arp` never gets an answer, and `ifconfig` shows 0 received**: check that the receive ring is switched on (`RCTL_EN`), that `RDT` is 31, not 0 (head == tail means the card owns nothing), and that queue 0's interrupt calls `e1000e_receive_interrupt`.
+- **Frames are sent but QEMU ignores them**: the MAC addresses in the frame are wrong (check `e1000e_mac`), or the descriptor has no `EOP`.
+- **It works once, then stops receiving**: `e1000e_receive` must clear DD and write each finished descriptor's index to `RDT`.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+A real driver uses the card's newer descriptor formats, which can also check and fill in TCP and UDP checksums, and split large sends into frames itself (segmentation offload). It allocates a fresh buffer for each frame and passes it up the stack instead of copying, recycles buffers in batches, and with NAPI switches the receive interrupt off while a burst is being processed. ARP entries also expire, so a machine that changes its card is found again.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- A network card moves frames with DMA, through rings of descriptors that point at buffers in physical memory.
+- The card owns the receive descriptors from head up to tail; the driver gives each one back after taking its frame.
+- The interrupt only wakes a net thread, which does the work that may need locks.
+- An Ethernet frame is two MAC addresses, a type and the data, at least 60 bytes long.
+- ARP turns an IP address into a MAC address with a broadcast question and a direct answer.
+- QEMU's user network puts a virtual router at 10.0.2.2 and gives us 10.0.2.15.
+</Summary>
+
+Next, [step 47](/build/ping-other-machines) puts IPv4 on top of Ethernet and answers `ping`.

@@ -126,6 +126,10 @@ Open `net.pcap` in Wireshark to see every frame your OS sent and received, decod
 Each layer wraps the one above: Ethernet frames carry IP packets, which carry UDP or TCP segments, which carry your data. Build from the bottom: driver, Ethernet, ARP, IPv4 and ICMP, UDP, then TCP and sockets.
 </Callout>
 
+<Callout type="tip" title="Build it">
+The build guide's Advanced 4 builds this stack in four steps, from an e1000e driver to a web server you open in your browser. Start at [step 46](/build/send-and-receive-network-frames).
+</Callout>
+
 ## What have we learned?
 
 <Summary>

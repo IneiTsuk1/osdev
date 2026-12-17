@@ -1171,4 +1171,4 @@ Linux does let exceptions inside an NMI handler return with `iretq`, and handles
 - Debug exceptions and machine checks can arrive in the same entry window, so they get paranoid entries and IST stacks too.
 </Summary>
 
-This is the end of Advanced 3, and of the guide so far. Your kernel now sends interrupts straight to the CPU that should handle them, keeps the TLB warm across switches, and handles the one interrupt that nothing can block. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.
+This is the end of Advanced 3. Your kernel now sends interrupts straight to the CPU that should handle them, keeps the TLB warm across switches, and handles the one interrupt that nothing can block. Next, Advanced 4 connects it to the network: [step 46](/build/send-and-receive-network-frames) sends and receives its first frames.

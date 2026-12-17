@@ -1,0 +1,1124 @@
+---
+title: "Step 49: Serve web pages over TCP"
+description: "Build a small TCP: the three-way handshake, sequence numbers and acknowledgements, a receive window, resending lost data with a growing timeout, and a clean close. Then run a tiny web server on it and open its pages in your browser."
+type: guide
+difficulty: advanced
+category: network
+order: 49
+estimatedTime: 120
+architecture: x86-64
+prerequisites:
+  - send-udp-and-get-an-address
+related:
+  - networking
+sources:
+  - title: RFC 9293 – Transmission Control Protocol
+    url: https://www.rfc-editor.org/rfc/rfc9293
+  - title: RFC 6298 – Computing TCP's Retransmission Timer
+    url: https://www.rfc-editor.org/rfc/rfc6298
+  - title: RFC 1945 – Hypertext Transfer Protocol, HTTP/1.0
+    url: https://www.rfc-editor.org/rfc/rfc1945
+  - title: OSDev Wiki – TCP
+    url: https://wiki.osdev.org/TCP
+---
+
+import webScreenshot from '../../assets/build/web-step-49.png'
+
+<LearningObjectives title="In this step you will">
+- See how **TCP** turns lost, late and repeated packets into a reliable stream of bytes.
+- Open connections with the **three-way handshake**, and close them with **FIN** in both directions.
+- Number every byte with **sequence numbers**, and **acknowledge** what arrived.
+- Respect the other side's **window**, and **resend** what was lost, waiting twice as long each time.
+- Follow each connection through its **states**, and list them with `netstat`.
+- Run a tiny **web server** that serves files from `/www`, and open it in your browser.
+</LearningObjectives>
+
+## What TCP adds
+
+UDP sends datagrams and hopes. **TCP**, the Transmission Control Protocol, gives two programs a **connection**: a stream of bytes in each direction that arrives complete and in order, or tells you it failed. It builds that out of the same unreliable IP packets, with four ideas:
+
+- **Sequence numbers.** Every byte sent has a number. Each segment's header says the number of its first byte (`seq`).
+- **Acknowledgements.** The receiver tells the sender the number of the next byte it expects (`ack`). Everything before it has arrived.
+- **Retransmission.** A sender that gets no acknowledgement in time sends the data again. The receiver throws away bytes it already has.
+- **A window.** The receiver says how many more bytes it has room for (`window`), and the sender never sends more than that. This is **flow control**.
+
+A segment's header is 20 bytes: the two ports, `seq`, `ack`, the header length, six **flags**, the window, a checksum (with the same pseudo-header as UDP) and an "urgent" pointer nobody uses. The flags that matter here are **SYN** (start), **ACK** (the `ack` field is valid), **FIN** (I have no more data), **RST** (this connection is over, now) and **PSH** (pass the data on without waiting).
+
+## Opening and closing
+
+Each side picks a random **initial sequence number**. The **three-way handshake** tells each side the other's. SYN and FIN each use up one sequence number, as if they were a byte of data, so that they can be acknowledged too.
+
+<Diagram caption="A browser fetching a page: handshake, request, answer, close." chart={`
+sequenceDiagram
+  participant B as Browser (your PC)
+  participant K as Our kernel, port 80
+  B->>K: SYN, seq = x
+  K->>B: SYN+ACK, seq = y, ack = x+1
+  B->>K: ACK, ack = y+1  (now ESTABLISHED)
+  B->>K: GET / HTTP/1.1 ... (seq = x+1)
+  K->>B: ACK
+  K->>B: HTTP/1.0 200 OK ... (seq = y+1)
+  B->>K: ACK
+  K->>B: FIN (we are done)
+  B->>K: ACK of our FIN, then FIN
+  K->>B: ACK of their FIN
+`} />
+
+Either side can close first, and each direction closes on its own: after sending FIN, a side can still receive. That is what the **states** keep track of:
+
+<Diagram caption="The states our TCP uses. It only accepts connections, so it starts at SYN_RECEIVED." chart={`
+stateDiagram-v2
+  [*] --> SYN_RECEIVED: SYN arrives on a listening port / send SYN+ACK
+  SYN_RECEIVED --> ESTABLISHED: ACK of our SYN
+  ESTABLISHED --> CLOSE_WAIT: their FIN / ACK it
+  ESTABLISHED --> FIN_WAIT_1: we close / send FIN
+  CLOSE_WAIT --> LAST_ACK: we close / send FIN
+  FIN_WAIT_1 --> FIN_WAIT_2: ACK of our FIN
+  FIN_WAIT_1 --> CLOSING: their FIN / ACK it
+  FIN_WAIT_2 --> CLOSED: their FIN / ACK it
+  CLOSING --> CLOSED: ACK of our FIN
+  LAST_ACK --> CLOSED: ACK of our FIN
+  CLOSED --> [*]: tcp_close frees it
+`} />
+
+## What we leave out
+
+A full TCP is one of the bigger pieces of a kernel. Ours is small enough to read in one sitting, because it leaves out what makes TCP **fast** and keeps what makes it **correct**:
+
+- It only accepts connections; it cannot open one.
+- It sends one batch of data (up to the window), then waits until all of it is acknowledged. Real TCP keeps sending as acknowledgements arrive.
+- It has no **congestion control**: it does not slow down when the network is overloaded. On a busy real network, that is rude.
+- Its first resend timeout is a fixed 200 ms, doubling each time; real TCP measures the round trip.
+- It drops segments that arrive out of order instead of keeping them for later.
+- It skips the **TIME_WAIT** state, in which a closed connection lingers to catch late copies of old segments.
+
+## HTTP
+
+A web browser speaks **HTTP** over TCP. In its simplest form, the browser opens a connection and sends a request, lines of text ending with an empty line:
+
+```text
+GET /style.css HTTP/1.1
+Host: localhost:8080
+User-Agent: ...
+
+```
+
+The server answers with a status line, headers, an empty line and the file itself:
+
+```text
+HTTP/1.0 200 OK
+Content-Type: text/css
+Content-Length: 132
+Connection: close
+
+body { font-family: sans-serif; ... }
+```
+
+We answer as HTTP/1.0 with `Connection: close`: one request per connection, then we close it. `Content-Length` tells the browser how much to read.
+
+<LearnMore slugs={['networking']} />
+
+## TCP: src/tcp.h and src/tcp.c
+
+Create `src/tcp.h`:
+
+```c title="src/tcp.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "ip.h"
+
+/* A small TCP (step 49): enough to be a server. It accepts connections,
+   delivers bytes in order, resends what is lost, and closes cleanly. It
+   cannot open connections itself, and it skips much of what a real TCP
+   does to go fast (see the page). */
+
+struct tcp_header {
+    uint16_t source_port;
+    uint16_t destination_port;
+    uint32_t seq;                   /* the number of our first data byte here */
+    uint32_t ack;                   /* the next byte we expect from them      */
+    uint8_t data_offset;            /* header length in 4-byte words, << 4    */
+    uint8_t flags;
+    uint16_t window;                /* how many more bytes they may send us   */
+    uint16_t checksum;
+    uint16_t urgent;
+} __attribute__((packed));
+
+#define TCP_HEADER sizeof(struct tcp_header)
+#define TCP_FIN 0x01                /* no more data from me     */
+#define TCP_SYN 0x02                /* let's start; my first seq */
+#define TCP_RST 0x04                /* this connection is over  */
+#define TCP_PSH 0x08                /* hand the data on now     */
+#define TCP_ACK 0x10                /* the ack field is valid    */
+
+struct tcp_connection;
+
+/* Accept connections to `port` from now on. */
+bool tcp_listen(uint16_t port);
+
+/* Wait for the next connection to `port`. */
+struct tcp_connection *tcp_accept(uint16_t port);
+
+/* Wait up to `ms` for data. Returns how many bytes were read, 0 when the
+   other side has closed and everything is read, or -1 on a reset or
+   when the time runs out. */
+int64_t tcp_read(struct tcp_connection *c, void *buffer, size_t size, uint64_t ms);
+
+/* Send all `length` bytes and wait until the other side has them.
+   False if the connection was reset or they stopped answering. */
+bool tcp_write(struct tcp_connection *c, const void *data, size_t length);
+
+/* Say we are done, wait (a little) for the other side to agree, and
+   free the connection. */
+void tcp_close(struct tcp_connection *c);
+
+/* A segment from ip_receive. */
+void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length);
+
+/* Print every connection, like netstat. */
+void tcp_list(void);
+```
+
+And `src/tcp.c`:
+
+```c title="src/tcp.c"
+#include "tcp.h"
+#include "e1000e.h"
+#include "lock.h"
+#include "print.h"
+#include "random.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+
+/* ---- Connections ---------------------------------------------------------------- */
+
+enum tcp_state {
+    TCP_FREE,                       /* slot not in use                          */
+    TCP_SYN_RECEIVED,               /* they sent SYN, we answered SYN+ACK       */
+    TCP_ESTABLISHED,                /* both ways open                           */
+    TCP_CLOSE_WAIT,                 /* they sent FIN; we may still send         */
+    TCP_FIN_WAIT_1,                 /* we sent FIN, not yet acknowledged        */
+    TCP_FIN_WAIT_2,                 /* our FIN acknowledged; waiting for theirs */
+    TCP_CLOSING,                    /* both sent FIN; ours not yet acknowledged */
+    TCP_LAST_ACK,                   /* they closed, then we did; waiting for ack */
+    TCP_CLOSED,                     /* over; waits for tcp_close to free it     */
+};
+
+static const char *state_names[] = {
+    "FREE", "SYN_RECEIVED", "ESTABLISHED", "CLOSE_WAIT", "FIN_WAIT_1",
+    "FIN_WAIT_2", "CLOSING", "LAST_ACK", "CLOSED",
+};
+
+#define MAX_CONNECTIONS 8
+#define RECEIVE_BUFFER 4096         /* also the most we let them send unread */
+#define OUR_MSS 1460                /* 1500 - 20 (IPv4) - 20 (TCP)           */
+
+struct tcp_connection {
+    enum tcp_state state;
+    bool accepted;                  /* tcp_accept has handed it out          */
+    bool reset;                     /* they sent RST                         */
+    bool peer_closed;               /* their FIN came: no more data          */
+    ip_addr remote;
+    uint16_t remote_port, local_port;
+    /* Sending. Bytes before snd_una are acknowledged; snd_una up to
+       snd_nxt are sent and not yet acknowledged. */
+    uint32_t snd_una, snd_nxt;
+    uint32_t peer_window;           /* how much they will take               */
+    uint16_t peer_mss;              /* the biggest segment they want         */
+    /* Receiving: rcv_nxt is the next byte we expect. */
+    uint32_t irs, rcv_nxt;
+    uint8_t buffer[RECEIVE_BUFFER];
+    size_t buffer_start, buffer_count;
+    uint64_t born;                  /* tick, to drop half-open connections  */
+};
+
+static struct tcp_connection connections[MAX_CONNECTIONS];
+static uint16_t listening[4];
+static struct lock tcp_lock;        /* guards everything above */
+
+/* Sequence numbers wrap around at 2^32, so compare them by difference. */
+static bool seq_after(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+
+static uint16_t window_of(const struct tcp_connection *c) {
+    return (uint16_t)(RECEIVE_BUFFER - c->buffer_count);
+}
+
+bool tcp_listen(uint16_t port) {
+    bool ok = false;
+    lock_acquire(&tcp_lock);
+    for (int i = 0; i < 4 && !ok; i++) {
+        if (listening[i] == 0) {
+            listening[i] = port;
+            ok = true;
+        }
+    }
+    lock_release(&tcp_lock);
+    return ok;
+}
+
+static bool is_listening(uint16_t port) {
+    for (int i = 0; i < 4; i++) {
+        if (listening[i] == port) return true;
+    }
+    return false;
+}
+
+/* ---- Sending one segment ---------------------------------------------------------- */
+
+/* What to send, worked out with tcp_lock held and sent after it is
+   released: ip_send may have to wait for the card or for ARP. */
+struct segment {
+    ip_addr to;
+    uint16_t from_port, to_port;
+    uint32_t seq, ack;
+    uint8_t flags;
+    uint16_t window;
+    const uint8_t *data;
+    size_t length;
+};
+
+static bool transmit(const struct segment *s) {
+    uint8_t frame[FRAME_MAX];
+    struct tcp_header *h = (struct tcp_header *)(frame + IP_PAYLOAD_OFFSET);
+    size_t header = TCP_HEADER;
+    if (s->flags & TCP_SYN) {
+        /* Option 2 (MSS), 4 bytes: the biggest segment we take. */
+        uint8_t *option = (uint8_t *)(h + 1);
+        option[0] = 2;
+        option[1] = 4;
+        option[2] = OUR_MSS >> 8;
+        option[3] = OUR_MSS & 0xFF;
+        header += 4;
+    }
+    if (header + s->length > IP_PAYLOAD_MAX) return false;
+    h->source_port = htons(s->from_port);
+    h->destination_port = htons(s->to_port);
+    h->seq = htonl(s->seq);
+    h->ack = htonl(s->ack);
+    h->data_offset = (uint8_t)((header / 4) << 4);
+    h->flags = s->flags;
+    h->window = htons(s->window);
+    h->checksum = 0;
+    h->urgent = 0;
+    if (s->length > 0) memcpy((uint8_t *)h + header, s->data, s->length);
+    size_t total = header + s->length;
+    /* Like UDP's, the checksum covers a pseudo-header too. */
+    uint32_t pseudo = (net.address >> 16) + (net.address & 0xFFFF) + (s->to >> 16) +
+                      (s->to & 0xFFFF) + IP_PROTOCOL_TCP + (uint32_t)total;
+    h->checksum = ip_checksum(h, total, pseudo);
+    return ip_send(s->to, IP_PROTOCOL_TCP, frame, total);
+}
+
+/* A bare segment for connection `c`: an ACK, FIN or SYN with no data. */
+static struct segment control(const struct tcp_connection *c, uint32_t seq, uint8_t flags) {
+    struct segment s = {
+        .to = c->remote, .from_port = c->local_port, .to_port = c->remote_port,
+        .seq = seq, .ack = c->rcv_nxt, .flags = flags, .window = window_of(c),
+    };
+    return s;
+}
+
+/* ---- Receiving (on the net thread) ------------------------------------------------- */
+
+static struct tcp_connection *find(ip_addr remote, uint16_t remote_port, uint16_t local_port) {
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        struct tcp_connection *c = &connections[i];
+        if (c->state != TCP_FREE && c->remote == remote && c->remote_port == remote_port &&
+            c->local_port == local_port) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* A free slot. A half-open connection older than 5 seconds counts as
+   free: its SYN+ACK was never answered. */
+static struct tcp_connection *new_connection(void) {
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        struct tcp_connection *c = &connections[i];
+        if (c->state == TCP_FREE ||
+            (c->state == TCP_SYN_RECEIVED && timer_ticks() - c->born > 500)) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* The MSS option in a SYN, or TCP's default of 536 if it has none. */
+static uint16_t peer_mss(const uint8_t *options, size_t length) {
+    size_t i = 0;
+    while (i < length && options[i] != 0) {            /* 0: end of options */
+        if (options[i] == 1) { i++; continue; }         /* 1: padding        */
+        if (i + 1 >= length || options[i + 1] < 2 || i + options[i + 1] > length) break;
+        if (options[i] == 2 && options[i + 1] == 4) {
+            uint16_t mss = (uint16_t)(options[i + 2] << 8 | options[i + 3]);
+            return mss < OUR_MSS ? mss : OUR_MSS;
+        }
+        i += options[i + 1];
+    }
+    return 536;
+}
+
+void tcp_receive(ip_addr from, ip_addr to, const uint8_t *data, size_t length) {
+    if (length < TCP_HEADER) return;
+    const struct tcp_header *h = (const struct tcp_header *)data;
+    size_t header = (size_t)(h->data_offset >> 4) * 4;
+    if (header < TCP_HEADER || header > length) return;
+    uint32_t pseudo = (from >> 16) + (from & 0xFFFF) + (to >> 16) + (to & 0xFFFF) +
+                      IP_PROTOCOL_TCP + (uint32_t)length;
+    if (ip_checksum(data, length, pseudo) != 0) return;     /* damaged */
+
+    uint16_t remote_port = ntohs(h->source_port), local_port = ntohs(h->destination_port);
+    uint32_t seq = ntohl(h->seq), ack = ntohl(h->ack);
+    uint8_t flags = h->flags;
+    const uint8_t *payload = data + header;
+    size_t payload_length = length - header;
+
+    struct segment reply;
+    bool send_reply = false;
+    lock_acquire(&tcp_lock);
+    struct tcp_connection *c = find(from, remote_port, local_port);
+
+    if (c == NULL) {
+        if ((flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN && is_listening(local_port) &&
+            (c = new_connection()) != NULL) {
+            /* Someone wants to connect: remember them, answer SYN+ACK. */
+            memset(c, 0, sizeof(*c));
+            c->state = TCP_SYN_RECEIVED;
+            c->remote = from;
+            c->remote_port = remote_port;
+            c->local_port = local_port;
+            c->irs = seq;
+            c->rcv_nxt = seq + 1;                   /* a SYN counts as one byte */
+            /* Our first sequence number is random, so that nobody can guess
+               it and slip forged segments into the connection. */
+            c->snd_una = (uint32_t)random_u64();
+            c->snd_nxt = c->snd_una + 1;
+            c->peer_window = ntohs(h->window);
+            c->peer_mss = peer_mss(data + TCP_HEADER, header - TCP_HEADER);
+            c->born = timer_ticks();
+            reply = control(c, c->snd_una, TCP_SYN | TCP_ACK);
+            send_reply = true;
+        } else if (!(flags & TCP_RST)) {
+            /* Nobody here: say so with RST, as the standard asks. */
+            struct segment s = { .to = from, .from_port = local_port, .to_port = remote_port };
+            if (flags & TCP_ACK) {
+                s.seq = ack;
+                s.flags = TCP_RST;
+            } else {
+                s.ack = seq + (uint32_t)payload_length + ((flags & TCP_SYN) ? 1 : 0) +
+                        ((flags & TCP_FIN) ? 1 : 0);
+                s.flags = TCP_RST | TCP_ACK;
+            }
+            reply = s;
+            send_reply = true;
+        }
+        lock_release(&tcp_lock);
+        if (send_reply) transmit(&reply);
+        return;
+    }
+
+    if (flags & TCP_RST) {
+        /* Only believe an RST that fits where we are in their stream. */
+        if (seq == c->rcv_nxt) {
+            c->reset = true;
+            c->state = c->accepted ? TCP_CLOSED : TCP_FREE;
+        }
+        lock_release(&tcp_lock);
+        return;
+    }
+
+    if (flags & TCP_SYN) {
+        /* Their SYN again: our SYN+ACK was lost. Send it again. */
+        if (c->state == TCP_SYN_RECEIVED && seq == c->irs) {
+            reply = control(c, c->snd_una, TCP_SYN | TCP_ACK);
+            send_reply = true;
+        }
+        lock_release(&tcp_lock);
+        if (send_reply) transmit(&reply);
+        return;
+    }
+
+    if (flags & TCP_ACK) {
+        if (c->state == TCP_SYN_RECEIVED) {
+            if (ack != c->snd_nxt) {
+                lock_release(&tcp_lock);
+                return;
+            }
+            c->state = TCP_ESTABLISHED;             /* the handshake is done */
+        }
+        /* Bytes up to `ack` arrived: move snd_una on. */
+        if (seq_after(ack, c->snd_una) && !seq_after(ack, c->snd_nxt)) c->snd_una = ack;
+        c->peer_window = ntohs(h->window);
+        if (c->snd_una == c->snd_nxt) {             /* everything, our FIN too */
+            if (c->state == TCP_FIN_WAIT_1) c->state = TCP_FIN_WAIT_2;
+            else if (c->state == TCP_CLOSING || c->state == TCP_LAST_ACK) c->state = TCP_CLOSED;
+        }
+    }
+
+    bool can_receive = c->state == TCP_ESTABLISHED || c->state == TCP_FIN_WAIT_1 ||
+                       c->state == TCP_FIN_WAIT_2;
+    if (payload_length > 0 && can_receive) {
+        if (seq == c->rcv_nxt) {
+            /* The next bytes in order: keep as many as fit. */
+            size_t room = RECEIVE_BUFFER - c->buffer_count;
+            size_t take = payload_length < room ? payload_length : room;
+            for (size_t i = 0; i < take; i++) {
+                c->buffer[(c->buffer_start + c->buffer_count + i) % RECEIVE_BUFFER] = payload[i];
+            }
+            c->buffer_count += take;
+            c->rcv_nxt += (uint32_t)take;
+        }
+        /* Out of order or not: acknowledge what we have. If bytes went
+           missing, this tells them where to start again. */
+        reply = control(c, c->snd_nxt, TCP_ACK);
+        send_reply = true;
+    }
+
+    /* Their FIN, if it comes right after the data we have. */
+    if ((flags & TCP_FIN) && seq + (uint32_t)payload_length == c->rcv_nxt && !c->peer_closed &&
+        c->state != TCP_SYN_RECEIVED) {
+        c->rcv_nxt++;                               /* a FIN counts as one byte too */
+        c->peer_closed = true;
+        if (c->state == TCP_ESTABLISHED) c->state = TCP_CLOSE_WAIT;
+        else if (c->state == TCP_FIN_WAIT_1) c->state = TCP_CLOSING;
+        else if (c->state == TCP_FIN_WAIT_2) c->state = TCP_CLOSED;
+        reply = control(c, c->snd_nxt, TCP_ACK);
+        send_reply = true;
+    }
+    lock_release(&tcp_lock);
+    if (send_reply) transmit(&reply);
+}
+
+/* ---- The calls a server makes (on its own thread) ----------------------------------- */
+
+struct tcp_connection *tcp_accept(uint16_t port) {
+    for (;;) {
+        lock_acquire(&tcp_lock);
+        for (int i = 0; i < MAX_CONNECTIONS; i++) {
+            struct tcp_connection *c = &connections[i];
+            if (c->local_port == port && !c->accepted && c->state != TCP_FREE &&
+                c->state != TCP_SYN_RECEIVED) {
+                c->accepted = true;
+                lock_release(&tcp_lock);
+                return c;
+            }
+        }
+        lock_release(&tcp_lock);
+        /* A real kernel puts the thread on a wait queue that the net
+           thread wakes. Like arp_resolve, we look again every 10 ms. */
+        thread_sleep(10);
+    }
+}
+
+int64_t tcp_read(struct tcp_connection *c, void *buffer, size_t size, uint64_t ms) {
+    uint64_t give_up = timer_ticks() + ms / 10;
+    for (;;) {
+        lock_acquire(&tcp_lock);
+        if (c->buffer_count > 0) {
+            bool was_full = window_of(c) < c->peer_mss;
+            size_t n = c->buffer_count < size ? c->buffer_count : size;
+            for (size_t i = 0; i < n; i++) {
+                ((uint8_t *)buffer)[i] = c->buffer[(c->buffer_start + i) % RECEIVE_BUFFER];
+            }
+            c->buffer_start = (c->buffer_start + n) % RECEIVE_BUFFER;
+            c->buffer_count -= n;
+            /* If we had told them to stop, tell them there is room again. */
+            struct segment update = control(c, c->snd_nxt, TCP_ACK);
+            lock_release(&tcp_lock);
+            if (was_full) transmit(&update);
+            return (int64_t)n;
+        }
+        bool over = c->reset || c->peer_closed || c->state == TCP_CLOSED;
+        bool reset = c->reset;
+        lock_release(&tcp_lock);
+        if (over) return reset ? -1 : 0;
+        if (timer_ticks() >= give_up) return -1;
+        thread_sleep(10);
+    }
+}
+
+/* Wait until everything sent is acknowledged, up to `ticks`. */
+static bool wait_for_ack(struct tcp_connection *c, uint64_t ticks) {
+    uint64_t give_up = timer_ticks() + ticks;
+    while (timer_ticks() < give_up) {
+        lock_acquire(&tcp_lock);
+        bool done = c->snd_una == c->snd_nxt, reset = c->reset;
+        lock_release(&tcp_lock);
+        if (reset) return false;
+        if (done) return true;
+        thread_sleep(10);
+    }
+    return false;
+}
+
+/* Their buffer is full (window 0): wait up to 10 s for an ACK that opens
+   it. A real TCP also sends "window probes", in case that ACK is lost. */
+static bool wait_for_window(struct tcp_connection *c) {
+    uint64_t give_up = timer_ticks() + 1000;
+    while (timer_ticks() < give_up) {
+        lock_acquire(&tcp_lock);
+        bool open = c->peer_window > 0, reset = c->reset;
+        lock_release(&tcp_lock);
+        if (reset) return false;
+        if (open) return true;
+        thread_sleep(10);
+    }
+    return false;
+}
+
+bool tcp_write(struct tcp_connection *c, const void *data, size_t length) {
+    const uint8_t *bytes = data;
+    size_t done = 0;
+    while (done < length) {
+        lock_acquire(&tcp_lock);
+        bool open = !c->reset && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT);
+        uint32_t start = c->snd_nxt;
+        size_t chunk = length - done;
+        if (chunk > c->peer_window) chunk = c->peer_window;    /* no more than they take */
+        c->snd_nxt = start + (uint32_t)chunk;
+        lock_release(&tcp_lock);
+        if (!open) return false;
+        if (chunk == 0) {
+            /* Their buffer is full. Wait for the ACK that opens it. */
+            if (!wait_for_window(c)) return false;
+            continue;
+        }
+        /* Send the chunk in segments of at most peer_mss bytes, then wait
+           for the ACK. No ACK in time: send again what is still missing,
+           waiting twice as long each time (0.2 s, 0.4 s, ... 3.2 s). */
+        bool acknowledged = false;
+        for (uint64_t timeout = 20; timeout <= 320 && !acknowledged; timeout *= 2) {
+            lock_acquire(&tcp_lock);
+            uint32_t from = c->snd_una;
+            struct segment s = control(c, 0, TCP_ACK);
+            uint16_t mss = c->peer_mss;
+            lock_release(&tcp_lock);
+            for (uint32_t offset = from - start; offset < chunk; offset += mss) {
+                size_t piece = chunk - offset < mss ? chunk - offset : mss;
+                s.seq = start + offset;
+                s.data = bytes + done + offset;
+                s.length = piece;
+                s.flags = offset + piece == chunk ? TCP_ACK | TCP_PSH : TCP_ACK;
+                transmit(&s);
+            }
+            acknowledged = wait_for_ack(c, timeout);
+            lock_acquire(&tcp_lock);
+            bool reset = c->reset;
+            lock_release(&tcp_lock);
+            if (reset) return false;
+        }
+        if (!acknowledged) return false;          /* they stopped answering */
+        done += chunk;
+    }
+    return true;
+}
+
+void tcp_close(struct tcp_connection *c) {
+    lock_acquire(&tcp_lock);
+    bool send_fin = !c->reset && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT);
+    struct segment fin;
+    if (send_fin) {
+        c->state = c->state == TCP_ESTABLISHED ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;
+        fin = control(c, c->snd_nxt, TCP_FIN | TCP_ACK);
+        c->snd_nxt++;                               /* our FIN counts as one byte */
+    }
+    lock_release(&tcp_lock);
+    if (send_fin) {
+        /* Send FIN until it is acknowledged (or we give up), then wait up to
+           2 s for theirs. Waiting is polite, not needed: we free the slot
+           either way. A real TCP then stays in TIME_WAIT for a while, to
+           catch late copies of old segments; we skip that. */
+        for (uint64_t timeout = 20; timeout <= 320; timeout *= 2) {
+            transmit(&fin);
+            if (wait_for_ack(c, timeout)) break;
+        }
+        uint64_t give_up = timer_ticks() + 200;
+        while (timer_ticks() < give_up) {
+            lock_acquire(&tcp_lock);
+            bool done = c->state == TCP_CLOSED || c->reset;
+            lock_release(&tcp_lock);
+            if (done) break;
+            thread_sleep(10);
+        }
+    }
+    lock_acquire(&tcp_lock);
+    c->state = TCP_FREE;
+    lock_release(&tcp_lock);
+}
+
+void tcp_list(void) {
+    char a[16], b[16];
+    bool any = false;
+    /* Copy what we print, so we don't print with the lock held. */
+    struct { enum tcp_state state; ip_addr remote; uint16_t local_port, remote_port; } copy[MAX_CONNECTIONS];
+    lock_acquire(&tcp_lock);
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        copy[i].state = connections[i].state;
+        copy[i].remote = connections[i].remote;
+        copy[i].local_port = connections[i].local_port;
+        copy[i].remote_port = connections[i].remote_port;
+    }
+    uint16_t ports[4];
+    memcpy(ports, listening, sizeof(ports));
+    lock_release(&tcp_lock);
+    for (int i = 0; i < 4; i++) {
+        if (ports[i] != 0) {
+            kprintf("tcp  %s:%u  *:*  LISTEN\n", ip_text(net.address, a), ports[i]);
+            any = true;
+        }
+    }
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
+        if (copy[i].state == TCP_FREE) continue;
+        kprintf("tcp  %s:%u  %s:%u  %s\n", ip_text(net.address, a), copy[i].local_port,
+                ip_text(copy[i].remote, b), copy[i].remote_port, state_names[copy[i].state]);
+        any = true;
+    }
+    if (!any) kprintf("no TCP connections\n");
+}
+```
+
+<ExampleFile path="step-49/src/tcp.c" />
+
+<CodeInfo>
+<What>
+- **`struct tcp_connection`** keeps one connection: its state, the other side's address and port, our `snd_una` (oldest unacknowledged byte) and `snd_nxt` (next byte to send), their window and maximum segment size, our `rcv_nxt` (next byte expected), and a 4 KiB ring buffer of received bytes that nobody has read yet.
+- **`transmit`** builds one segment in a frame on the stack and sends it with `ip_send`. A SYN carries the **MSS option**: we take segments of up to 1460 bytes (1500, minus 20 for IPv4 and 20 for TCP).
+- **`tcp_receive`** (on the net thread) checks the checksum and finds the connection. Without one, a SYN to a listening port creates a connection in SYN_RECEIVED with a random initial sequence number, and anything else gets an RST. With one, it handles RST, a repeated SYN, the ACK that completes the handshake, acknowledgements of our data, data that comes next in order, and FIN.
+- **`tcp_accept`** waits for a connection on the port that has finished its handshake.
+- **`tcp_read`** copies received bytes out of the ring buffer, waiting for them if there are none yet. It returns 0 at the end of the stream (their FIN). If the buffer had been nearly full, it sends an ACK so that the other side learns the window opened.
+- **`tcp_write`** sends the data in batches of at most their window, split into segments of at most their MSS, and waits for the acknowledgement. Without one, it sends what is still unacknowledged again, after 0.2, 0.4, 0.8, 1.6 and 3.2 seconds, then gives up.
+- **`tcp_close`** sends FIN (again if it is not acknowledged), waits up to 2 seconds for their FIN, and frees the connection.
+- **`tcp_list`** prints the listening ports and every connection's state.
+</What>
+<Why>
+**Why work out a segment under the lock but send it after?** `ip_send` may wait (for ARP, or for room in the card's ring). Waiting with a spinlock held, and interrupts off, would stall the CPU and everyone else who needs the lock.
+
+**Why a random initial sequence number?** If it were predictable, someone who cannot see our traffic could still forge segments that fit into a connection. RFC 9293 asks for numbers that are hard to guess; we use RDRAND.
+
+**Why compare sequence numbers by difference?** They wrap around from 4294967295 to 0. `(int32_t)(a - b) > 0` is right across the wrap, as long as the two are less than 2 GiB apart, which they always are.
+
+**Why does an out-of-order segment still get an ACK?** The ACK repeats the byte we are waiting for. The sender learns where to start again, sooner than its timeout would tell it.
+
+**Why only believe an RST at exactly `rcv_nxt`?** Otherwise anyone who can guess the ports could end other people's connections with one forged segment.
+</Why>
+</CodeInfo>
+
+## Receiving TCP: src/ip.c
+
+In `src/ip.c`, include `tcp.h`:
+
+```c title="src/ip.c"
+#include "tcp.h"
+```
+
+and in `ip_receive`, after UDP:
+
+```c title="src/ip.c"
+    case IP_PROTOCOL_TCP: tcp_receive(from, to, payload, payload_length); break;   /* step 49 */
+```
+
+## The web server: src/httpd.h and src/httpd.c
+
+Create `src/httpd.h`:
+
+```c title="src/httpd.h"
+#pragma once
+#include <stdint.h>
+
+/* A tiny web server on TCP port 80 (step 49). It serves the files in /www
+   and a /status page made on the spot. One request at a time. */
+void httpd_init(void);
+uint64_t httpd_requests(void);
+```
+
+And `src/httpd.c`:
+
+```c title="src/httpd.c"
+#include "httpd.h"
+#include "tcp.h"
+#include "e1000e.h"
+#include "heap.h"
+#include "print.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+#include "vfs.h"
+
+static uint64_t requests;
+
+uint64_t httpd_requests(void) {
+    return requests;
+}
+
+static bool ends_with(const char *text, const char *end) {
+    size_t a = strlen(text), b = strlen(end);
+    return a >= b && strcmp(text + a - b, end) == 0;
+}
+
+static const char *content_type(const char *path) {
+    if (ends_with(path, ".html")) return "text/html; charset=utf-8";
+    if (ends_with(path, ".css")) return "text/css";
+    if (ends_with(path, ".txt")) return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+/* The status line and headers. HTTP/1.0 with "Connection: close": one
+   request per connection, and closing it marks the end of the body. */
+static bool send_head(struct tcp_connection *c, const char *status, const char *type,
+                      uint64_t length) {
+    struct captured head = { 0 };
+    print_capture_start(&head, NULL);       /* kprintf into memory (step 25) */
+    kprintf("HTTP/1.0 %s\r\nServer: myos\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
+            "Connection: close\r\n\r\n", status, type, length);
+    print_capture_stop();
+    bool ok = head.data != NULL && tcp_write(c, head.data, head.length);
+    kfree(head.data);
+    return ok;
+}
+
+static void send_text(struct tcp_connection *c, const char *status, const char *text) {
+    if (send_head(c, status, "text/plain; charset=utf-8", strlen(text))) {
+        tcp_write(c, text, strlen(text));
+    }
+}
+
+/* GET /status: made fresh for each request. */
+static void send_status(struct tcp_connection *c) {
+    struct captured page = { 0 };
+    uint64_t t = timer_ticks(), sent, received, dropped;
+    e1000e_counts(&sent, &received, &dropped);
+    print_capture_start(&page, NULL);
+    kprintf("<!DOCTYPE html>\n<title>myos status</title>\n<h1>myos is up</h1>\n<ul>\n");
+    kprintf("<li>Up for %lu.%02lu seconds</li>\n", t / 100, t % 100);
+    kprintf("<li>%lu requests served</li>\n", requests);
+    kprintf("<li>%lu frames sent, %lu received</li>\n</ul>\n", sent, received);
+    print_capture_stop();
+    if (page.data != NULL && send_head(c, "200 OK", "text/html; charset=utf-8", page.length)) {
+        tcp_write(c, page.data, page.length);
+    }
+    kfree(page.data);
+}
+
+/* GET /path: the file /www/path. A path ending in / means its index.html. */
+static void send_file(struct tcp_connection *c, const char *path) {
+    char full[160] = "/www";
+    if (strlen(path) > 140) {
+        send_text(c, "414 URI Too Long", "That path is too long.\n");
+        return;
+    }
+    memcpy(full + 4, path, strlen(path) + 1);
+    if (ends_with(full, "/")) memcpy(full + strlen(full), "index.html", 11);
+    struct vfs_node file;
+    if (!vfs_find(full, &file) || file.is_directory) {
+        send_text(c, "404 Not Found", "No such page.\n");
+        return;
+    }
+    if (!send_head(c, "200 OK", content_type(full), file.size)) return;
+    uint8_t buffer[1024];
+    for (uint64_t offset = 0; offset < file.size;) {
+        int64_t n = vfs_read(&file, offset, buffer, sizeof(buffer));
+        if (n <= 0 || !tcp_write(c, buffer, (size_t)n)) return;
+        offset += (uint64_t)n;
+    }
+}
+
+static void serve(struct tcp_connection *c) {
+    /* Read until the blank line that ends the request's headers. */
+    char request[1024];
+    size_t length = 0;
+    bool complete = false;
+    while (!complete && length < sizeof(request) - 1) {
+        int64_t n = tcp_read(c, request + length, sizeof(request) - 1 - length, 5000);
+        if (n <= 0) break;
+        length += (size_t)n;
+        request[length] = '\0';
+        for (size_t i = 0; i + 3 < length; i++) {
+            if (memcmp(request + i, "\r\n\r\n", 4) == 0) complete = true;
+        }
+    }
+    if (!complete) {
+        send_text(c, "400 Bad Request", "That was not a request I understand.\n");
+        return;
+    }
+    requests++;
+    /* The first line is "METHOD /path HTTP/1.1". */
+    if (strncmp(request, "GET ", 4) != 0) {
+        send_text(c, "501 Not Implemented", "Only GET works here.\n");
+        return;
+    }
+    char *path = request + 4;
+    char *space = path;
+    while (*space != ' ' && *space != '\r' && *space != '\0') space++;
+    *space = '\0';
+    /* No ".." in paths: nobody gets out of /www. */
+    for (char *p = path; *p != '\0'; p++) {
+        if (p[0] == '.' && p[1] == '.') {
+            send_text(c, "403 Forbidden", "No.\n");
+            return;
+        }
+    }
+    if (path[0] != '/') send_text(c, "400 Bad Request", "Paths start with /.\n");
+    else if (strcmp(path, "/status") == 0) send_status(c);
+    else send_file(c, path);
+}
+
+static void httpd_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct tcp_connection *c = tcp_accept(80);
+        serve(c);
+        tcp_close(c);
+    }
+}
+
+void httpd_init(void) {
+    if (tcp_listen(80)) thread_create("httpd", httpd_main, NULL);
+}
+```
+
+<ExampleFile path="step-49/src/httpd.c" />
+
+<CodeInfo>
+<What>
+- **`httpd_main`** is the server thread: accept a connection, serve it, close it, forever.
+- **`serve`** reads until the empty line that ends the headers (for up to 5 seconds), checks for `GET`, cuts the path out of the first line, refuses paths with `..`, and serves `/status` or a file.
+- **`send_file`** looks the path up under `/www` (a path ending in `/` means its `index.html`), sends the headers with the file's size, then the file in 1 KiB pieces.
+- **`send_status`** makes a small HTML page with the uptime, the number of requests and the frame counts.
+- **`send_head`** and **`send_status`** write their text with `kprintf` into memory, with step 25's output capture, instead of needing a separate `sprintf`.
+</What>
+<Why>
+**Why refuse `..`?** `/www/../home/notes.txt` would be outside `/www`. Web servers check this because it is exactly the kind of request an attacker sends first.
+
+**Why a thread that waits, when UDP used handlers?** A web request can need many round trips (a big file is many acknowledgements), and reading files takes the file system's mutex. That waiting belongs on a thread of its own, never on the net thread.
+
+**What happens with several connections at once?** A browser opens a few. The handshakes all complete in `tcp_receive` on the net thread; `tcp_accept` then hands them to the server one by one. Each waits its turn, which is slow but correct.
+</Why>
+</CodeInfo>
+
+## Pages to serve: root/www
+
+Create `root/www/index.html`:
+
+```html title="root/www/index.html"
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Hello from myos</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<h1>Hello from myos</h1>
+<p>This page came from <code>/www/index.html</code> on my kernel's ext2 disk,
+over my own e1000e driver, IPv4 and TCP.</p>
+<p>Edit it in the OS with <code>edit /www/index.html</code>, then reload.</p>
+<p><a href="/status">How is the kernel doing?</a></p>
+</body>
+</html>
+```
+
+And `root/www/style.css`:
+
+```css title="root/www/style.css"
+body { font-family: sans-serif; max-width: 40em; margin: 3em auto; line-height: 1.5; }
+code { background: #eee; padding: 0 0.2em; }
+```
+
+Everything in `root/` goes onto the ext2 disk, so these become `/www/index.html` and `/www/style.css`.
+
+## The netstat command: src/cmd_net.c
+
+In `src/cmd_net.c`, include the new headers after `dhcp.h`:
+
+```c title="src/cmd_net.c"
+#include "tcp.h"
+#include "httpd.h"
+```
+
+In `cmd_ifconfig`, count web requests too. Replace its last `kprintf` with:
+
+```c title="src/cmd_net.c"
+    kprintf("      %lu pings answered, %lu UDP echoes, %lu web requests\n", icmp_answered(),
+            udp_echoed(), httpd_requests());
+```
+
+Add the command before the table:
+
+```c title="src/cmd_net.c"
+/* netstat: every TCP connection and the state it is in (step 49). */
+static void cmd_netstat(int argc, char **argv) {
+    (void)argv;
+    if (argc != 1) {
+        shell_usage("netstat");
+        return;
+    }
+    tcp_list();
+}
+```
+
+and its line at the end of the table, after `udpsend`:
+
+```c title="src/cmd_net.c"
+    { "netstat", "netstat",          "list TCP connections and their states",    NEEDS_NOTHING, cmd_netstat },
+```
+
+## Starting it: src/main.c and the Makefile
+
+In `src/main.c`, include the header after `udp.h`:
+
+```c title="src/main.c"
+#include "httpd.h"
+```
+
+and start the server after the echo service:
+
+```c title="src/main.c"
+        httpd_init();                       /* serve web pages on TCP port 80 (step 49) */
+```
+
+In the `Makefile`, forward TCP port 8080 on your PC to port 80 in the guest:
+
+```makefile title="Makefile"
+# The network card, on QEMU's built-in "user" network (step 46). UDP sent
+# to port 5555 on your PC goes on to port 7 here (step 48), and TCP to
+# port 8080 on your PC goes to port 80 here (step 49).
+NIC := -nic user,model=e1000e,hostfwd=udp::5555-:7,hostfwd=tcp::8080-:80
+```
+
+## Build and run
+
+Rebuild the disk so that it has `/www` (`rm root.img; make root.img`), then `make run`, and open **http://localhost:8080/** in your browser:
+
+<img src={webScreenshot} alt="A browser showing the page Hello from myos, served by the kernel at localhost:8080" style={{ width: "100%", borderRadius: "6px", border: "1px solid #ddd" }} />
+
+The link goes to `/status`. From a terminal on your PC, `curl -i` shows the headers too:
+
+<Checkpoint>
+```text
+$ curl -i http://localhost:8080/status
+HTTP/1.0 200 OK
+Server: myos
+Content-Type: text/html; charset=utf-8
+Content-Length: 167
+Connection: close
+
+<!DOCTYPE html>
+<title>myos status</title>
+<h1>myos is up</h1>
+<ul>
+<li>Up for 9.31 seconds</li>
+<li>3 requests served</li>
+<li>16 frames sent, 19 received</li>
+</ul>
+$ curl -i http://localhost:8080/nothing
+HTTP/1.0 404 Not Found
+Server: myos
+Content-Type: text/plain; charset=utf-8
+Content-Length: 14
+Connection: close
+
+No such page.
+$ curl -i -X POST -d x=1 http://localhost:8080/
+HTTP/1.0 501 Not Implemented
+Server: myos
+Content-Type: text/plain; charset=utf-8
+Content-Length: 21
+Connection: close
+
+Only GET works here.
+```
+</Checkpoint>
+
+Now watch a connection. Open one from your PC and send nothing: in bash, `exec 3<>/dev/tcp/127.0.0.1/8080` does that. In the OS, `netstat` shows it waiting, as the server reads. Then make a new page inside the OS, and fetch it:
+
+<Checkpoint>
+```text
+root:/home> netstat
+tcp  10.0.2.15:80  *:*  LISTEN
+tcp  10.0.2.15:80  10.0.2.2:46464  ESTABLISHED
+root:/home> echo "<h1>Made inside myos</h1>" > /www/hello.html
+root:/home> ls /www
+hello.html  index.html  style.css
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:56
+      IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
+      DNS 10.0.2.3  lease 86400 s (from DHCP)
+      42 frames sent, 50 received, 0 dropped
+      0 pings answered, 0 UDP echoes, 6 web requests
+root:/home> netstat
+tcp  10.0.2.15:80  *:*  LISTEN
+```
+
+```text
+$ curl -i http://localhost:8080/hello.html
+HTTP/1.0 200 OK
+Server: myos
+Content-Type: text/html; charset=utf-8
+Content-Length: 26
+Connection: close
+
+<h1>Made inside myos</h1>
+```
+- The connection came from 10.0.2.2: QEMU passes your PC's connections on as if the router made them.
+- After 5 seconds without a request, the server answered "400 Bad Request" and closed it, so the second `netstat` shows only the listening port.
+</Checkpoint>
+
+<Callout type="tip" title="Try it: lose some segments">
+QEMU's network never loses anything, so the resending code never runs. Make it lose every fourth data segment: in `tcp.c`, put this in front of `transmit`, and these four lines at the start of it. (Take them out again afterwards.)
+
+```c
+static int test_counter;            /* TEST ONLY: lose every 4th data segment */
+```
+
+```c
+    if (s->length > 0 && ++test_counter % 4 == 0) {
+        kprintf("[test: lost the segment at seq %u]\n", s->seq);
+        return true;
+    }
+```
+
+Make a 10,000-byte file in the OS by running `echo {001..250} >> /www/big.txt` ten times, then fetch it from your PC:
+
+```text
+[test: lost the segment at seq 3166518106]
+[test: lost the segment at seq 3166521178]
+[test: lost the segment at seq 3166524250]
+```
+
+```text
+$ curl -s -o big.txt -w "%{http_code} %{size_download} bytes in %{time_total} s\n" http://localhost:8080/big.txt
+200 10000 bytes in 0.695340 s
+```
+
+All 10,000 bytes arrived, in order, even though three segments never left. Each one cost a 0.2-second wait before it was sent again.
+</Callout>
+
+<Callout type="danger" title="If something goes wrong">
+- **The browser says "connection refused" or "reset"**: check the `hostfwd=tcp::8080-:80` in the Makefile, and that `httpd_init` ran (it needs the network card). An RST for every SYN means `is_listening(80)` failed.
+- **The browser waits for ever, and `netstat` shows SYN_RECEIVED**: our SYN+ACK is wrong. QEMU drops TCP segments with a bad checksum without a word: check the pseudo-header (protocol 6, and the TCP length including the header) and that the checksum field is 0 while computing it.
+- **The page arrives cut short**: `Content-Length` must match what is sent, and `tcp_write` must wait for every byte to be acknowledged before `tcp_close`.
+- **Large files stall**: the batch must not be larger than their window, and each segment not larger than their MSS. After a lost segment, resend from `snd_una`.
+- **`curl` reports "Empty reply from server"**: `serve` gave up reading. The request ends with `\r\n\r\n`; check `tcp_read` copies from the ring buffer correctly when it wraps.
+- **404 for a file that exists**: rebuild `root.img` so that it has `/www`, and remember paths are case-sensitive on ext2.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux's TCP keeps many segments in flight, grows and shrinks that amount with congestion control (CUBIC or BBR), measures the round trip to set its timeouts, keeps out-of-order data, and acknowledges selectively (SACK), so one lost segment does not stall everything behind it. It scales the window past 64 KiB, waits briefly to combine small writes (Nagle) and acknowledgements (delayed ACK), and lingers in TIME_WAIT. Programs use all this through sockets: `listen`, `accept`, `connect`, `read` and `write` on file descriptors, with `poll` or `epoll` to wait on thousands of connections from one thread. A real web server runs in user mode, so a bug in it cannot crash the kernel.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- TCP numbers every byte, acknowledges what arrived, and resends what did not, giving an ordered, reliable stream.
+- The three-way handshake exchanges initial sequence numbers; SYN and FIN each count as one byte.
+- The receiver's window limits how much the sender may send: flow control.
+- A lost segment is sent again after a timeout that doubles each time.
+- Each direction closes on its own, which is why TCP has so many states.
+- HTTP is text over TCP: a request line and headers in, a status line, headers and a body out.
+</Summary>
+
+This is the end of Advanced 4, and of the guide so far. Your kernel drives a network card, answers pings, gets its address by DHCP, and serves web pages to your browser over its own TCP. The [roadmap](https://github.com/IneiTsuk1/osdev/blob/main/ROADMAP.md) lists ideas for what to add next.

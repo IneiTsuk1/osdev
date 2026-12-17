@@ -374,6 +374,25 @@ export const furtherReading: Record<string, Reading[]> = {
     { book: 'osc', parts: ['13.2.2 Interrupts (maskable and nonmaskable)'] },
     { book: 'stallings', parts: ['1.4 Interrupts'] },
   ],
+  'send-and-receive-network-frames': [
+    { book: 'ostep', parts: ['36.5 More Efficient Data Movement With DMA'] },
+    { book: 'osc', parts: ['13.2.3 Direct Memory Access', '13.3.2 Network Devices'] },
+    { book: 'stallings', parts: ['17.2 The TCP/IP Protocol Architecture'] },
+  ],
+  'ping-other-machines': [
+    { book: 'osc', parts: ['16.6 Communication Protocols', '16.9 An Example: Networking'] },
+    { book: 'stallings', parts: ['17.2 The TCP/IP Protocol Architecture'] },
+  ],
+  'send-udp-and-get-an-address': [
+    { book: 'ostep', parts: ['47.2 Unreliable Communication Layers'] },
+    { book: 'osc', parts: ['16.9 An Example: Networking'] },
+    { book: 'stallings', parts: ['17.2 The TCP/IP Protocol Architecture'] },
+  ],
+  'serve-web-pages-over-tcp': [
+    { book: 'ostep', parts: ['47.3 Reliable Communication Layers'] },
+    { book: 'osc', parts: ['3.6.1 Sockets', '16.5.4 Connection Strategies'] },
+    { book: 'stallings', parts: ['17.3 Sockets'] },
+  ],
 }
 
 export function bookById(id: Book['id']): Book {

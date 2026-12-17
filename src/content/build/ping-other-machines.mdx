@@ -1,0 +1,652 @@
+---
+title: "Step 47: Ping other machines"
+description: "Put IPv4 on top of Ethernet: check and build packet headers with the Internet checksum, choose between sending directly and through the gateway, and answer and send ICMP echo requests, so that ping works in both directions."
+type: guide
+difficulty: advanced
+category: network
+order: 47
+estimatedTime: 70
+architecture: x86-64
+prerequisites:
+  - send-and-receive-network-frames
+related:
+  - networking
+sources:
+  - title: RFC 791 – Internet Protocol
+    url: https://www.rfc-editor.org/rfc/rfc791
+  - title: RFC 792 – Internet Control Message Protocol
+    url: https://www.rfc-editor.org/rfc/rfc792
+  - title: RFC 1071 – Computing the Internet Checksum
+    url: https://www.rfc-editor.org/rfc/rfc1071
+  - title: QEMU documentation – Network emulation (socket networking)
+    url: https://www.qemu.org/docs/master/system/devices/net.html
+---
+
+<LearningObjectives title="In this step you will">
+- Read and build **IPv4 headers**, and compute the **Internet checksum** that protects them.
+- Decide where a packet goes next: straight to a machine on our network, or to the **gateway**.
+- Learn a sender's MAC address from its packets, so that answers need no ARP.
+- Answer **ICMP echo requests**, and send our own, timed to the microsecond: `ping`.
+- Run two copies of your OS on one virtual network and ping one from the other.
+</LearningObjectives>
+
+## IPv4
+
+Ethernet delivers frames on one network. **IP** (the Internet Protocol) delivers **packets** across many networks: each packet carries the address of its final destination, and every router on the way decides where to send it next.
+
+An IPv4 packet starts with a header of (usually) 20 bytes:
+
+| Bytes | Field | What we put there |
+| --- | --- | --- |
+| 0 | version and header length | `0x45`: version 4, 5 words of 4 bytes |
+| 1 | type of service | 0 |
+| 2-3 | total length | header and data |
+| 4-5 | identification | a counter (it only matters for fragments) |
+| 6-7 | flags and fragment offset | `0x4000`: "don't fragment" |
+| 8 | time to live (TTL) | 64 |
+| 9 | protocol | 1 ICMP, 6 TCP, 17 UDP |
+| 10-11 | header checksum | see below |
+| 12-15 | source address | ours |
+| 16-19 | destination address | theirs |
+
+The **TTL** stops packets from going round a loop for ever: every router takes one off, and drops the packet at zero. A packet too big for a network can be split into **fragments**; we never split ours and we drop fragments we receive, which is fine on a network like QEMU's, where every packet fits in one frame.
+
+### The Internet checksum
+
+IPv4, ICMP, UDP and TCP all use the same checksum. Treat the data as 16-bit big-endian numbers and add them up, adding any carry out of the top bit back in at the bottom (a **ones' complement** sum). The checksum is the bitwise NOT of that sum. Its useful property: summing a block **with its checksum in it** gives `0xFFFF`, whose NOT is 0. So a receiver checks a header by running the same function over it and testing for 0.
+
+### Where does it go next?
+
+The **netmask** says which addresses are on our own network. With 255.255.255.0, `10.0.2.x` is ours: we find its MAC with ARP and send it the frame directly. Anything else goes to the **gateway** (10.0.2.2), which passes it on: we put the gateway's MAC in the Ethernet header, but leave the far address in the IP header.
+
+<Diagram caption="Choosing the next hop for a packet." chart={`
+flowchart TD
+  P["send a packet to address A"] --> Q{"A AND netmask ==<br/>ours AND netmask?"}
+  Q -- yes --> D["next hop: A itself"]
+  Q -- no --> G["next hop: the gateway, 10.0.2.2"]
+  D --> R["ARP: next hop's MAC"]
+  G --> R
+  R --> E["Ethernet frame to that MAC,<br/>IP header still says A"]
+`} />
+
+## ICMP and ping
+
+**ICMP**, the Internet Control Message Protocol, carries messages about the network itself, such as "that port is closed" or "TTL ran out". Two of its messages make `ping`: an **echo request** (type 8) asks the receiver to send the same message back as an **echo reply** (type 0). Each carries an **identifier** and a **sequence number**, so the sender can match replies to requests, and any data it likes.
+
+<Diagram caption="One ping, with the ARP it needs the first time." chart={`
+sequenceDiagram
+  participant K as Our kernel
+  participant R as 10.0.2.2
+  K->>R: ARP request: who has 10.0.2.2?
+  R->>K: ARP reply: 52:55:0a:00:02:02
+  K->>R: IPv4 + ICMP echo request, id 0x4f53, seq 1
+  R->>K: IPv4 + ICMP echo reply, id 0x4f53, seq 1
+  Note over K: time from request to reply = round trip
+`} />
+
+### A clock finer than the timer
+
+Our timer ticks every 10 ms, but QEMU answers a ping in well under 1 ms. So `icmp_ping` times the round trip with the CPU's **time-stamp counter** (`rdtsc`), which counts at a fixed rate of hundreds of millions of ticks a second. It measures that rate once, against a 100 ms sleep, the first time it is needed.
+
+<LearnMore slugs={['networking']} />
+
+## Stop the net thread from waiting: src/net.h and src/net.c
+
+From this step the net thread sends answers itself (echo replies). If it ever had to ARP for the address it is answering, `arp_resolve` would wait for a reply that only the net thread can receive: it would wait for itself. So on the net thread, `arp_resolve` sends its request and returns at once. That rarely costs anything: as you will see in `ip_receive`, a packet's arrival already tells us the sender's MAC.
+
+In `src/net.h`, after `arp_resolve`, make two things public:
+
+```c title="src/net.h"
+/* Note that `ip` is at `mac` (from an ARP packet, or step 47's IPv4). */
+void arp_remember(ip_addr ip, const uint8_t mac[6]);
+
+extern const uint8_t broadcast_mac[6];
+```
+
+In `src/net.c`, include `ip.h` with the other headers:
+
+```c title="src/net.c"
+#include "ip.h"
+```
+
+Make `broadcast_mac` public and move `net_thread` up from the net thread's section, so that `arp_resolve` can see it:
+
+```c title="src/net.c"
+const uint8_t broadcast_mac[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+static struct thread *net_thread;
+```
+
+(delete `static struct thread *net_thread;` from above `deliver`), and remove `static` from `arp_remember`:
+
+```c title="src/net.c"
+void arp_remember(ip_addr ip, const uint8_t mac[6]) {
+```
+
+Replace `arp_resolve` with:
+
+```c title="src/net.c"
+bool arp_resolve(ip_addr ip, uint8_t mac[6], uint64_t ms) {
+    if (arp_lookup(ip, mac)) return true;
+    /* The net thread must not wait: it is the one that would receive the
+       answer. It asks, and gives up on this packet (step 47). */
+    if (thread_current() == net_thread) ms = 0;
+    static const uint8_t unknown[6] = { 0 };
+    uint64_t start = timer_ticks();
+    uint64_t asked = 0;
+    do {
+        if (asked == 0 || timer_ticks() - asked >= 50) {    /* ask every half second */
+            arp_send(ARP_REQUEST, broadcast_mac, unknown, ip);
+            asked = timer_ticks();
+        }
+        if (ms == 0) break;
+        thread_sleep(10);
+        if (arp_lookup(ip, mac)) return true;
+    } while ((timer_ticks() - start) * 10 < ms);
+    return false;
+}
+```
+
+And in `deliver`, pass IPv4 packets on:
+
+```c title="src/net.c"
+    case ETHERTYPE_IPV4: ip_receive(h->source, data, length); break;   /* step 47 */
+```
+
+<CodeInfo>
+<What>
+- **`arp_resolve`** on the net thread asks once and gives up straight away (`ms = 0`). Everywhere else it works as before. The loop became a `do`/`while`, so that it sends at least one request even when `ms` is 0.
+- **`deliver`** hands the payload of IPv4 frames, and the sender's MAC address, to `ip_receive`.
+</What>
+<Why>
+**What happens to the packet then?** It is dropped, as a real stack would drop it after a while. The ARP reply arrives, fills the table, and the next try (the other side will try again) goes through.
+</Why>
+</CodeInfo>
+
+## IPv4 and ICMP: src/ip.h and src/ip.c
+
+Create `src/ip.h`:
+
+```c title="src/ip.h"
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "net.h"
+
+/* IPv4 and ICMP (step 47). */
+
+struct ipv4_header {
+    uint8_t version_length;         /* 0x45: version 4, 5 words (20 bytes) */
+    uint8_t tos;
+    uint16_t total_length;          /* header and data, in bytes           */
+    uint16_t id;
+    uint16_t fragment;              /* flags and offset: we send whole packets */
+    uint8_t ttl;                    /* hops left before a router drops it  */
+    uint8_t protocol;               /* 1 ICMP, 6 TCP, 17 UDP               */
+    uint16_t checksum;
+    uint32_t source;
+    uint32_t destination;
+} __attribute__((packed));
+
+#define IP_HEADER sizeof(struct ipv4_header)
+#define IP_PROTOCOL_ICMP 1
+#define IP_PROTOCOL_TCP  6
+#define IP_PROTOCOL_UDP  17
+
+/* Room for the Ethernet and IPv4 headers in front of a payload. */
+#define IP_PAYLOAD_OFFSET (ETHERNET_HEADER + IP_HEADER)
+#define IP_PAYLOAD_MAX    (1500 - IP_HEADER)
+
+/* The Internet checksum: the ones' complement of the ones' complement sum
+   of the data as 16-bit words. `start` lets a caller add a pseudo-header. */
+uint16_t ip_checksum(const void *data, size_t length, uint32_t start);
+
+/* Send `length` bytes of payload, at IP_PAYLOAD_OFFSET in `frame`, to `to`.
+   Picks the next hop (on our network: `to` itself; else the gateway) and
+   finds its MAC with ARP. False if it could not. */
+bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length);
+
+/* A received IPv4 packet, from the net thread. */
+void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length);
+
+/* Send one echo request (a ping) and wait up to `ms` for the reply.
+   Returns the round trip in microseconds, or -1. */
+int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl);
+
+/* Echo requests we answered. */
+uint64_t icmp_answered(void);
+```
+
+And `src/ip.c`:
+
+```c title="src/ip.c"
+#include "ip.h"
+#include "e1000e.h"
+#include "thread.h"
+#include "timer.h"
+#include "string.h"
+#include "lock.h"
+
+/* ---- IPv4 ---------------------------------------------------------------------- */
+
+uint16_t ip_checksum(const void *data, size_t length, uint32_t start) {
+    const uint8_t *p = data;
+    uint32_t sum = start;
+    for (size_t i = 0; i + 1 < length; i += 2) sum += (uint32_t)(p[i] << 8 | p[i + 1]);
+    if (length & 1) sum += (uint32_t)p[length - 1] << 8;   /* pad the last byte */
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);   /* fold the carries back in */
+    return htons((uint16_t)~sum);
+}
+
+static uint16_t next_id;
+
+bool ip_send(ip_addr to, uint8_t protocol, uint8_t *frame, size_t length) {
+    if (length > IP_PAYLOAD_MAX) return false;
+    /* On our network we can reach `to` directly; anything else goes to
+       the gateway, which passes it on. */
+    bool local = (to & net.netmask) == (net.address & net.netmask);
+    uint8_t mac[6];
+    if (to == 0xFFFFFFFF) {
+        memcpy(mac, broadcast_mac, 6);          /* everyone (DHCP, step 48) */
+    } else if (!arp_resolve(local ? to : net.gateway, mac, 1000)) {
+        return false;
+    }
+    struct ipv4_header *h = (struct ipv4_header *)(frame + ETHERNET_HEADER);
+    h->version_length = 0x45;
+    h->tos = 0;
+    h->total_length = htons(IP_HEADER + length);
+    h->id = htons(__atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED));
+    h->fragment = htons(0x4000);                /* "don't fragment" */
+    h->ttl = 64;
+    h->protocol = protocol;
+    h->checksum = 0;
+    h->source = htonl(net.address);
+    h->destination = htonl(to);
+    h->checksum = ip_checksum(h, IP_HEADER, 0);
+    return ethernet_send(mac, ETHERTYPE_IPV4, frame, IP_HEADER + length);
+}
+
+static void icmp_receive(ip_addr from, const struct ipv4_header *h, const uint8_t *data, size_t length);
+
+void ip_receive(const uint8_t source_mac[6], const uint8_t *data, size_t length) {
+    if (length < IP_HEADER) return;
+    const struct ipv4_header *h = (const struct ipv4_header *)data;
+    size_t header = (h->version_length & 0x0F) * 4;
+    size_t total = ntohs(h->total_length);
+    if ((h->version_length >> 4) != 4 || header < IP_HEADER || total < header || total > length) return;
+    if (ip_checksum(h, header, 0) != 0) return;     /* a correct header sums to 0 */
+    /* Pieces of a fragmented packet: "more fragments" set, or an offset.
+       We do not put them back together. */
+    if (ntohs(h->fragment) & 0x3FFF) return;
+    ip_addr from = ntohl(h->source), to = ntohl(h->destination);
+    if (to != net.address && to != 0xFFFFFFFF) return;   /* not for us */
+    /* A neighbour on our network sent this: remember its MAC, so that the
+       answer needs no ARP. */
+    if ((from & net.netmask) == (net.address & net.netmask)) arp_remember(from, source_mac);
+    const uint8_t *payload = data + header;
+    size_t payload_length = total - header;
+    switch (h->protocol) {
+    case IP_PROTOCOL_ICMP: icmp_receive(from, h, payload, payload_length); break;
+    default: break;
+    }
+}
+
+/* ---- ICMP: echo requests and replies (ping) ------------------------------------ */
+
+struct icmp_echo {
+    uint8_t type;                   /* 8: echo request, 0: echo reply */
+    uint8_t code;
+    uint16_t checksum;
+    uint16_t id;
+    uint16_t sequence;
+} __attribute__((packed));
+
+#define ICMP_ECHO_REPLY   0
+#define ICMP_ECHO_REQUEST 8
+#define PING_ID 0x4f53              /* "OS": tells our pings from anyone else's */
+#define PING_DATA 32                /* bytes of payload, like Windows' ping */
+
+static uint64_t answered;
+
+/* The one ping we are waiting for. */
+static struct {
+    volatile bool waiting, replied;
+    uint16_t sequence;
+    ip_addr to;
+    uint8_t ttl;
+} pending;
+
+static void icmp_receive(ip_addr from, const struct ipv4_header *h, const uint8_t *data, size_t length) {
+    if (length < sizeof(struct icmp_echo) || ip_checksum(data, length, 0) != 0) return;
+    const struct icmp_echo *e = (const struct icmp_echo *)data;
+    if (e->type == ICMP_ECHO_REQUEST && e->code == 0) {
+        /* Send the same message back, with the type changed. */
+        uint8_t frame[FRAME_MAX];
+        uint8_t *reply = frame + IP_PAYLOAD_OFFSET;
+        memcpy(reply, data, length);
+        struct icmp_echo *r = (struct icmp_echo *)reply;
+        r->type = ICMP_ECHO_REPLY;
+        r->checksum = 0;
+        r->checksum = ip_checksum(reply, length, 0);
+        if (ip_send(from, IP_PROTOCOL_ICMP, frame, length)) answered++;
+    } else if (e->type == ICMP_ECHO_REPLY && ntohs(e->id) == PING_ID) {
+        if (pending.waiting && from == pending.to && ntohs(e->sequence) == pending.sequence) {
+            pending.ttl = h->ttl;
+            __atomic_store_n(&pending.replied, true, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+uint64_t icmp_answered(void) {
+    return answered;
+}
+
+/* Time-stamp counter ticks per microsecond, measured once against the timer. */
+static uint64_t tsc_per_us;
+
+static uint64_t rdtsc(void) {
+    uint32_t low, high;
+    __asm__ volatile ("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+int64_t icmp_ping(ip_addr to, uint16_t sequence, uint64_t ms, uint8_t *ttl) {
+    if (tsc_per_us == 0) {
+        uint64_t start = rdtsc();
+        thread_sleep(100);
+        tsc_per_us = (rdtsc() - start) / 100000;
+        if (tsc_per_us == 0) tsc_per_us = 1;
+    }
+    uint8_t frame[FRAME_MAX];
+    uint8_t *data = frame + IP_PAYLOAD_OFFSET;
+    struct icmp_echo *e = (struct icmp_echo *)data;
+    size_t length = sizeof(*e) + PING_DATA;
+    e->type = ICMP_ECHO_REQUEST;
+    e->code = 0;
+    e->checksum = 0;
+    e->id = htons(PING_ID);
+    e->sequence = htons(sequence);
+    for (int i = 0; i < PING_DATA; i++) data[sizeof(*e) + i] = 'a' + i % 26;
+    e->checksum = ip_checksum(data, length, 0);
+
+    pending.to = to;
+    pending.sequence = sequence;
+    pending.replied = false;
+    pending.waiting = true;
+    uint64_t start = rdtsc();
+    int64_t result = -1;
+    if (ip_send(to, IP_PROTOCOL_ICMP, frame, length)) {
+        uint64_t give_up = timer_ticks() + ms / 10;
+        /* Watch closely for the first 50 ms: a near reply comes far
+           quicker than one 10 ms timer tick, and sleeping would add up to
+           a tick to the time we measure. After that, sleep between looks. */
+        while (!__atomic_load_n(&pending.replied, __ATOMIC_ACQUIRE) && timer_ticks() < give_up) {
+            if (rdtsc() - start < 50000 * tsc_per_us) __builtin_ia32_pause();
+            else thread_sleep(10);
+        }
+        if (pending.replied) {
+            result = (int64_t)((rdtsc() - start) / tsc_per_us);
+            *ttl = pending.ttl;
+        }
+    }
+    pending.waiting = false;
+    return result;
+}
+```
+
+<ExampleFile path="step-47/src/ip.c" />
+
+<CodeInfo>
+<What>
+- **`ip_checksum`** adds the data as big-endian 16-bit words into a 32-bit sum, folds the carries back in, and returns the NOT of it in network byte order, ready to store. An odd last byte counts as if a zero followed it. `start` lets UDP and TCP add a "pseudo-header" first (steps 48 and 49).
+- **`ip_send`** picks the next hop (the destination itself if it is on our network, else the gateway), finds its MAC with ARP (waiting up to a second), fills in the IPv4 header and its checksum, and passes the frame to `ethernet_send`. Callers leave room for both headers at the start of the frame, so nothing is copied.
+- **`ip_receive`** checks the version, the lengths and the checksum, drops fragments and packets for other addresses, remembers the sender's MAC if the sender is on our network, and passes ICMP to `icmp_receive`.
+- **`icmp_receive`** answers an echo request by copying it, changing the type to 0 and fixing the checksum. An echo reply that matches the ping we are waiting for (our identifier, the right address and sequence number) is recorded, with its TTL.
+- **`icmp_ping`** builds an echo request with 32 bytes of data, sends it, and waits for the reply: for the first 50 ms it watches closely (with `pause`), then it sleeps 10 ms between looks. It returns the round trip in microseconds, from the time-stamp counter.
+</What>
+<Why>
+**Why learn MACs from IP packets?** An echo request from 10.0.2.16 came in a frame from 10.0.2.16's card, so the frame's source MAC is the answer ARP would give. Remembering it means the reply never needs ARP, which matters on the net thread, where `arp_resolve` cannot wait. Only senders on our network count: a packet from far away arrives from the gateway's MAC.
+
+**Why check that a reply matches?** Other pings could be going on (from the other side, or a late reply to an earlier one). The identifier 0x4f53 ("OS") marks ours, and the sequence number says which.
+
+**Why watch closely, then sleep?** Sleeping, even for one tick, would add up to 10 ms to a round trip that really took 0.3 ms. Spinning for the whole second would waste a CPU when nobody answers.
+
+**Why is the TTL 255 from QEMU but 64 from our own OS?** Each system picks its own starting TTL. Ours is 64, as on Linux.
+</Why>
+</CodeInfo>
+
+## The ping command: src/cmd_net.c
+
+`cmd_net.c` gets `ping`, and `ifconfig` learns to set our address, which we need to put two machines on one network. The whole file:
+
+```c title="src/cmd_net.c"
+#include "shell.h"
+#include "net.h"
+#include "e1000e.h"
+#include "print.h"
+#include "ip.h"
+#include "thread.h"
+#include "string.h"
+#include "keyboard.h"
+
+/* Commands for the network (steps 46 to 49). */
+
+/* ifconfig: our addresses, and how many frames went each way.
+   ifconfig IP: use another address on the same network (step 47). */
+static void cmd_ifconfig(int argc, char **argv) {
+    if (!e1000e_present()) {
+        shell_error("ifconfig: no network card\n");
+        return;
+    }
+    if (argc == 2) {
+        ip_addr address;
+        if (!ip_parse(argv[1], &address)) {
+            shell_usage(argv[0]);
+            return;
+        }
+        net.address = address;
+    } else if (argc != 1) {
+        shell_usage(argv[0]);
+        return;
+    }
+    char a[16], b[16], c[16], m[18];
+    uint64_t sent, received, dropped;
+    e1000e_counts(&sent, &received, &dropped);
+    kprintf("eth0  MAC %s\n", mac_text(net.mac, m));
+    kprintf("      IP %s  netmask %s  gateway %s\n", ip_text(net.address, a),
+            ip_text(net.netmask, b), ip_text(net.gateway, c));
+    kprintf("      %lu frames sent, %lu received, %lu dropped\n", sent, received, dropped);
+    kprintf("      %lu pings answered\n", icmp_answered());
+}
+
+/* arp [IP]: show the ARP table, or find one address's MAC. */
+static void cmd_arp(int argc, char **argv) {
+    if (argc == 1) {
+        arp_list();
+        return;
+    }
+    ip_addr ip;
+    if (argc != 2 || !ip_parse(argv[1], &ip)) {
+        shell_usage(argv[0]);
+        return;
+    }
+    uint8_t mac[6];
+    char m[18];
+    if (arp_resolve(ip, mac, 2000)) {
+        kprintf("%s is at %s\n", argv[1], mac_text(mac, m));
+    } else {
+        shell_error("arp: no answer from %s\n", argv[1]);
+    }
+}
+
+static bool parse_count(const char *text, uint32_t *out) {
+    if (*text < '0' || *text > '9') return false;
+    uint32_t value = 0;
+    while (*text >= '0' && *text <= '9') value = value * 10 + (*text++ - '0');
+    *out = value;
+    return *text == '\0';
+}
+
+/* ping HOST [COUNT]: send echo requests, one a second (step 47). */
+static void cmd_ping(int argc, char **argv) {
+    ip_addr to;
+    uint32_t count = 4;
+    if (argc < 2 || argc > 3 || !ip_parse(argv[1], &to) ||
+        (argc == 3 && (!parse_count(argv[2], &count) || count == 0))) {
+        shell_usage(argv[0]);
+        return;
+    }
+    keyboard_interrupted();                      /* forget an old Ctrl+C */
+    kprintf("PING %s: %d bytes of data\n", argv[1], 32);
+    uint32_t sent = 0, received = 0;
+    for (uint32_t i = 1; i <= count && !keyboard_interrupted(); i++) {
+        uint8_t ttl = 0;
+        sent++;
+        int64_t us = icmp_ping(to, i, 1000, &ttl);
+        if (us >= 0) {
+            kprintf("reply from %s: seq=%u ttl=%u time=%lu.%03lu ms\n", argv[1], i, ttl,
+                    (uint64_t)us / 1000, (uint64_t)us % 1000);
+            received++;
+            if (i < count) thread_sleep(1000);
+        } else {
+            kprintf("no reply from %s: seq=%u\n", argv[1], i);
+        }
+    }
+    kprintf("%u sent, %u received\n", sent, received);
+}
+
+const struct command net_commands[] = {
+    { "ifconfig", "ifconfig [IP]",   "show the network card, or set our address", NEEDS_NOTHING, cmd_ifconfig },
+    { "arp",    "arp [IP]",          "show the ARP table, or look up an address", NEEDS_NOTHING, cmd_arp },
+    { "ping",   "ping IP [COUNT]",   "send echo requests and time the replies",  NEEDS_NOTHING, cmd_ping },
+    { NULL, NULL, NULL, NEEDS_NOTHING, NULL },
+};
+```
+
+<CodeInfo>
+<What>
+- **`ifconfig IP`** changes our address. With no argument it still shows the settings, and now how many pings we answered.
+- **`ping IP [COUNT]`** sends COUNT echo requests (4 if not given), one a second, and prints each round trip in milliseconds with three decimals. Ctrl+C stops it between pings.
+- **`parse_count`** reads a whole decimal number.
+</What>
+<Why>
+**Why wait a second between pings?** That is what `ping` on Unix and Windows does: it is a gentle check that a machine is alive, not a load test.
+</Why>
+</CodeInfo>
+
+## The Makefile
+
+Put the network card's options in a variable of their own, so that you can swap the network on the command line, as you will do in the next section:
+
+```makefile title="Makefile"
+# The network card, on QEMU's built-in "user" network (step 46).
+NIC := -nic user,model=e1000e
+QEMUFLAGS := -M q35 -cpu qemu64,+smep,+smap,+rdrand,+fsgsbase -smp 4 -device edu $(NIC) -m 256M -cdrom myos.iso -serial stdio -no-reboot -boot d $(DISKFLAGS)
+```
+
+## Build and run
+
+`make run`, then ping QEMU's router, and an address where nobody is:
+
+<Checkpoint>
+```text
+root:/home> ping 10.0.2.2
+PING 10.0.2.2: 32 bytes of data
+reply from 10.0.2.2: seq=1 ttl=255 time=12.265 ms
+reply from 10.0.2.2: seq=2 ttl=255 time=0.299 ms
+reply from 10.0.2.2: seq=3 ttl=255 time=0.330 ms
+reply from 10.0.2.2: seq=4 ttl=255 time=0.533 ms
+4 sent, 4 received
+root:/home> ping 10.0.2.99 1
+PING 10.0.2.99: 32 bytes of data
+no reply from 10.0.2.99: seq=1
+1 sent, 0 received
+root:/home> arp
+  10.0.2.2  is at  52:55:0a:00:02:02
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:56
+      IP 10.0.2.15  netmask 255.255.255.0  gateway 10.0.2.2
+      7 frames sent, 5 received, 0 dropped
+      0 pings answered
+```
+- The first ping took longer because it first had to ARP for 10.0.2.2, and `arp_resolve` sleeps 10 ms between looks. The others took a third of a millisecond. Your times will differ.
+- For 10.0.2.99, ARP got no answer, so the ping was never sent.
+</Checkpoint>
+
+### Ping your OS from another copy of it
+
+QEMU's user network answers pings, but nothing on it sends them to us. To see our side answer, run **two** copies of the OS on a network of their own. QEMU's `socket` network connects every QEMU that uses the same multicast address. Each copy needs its own MAC address, and the second must not write to the same disk images, so give it `-snapshot`.
+
+In one terminal:
+
+```text
+make run NIC="-nic socket,mcast=230.0.0.1:1234,model=e1000e"
+```
+
+In a second terminal, in the same folder:
+
+```text
+make run NIC="-nic socket,mcast=230.0.0.1:1234,model=e1000e,mac=52:54:00:12:34:57 -snapshot"
+```
+
+In the second copy, take the address 10.0.2.16. Then ping it from the first:
+
+<Checkpoint>
+```text
+root:/home> ifconfig 10.0.2.16
+eth0  MAC 52:54:00:12:34:57
+      IP 10.0.2.16  netmask 255.255.255.0  gateway 10.0.2.2
+      0 frames sent, 0 received, 0 dropped
+      0 pings answered
+```
+
+In the first copy:
+
+```text
+root:/home> ping 10.0.2.16 3
+PING 10.0.2.16: 32 bytes of data
+reply from 10.0.2.16: seq=1 ttl=64 time=12.807 ms
+reply from 10.0.2.16: seq=2 ttl=64 time=0.955 ms
+reply from 10.0.2.16: seq=3 ttl=64 time=0.526 ms
+3 sent, 3 received
+root:/home> arp
+  10.0.2.16  is at  52:54:00:12:34:57
+```
+
+And back in the second:
+
+```text
+root:/home> ifconfig
+eth0  MAC 52:54:00:12:34:57
+      IP 10.0.2.16  netmask 255.255.255.0  gateway 10.0.2.2
+      4 frames sent, 4 received, 0 dropped
+      3 pings answered
+```
+- The TTL is now 64: the replies came from our own kernel.
+- The second copy received an ARP request and three echo requests, and sent an ARP reply and three echo replies. It never had to ARP itself: the request taught it the first copy's MAC.
+</Checkpoint>
+
+<Callout type="danger" title="If something goes wrong">
+- **Every ping says "no reply", but `arp` finds the router**: QEMU drops packets with a wrong IP checksum without a word. Check `ip_checksum` and that the checksum field is 0 while it is computed.
+- **QEMU answers ARP but never ICMP**: check the ICMP checksum (it covers the ICMP header and data, not the IP header) and the total length in the IP header.
+- **`ping` from the other copy hangs the net thread**: `arp_resolve` must not wait on the net thread (`thread_current() == net_thread`).
+- **The times are all about 10 ms**: the wait sleeps straight away. It should spin (`pause`) for the first 50 ms.
+- **The two copies cannot see each other**: both need exactly the same `mcast=` address and port, and different MACs. Some networks block multicast between processes; try `-nic socket,listen=:1234` in one and `-nic socket,connect=127.0.0.1:1234` in the other.
+</Callout>
+
+<Callout type="note" title="What real kernels add">
+Linux puts packets waiting for ARP in a short queue and sends them when the reply comes, instead of dropping them. It reassembles fragments, keeps a routing table with many routes instead of one gateway, sends ICMP errors ("destination unreachable", "time exceeded") when it drops packets, and limits how fast it answers so it cannot be used to flood someone else. Ping itself is a user program that opens an ICMP socket.
+</Callout>
+
+## What have we learned?
+
+<Summary>
+- IPv4 adds addresses that work across networks, a TTL, and a checksummed header.
+- The Internet checksum is a ones' complement sum; checking a block that includes it gives 0.
+- On our network we send straight to the destination's MAC; everything else goes to the gateway's.
+- A packet from a neighbour tells us its MAC, so the answer needs no ARP.
+- ICMP echo request and echo reply make `ping`; the identifier and sequence number match them up.
+- The time-stamp counter measures times far shorter than a timer tick.
+</Summary>
+
+Next, [step 48](/build/send-udp-and-get-an-address) adds UDP, and uses it to ask the network for our address.

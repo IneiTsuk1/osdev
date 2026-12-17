@@ -191,6 +191,13 @@ export const buildParts: BuildPart[] = [
     result: 'A network card interrupts four CPUs at once, a balancer moves interrupts away from busy CPUs, programs give memory back without any IPIs, and every CPU answers an NMI, even with interrupts off.',
     advanced: true,
   },
+  {
+    id: 'network',
+    title: 'Talk to the network',
+    summary: 'Drive the e1000e network card with DMA rings, then build a network stack one layer at a time: Ethernet and ARP, IPv4 and ICMP, UDP with DHCP, and a small TCP with a web server.',
+    result: 'The kernel gets its address by DHCP, answers ping, echoes UDP from your PC, and serves web pages that you open in your own browser.',
+    advanced: true,
+  },
 ]
 
 /** Which list on the build page a part belongs to. */

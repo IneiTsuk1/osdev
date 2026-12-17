@@ -49,6 +49,10 @@ The finished code for each step of the "Build your own OS" guide on the site
 | `step-43` | Step 43: Balance interrupts across CPUs |
 | `step-44` | Step 44: Keep the TLB warm with PCIDs |
 | `step-45` | Step 45: Handle NMIs safely |
+| `step-46` | Step 46: Send and receive network frames (`ifconfig`, `arp`) |
+| `step-47` | Step 47: Ping other machines (`ping`) |
+| `step-48` | Step 48: Send UDP and get an address with DHCP (`dhcp`, `udpsend`, echo on port 7) |
+| `step-49` | Step 49: Serve web pages over TCP (`netstat`, a web server on port 80; `root/www` holds the pages) |
 
 Step 1 only installs tools, so it has no folder.
 
